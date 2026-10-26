@@ -1,4 +1,4 @@
-﻿/**
+/**
  * 记忆后端的测试 —— 钉住三段式接口的语义（harness B6 / B7）。
  *
  * 重点验证的不是"能存能查"，而是三件**契约级**的事：
@@ -146,88 +146,91 @@ describe('store：取代链', () => {
 })
 
 describe('recall：确定性与作用域', () => {
-  test('同一查询两次调用 digest 相同（可复跑）', () => {
+  test('同一查询两次调用 digest 相同（可复跑）', async () => {
     service.store_memory({ body: '缓存前缀的稳定性很重要', kind: 'fact', scope: 'workspace', scopeKey: '/w' })
-    const first = service.recall({ query: '缓存', scope: 'workspace', scopeKey: '/w', k: 5 })
-    const second = service.recall({ query: '缓存', scope: 'workspace', scopeKey: '/w', k: 5 })
+    const first = await service.recall({ query: '缓存', scope: 'workspace', scopeKey: '/w', k: 5 })
+    const second = await service.recall({ query: '缓存', scope: 'workspace', scopeKey: '/w', k: 5 })
     assert.equal(first.digest, second.digest)
     assert.deepEqual(first.hits.map((hit) => hit.addr), second.hits.map((hit) => hit.addr))
   })
 
-  test('结果不受写入顺序影响（同一集合，不同插入次序）', () => {
+  test('结果不受写入顺序影响（同一集合，不同插入次序）', async () => {
     const bodies = ['记忆甲关于缓存', '记忆乙关于缓存', '记忆丙关于缓存']
     for (const body of bodies) service.store_memory({ body, kind: 'fact', scope: 'workspace', scopeKey: '/w' })
-    const forward = service.recall({ query: '缓存', scope: 'workspace', scopeKey: '/w', k: 10 })
+    const forward = await service.recall({ query: '缓存', scope: 'workspace', scopeKey: '/w', k: 10 })
 
     const otherStore = new SqliteStore({ path: ':memory:' }).open()
     const otherService = new MemoryService({ store: otherStore })
     for (const body of [...bodies].reverse()) {
       otherService.store_memory({ body, kind: 'fact', scope: 'workspace', scopeKey: '/w' })
     }
-    const backward = otherService.recall({ query: '缓存', scope: 'workspace', scopeKey: '/w', k: 10 })
+    const backward = await otherService.recall({ query: '缓存', scope: 'workspace', scopeKey: '/w', k: 10 })
     otherStore.close()
 
     assert.deepEqual(forward.hits.map((hit) => hit.body), backward.hits.map((hit) => hit.body))
   })
 
-  test('中文查询能命中', () => {
+  test('中文查询能命中', async () => {
     service.store_memory({ body: '用户偏好用中文回答', kind: 'preference' })
-    const result = service.recall({ query: '中文', scope: 'global', scopeKey: '', k: 5 })
+    const result = await service.recall({ query: '中文', scope: 'global', scopeKey: '', k: 5 })
     assert.equal(result.hits.length, 1)
     assert.equal(result.hits[0].body, '用户偏好用中文回答')
   })
 
-  test('英文标识符能命中', () => {
+  test('英文标识符能命中', async () => {
     service.store_memory({ body: '构建命令是 pnpm build', kind: 'fact', scope: 'workspace', scopeKey: '/w' })
-    const result = service.recall({ query: 'pnpm', scope: 'workspace', scopeKey: '/w', k: 5 })
+    const result = await service.recall({ query: 'pnpm', scope: 'workspace', scopeKey: '/w', k: 5 })
     assert.equal(result.hits.length, 1)
   })
 
-  test('作用域隔离：别的会话看不到本会话记忆', () => {
+  test('作用域隔离：别的会话看不到本会话记忆', async () => {
     service.store_memory({ body: '会话内临时状态', kind: 'task_state', scope: 'session', scopeKey: 's1' })
-    const other = service.recall({ query: '临时状态', scope: 'session', scopeKey: 's2', k: 5 })
+    const other = await service.recall({ query: '临时状态', scope: 'session', scopeKey: 's2', k: 5 })
     assert.equal(other.hits.length, 0)
   })
 
-  test('global 作用域对所有会话可见', () => {
+  test('global 作用域对所有会话可见', async () => {
     service.store_memory({ body: '全局偏好', kind: 'preference' })
-    const result = service.recall({ query: '全局偏好', scope: 'session', scopeKey: 'any', k: 5 })
+    const result = await service.recall({ query: '全局偏好', scope: 'session', scopeKey: 'any', k: 5 })
     assert.equal(result.hits.length, 1)
   })
 
-  test('tombstoned 不再被召回', () => {
+  test('tombstoned 不再被召回', async () => {
     const result = service.store_memory({ body: '要被忘掉的内容', kind: 'fact', scope: 'workspace', scopeKey: '/w' })
     service.forget({ addr: result.addr })
-    const recall = service.recall({ query: '忘掉', scope: 'workspace', scopeKey: '/w', k: 5 })
+    const recall = await service.recall({ query: '忘掉', scope: 'workspace', scopeKey: '/w', k: 5 })
     assert.equal(recall.hits.length, 0)
   })
 
-  test('superseded 仍可召回（保留历史价值）', () => {
+  test('superseded 仍可召回（保留历史价值）', async () => {
     const old = service.store_memory({ body: '旧决定关于缓存策略', kind: 'decision', scope: 'workspace', scopeKey: '/w' })
     service.store_memory({ body: '新决定关于缓存策略', kind: 'decision', scope: 'workspace', scopeKey: '/w' })
-    const recall = service.recall({ query: '缓存策略', scope: 'workspace', scopeKey: '/w', k: 10 })
+    const recall = await service.recall({ query: '缓存策略', scope: 'workspace', scopeKey: '/w', k: 10 })
     const addrs = recall.hits.map((hit) => hit.addr)
     assert.ok(addrs.includes(old.addr), 'superseded memories must remain recallable')
   })
 
-  test('asOf 过滤掉水位之后的写入', () => {
+  test('asOf 过滤掉水位之后的写入', async () => {
     const first = service.store_memory({ body: '早期记忆', kind: 'fact', scope: 'workspace', scopeKey: '/w' })
     service.store_memory({ body: '晚期记忆', kind: 'fact', scope: 'workspace', scopeKey: '/w' })
-    const early = service.recall({ query: '记忆', scope: 'workspace', scopeKey: '/w', k: 10, asOf: first.rev })
+    const early = await service.recall({ query: '记忆', scope: 'workspace', scopeKey: '/w', k: 10, asOf: first.rev })
     assert.equal(early.hits.length, 1)
     assert.equal(early.hits[0].body, '早期记忆')
   })
 
-  test('k 被钳到合法区间', () => {
+  test('k 被钳到合法区间', async () => {
     for (let index = 0; index < 30; index += 1) {
       service.store_memory({ body: `批量记忆 ${index} 缓存`, kind: 'fact', scope: 'workspace', scopeKey: '/w' })
     }
-    assert.equal(service.recall({ query: '缓存', scope: 'workspace', scopeKey: '/w', k: 0 }).hits.length, 1)
-    assert.ok(service.recall({ query: '缓存', scope: 'workspace', scopeKey: '/w', k: 500 }).hits.length <= 100)
+    // 括号是必须的：`await f().x` 会在 Promise 上取 `.x`，得到 undefined。
+    const clampedLow = await service.recall({ query: '缓存', scope: 'workspace', scopeKey: '/w', k: 0 })
+    assert.equal(clampedLow.hits.length, 1)
+    const clampedHigh = await service.recall({ query: '缓存', scope: 'workspace', scopeKey: '/w', k: 500 })
+    assert.ok(clampedHigh.hits.length <= 100)
   })
 
-  test('missKeys 报告未命中的键', () => {
-    const result = service.recall({
+  test('missKeys 报告未命中的键', async () => {
+    const result = await service.recall({
       query: '缓存',
       keys: ['pitfall', 'mem://dsh-plugin/0000000000000000'],
       scope: 'workspace',

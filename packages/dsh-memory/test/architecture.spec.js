@@ -1,4 +1,4 @@
-/**
+﻿/**
  * 架构约束测试 —— 用可执行的方式守住依赖方向。
  *
  * ## 为什么需要它
@@ -125,17 +125,28 @@ describe('依赖方向', () => {
     const featuresDir = join(ROOT, 'features')
     let entries
     try {
-      entries = readdirSync(featuresDir).filter((entry) => statSync(join(featuresDir, entry)).isDirectory())
+      // `shared` 是无状态工具货架，不是某个 feature —— 排除它，否则共享工具
+      // 会被误判为"跨 feature 依赖"。
+      entries = readdirSync(featuresDir).filter(
+        (entry) => entry !== 'shared' && statSync(join(featuresDir, entry)).isDirectory(),
+      )
     } catch {
       return
     }
     const violations = []
     for (const name of entries) {
       for (const file of listJs(join(featuresDir, name))) {
+        // 注册表不在 `entries` 里（它是文件不是目录），无需额外排除。
         for (const source of importsOf(file)) {
           const target = resolveRel(file, source)
           if (target === null) continue
-          if (target.startsWith('features/') && !target.startsWith(`features/${name}/`)) {
+          // `features/shared/` 是无状态工具货架，不属于任何 feature，
+          // 被多个 feature 引用是设计意图（数学工具、deadline 包装）。
+          if (
+            target.startsWith('features/') &&
+            !target.startsWith('features/shared/') &&
+            !target.startsWith(`features/${name}/`)
+          ) {
             violations.push(`${relative(ROOT, file).replaceAll('\\', '/')} imports another feature: ${target}`)
           }
         }
@@ -174,11 +185,23 @@ describe('依赖方向', () => {
     assert.deepEqual(violations, [], violations.join('\n'))
   })
 
-  test('features 层只依赖 contracts 与 node 内置模块', () => {
-    // 六项增强必须能被"单独取下"：它们只能看见契约，看不见 core / backend /
-    // host 的内部实现。这样任何一项的实现变化都不会传导到其他项。
+  test('features 层只依赖 contracts、core 的纯工具与 node 内置模块', () => {
+    // 六项增强必须能被"单独取下"。它们允许看到：
+    //   - `contracts/`            契约（类型与三态）
+    //   - `core/order.js`         纯排序工具（clamp01 等，无状态无 I/O）
+    //   - `features/shared/`      跨 feature 的无状态工具
+    //   - `features/<self>/`      自身
+    //   - `node:` 内置模块
+    //
+    // 不允许看到：`backend/`（存储实现）、`host/`（装配）、其他 feature。
+    // 这条边界让"换存储后端"与"改某个 feature"互不影响。
     const violations = []
     for (const file of listJs(join(ROOT, 'features'))) {
+      // `features/index.js` 是**注册表**（装配者），它必须 import 全部六个
+      // 模块——那是它的职责，不是违规。规则约束的是"feature 之间"，注册表
+      // 不是 feature。
+      if (relative(join(ROOT, 'features'), file) === 'index.js') continue
+      const selfDir = relative(join(ROOT, 'features'), file).split(/[\\/]/)[0]
       for (const source of importsOf(file)) {
         if (source.startsWith('node:')) continue
         if (!source.startsWith('.')) {
@@ -187,8 +210,14 @@ describe('依赖方向', () => {
         }
         const target = resolveRel(file, source)
         if (target === null) continue
-        const allowed = target.startsWith('contracts/') || target.startsWith('features/')
-        if (!allowed) violations.push(`${relative(ROOT, file)} imports ${target} (features may only depend on contracts)`)
+        const allowed =
+          target.startsWith('contracts/') ||
+          target.startsWith('core/order.js') ||
+          target.startsWith('features/shared/') ||
+          target.startsWith(`features/${selfDir}/`)
+        if (!allowed) {
+          violations.push(`${relative(ROOT, file)} imports ${target} (feature layers may not reach into backend, host, or sibling features)`)
+        }
       }
     }
     assert.deepEqual(violations, [], violations.join('\n'))

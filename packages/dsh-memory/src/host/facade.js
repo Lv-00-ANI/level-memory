@@ -15,6 +15,13 @@ import { SqliteStore } from '../backend/sqlite.js'
 import { InjectionSlot } from '../core/slot.js'
 import { Z2Observer } from '../core/z2.js'
 import { FeatureRegistry } from '../features/index.js'
+import * as apiFeature from '../features/embedding-api/index.js'
+import * as localFeature from '../features/embedding-local/index.js'
+import { VectorIndex, rerankWithVectors } from '../features/embedding-api/index.js'
+import * as decayFeature from '../features/decay/index.js'
+import * as llmFeature from '../features/llm-extraction/index.js'
+import * as pinFeature from '../features/p-pin/index.js'
+import * as takeoverFeature from '../features/r-takeover/index.js'
 import { Auditor } from './auditor.js'
 import { ConfigManager } from './config.js'
 
@@ -68,6 +75,19 @@ export class MemoryFacade {
     this.stateText = ''
     /** @type {Array<{ name: string, state: string, reason?: string }>} */
     this.startupWarnings = []
+
+    /** @type {((order: number) => Promise<{ ok: boolean, detail?: string }>) | null} */
+    this.preambleReorderer = null
+    /** @type {{ compactRegion?: any, surfaceNodes?: () => any[] }} 宿主注入的 surface 能力。 */
+    this.hostCapabilities = {}
+    /** @type {any | null} 本地嵌入器（embeddingLocal 激活后填入）。 */
+    this.localEmbedder = null
+    /** @type {any | null} API 嵌入客户端（embeddingApi 激活后填入）。 */
+    this.apiEmbedder = null
+    /** @type {((text: string) => Promise<number[]>) | undefined} 分词器。 */
+    this.tokenizer = undefined
+    /** @type {Map<string, number>} 各贡献的 token 估计（由 contributions 管理器回填）。 */
+    this.lastLayout = new Map()
   }
 
   /**
@@ -108,32 +128,218 @@ export class MemoryFacade {
 
     // 六项增强：全部装载但默认关闭。`activateAll` 永不抛错——每一项的失败
     // 只让它自己进入 unavailable，其他功能不受影响。
+    //
+    // 传给 feature 的上下文是**窄接口**（见 contracts/feature.js）：只给它们
+    // 需要的东西，并且每一样都是"可能缺失"的可选能力。这样 feature 自己能
+    // 判断"是因为缺什么而不可用"，而不是笼统地失败。
     this.features = new FeatureRegistry({
       log: (level, message, detail) => this.log(level, message, detail),
       nowTurns: () => this.turn,
       env: (name) => this.env(name),
       dataDir: this.dataDir,
-      audit: async (summary) => {
-        this.auditor?.append('feature', { summary })
+      audit: async (summary, detail) => {
+        this.auditor?.append('feature', { summary, ...(detail === undefined ? {} : { detail }) })
       },
+      // 存储与记忆服务：向量索引、衰减写回都需要它们。
+      ...(this.store === null ? {} : { store: this.store }),
+      ...(this.memory === null ? {} : { memory: this.memory }),
+      // pPin 的入口：重注册 preamble 的 order。由入口层在注册贡献后填入。
+      reorderPreamble: (order) => this.reorderPreamble(order),
+      // rTakeover 的入口：宿主 surface 与 compaction 能力，由入口层填入。
+      ...(this.hostCapabilities ?? {}),
+      // 向量查询：由当前生效的档位（api / local）提供，供召回排序使用。
+      embedQuery: (texts, purpose) => this.embedQuery(texts, purpose),
+      // 分词器：宿主不提供，除非用户为本地模型装了分词实现。
+      ...(this.tokenizer === undefined ? {} : { tokenizer: this.tokenizer }),
     })
-    // 不 await：激活是异步的（可能涉及 I/O），但插件装载不应被它阻塞。
-    // 激活结果通过 featureStates 异步可见，memory_stats 会如实反映。
-    void this.features.activateAll(/** @type {Record<string, unknown>} */ (config.features ?? {})).then((states) => {
-      for (const [featureName, state] of Object.entries(states)) {
-        this.featureStates.set(featureName, /** @type {any} */ (state))
-      }
+    // 激活完成回调：把 feature 的运行时句柄接进门面——向量客户端、衰减
+    // 调度器、抽取器、takeover 状态各自通过模块级 `getActive()` 暴露。
+    //
+    // 这条链路是刻意的单向：feature 不知道门面存在，门面主动去取。
+    // 反向（feature 调门面）会引入循环依赖，架构测试也会拦下。
+    this.features.setActivatedListener((featureName, state) => {
+      this.wireFeature(featureName, state)
     })
+    // 不 await：激活可能涉及 I/O（探测端点、加载 onnx），插件装载不应被它
+    // 阻塞。激活结果异步可见，memory_stats 会如实反映。
+    void this.features
+      .activateAll(/** @type {Record<string, unknown>} */ (config.features ?? {}))
+      .then((states) => this.recordFeatureStates(states))
+      .catch((error) => {
+        this.log('error', 'dsh-memory feature activation failed unexpectedly', error)
+      })
 
     this.config.onChange((next) => {
       this.applyConfig(next)
       this.auditor?.append('config', { generation: this.config.generation, path: this.config.configPath })
-      void this.features?.reconfigure(/** @type {Record<string, unknown>} */ (next.features ?? {})).then((states) => {
-        for (const [featureName, state] of Object.entries(states)) {
-          this.featureStates.set(featureName, /** @type {any} */ (state))
-        }
-      })
+      void this.features
+        ?.reconfigure(/** @type {Record<string, unknown>} */ (next.features ?? {}))
+        .then((states) => this.recordFeatureStates(states))
+        .catch((error) => {
+          this.log('error', 'dsh-memory feature reconfiguration failed unexpectedly', error)
+        })
     })
+  }
+
+  /**
+   * 把一个已激活 feature 的运行时句柄接进门面。
+   *
+   * 只在状态为 `ok` / `degraded` 时接线——`unavailable` 的 feature 没有可用
+   * 句柄，接上去会让门面以为能力存在。这条规则与三态纪律同源：**状态的
+   * 含义必须与行为一致**。
+   *
+   * @param {string} featureName
+   * @param {import('../contracts/index.js').FeatureState} state
+   */
+  wireFeature(featureName, state) {
+    const serving = state.state === 'ok' || state.state === 'degraded'
+
+    if (featureName === 'embeddingApi') {
+      this.apiEmbedder = serving ? (apiFeature.getActive()?.client ?? null) : null
+      this.refreshReranker()
+      return
+    }
+    if (featureName === 'embeddingLocal') {
+      this.localEmbedder = serving ? (localFeature.getActive()?.embedder ?? null) : null
+      this.refreshReranker()
+      return
+    }
+    // 其余 feature（decay / llmExtraction / pPin / rTakeover）不需要接线：
+    // 它们各自通过模块级 getActive() 暴露状态，门面在需要时直接取用。
+  }
+
+  /**
+   * 依据当前生效的向量档重建精排器。
+   *
+   * 两档都没开时把 reranker 摘掉——这比"留着旧 reranker 但它的索引已失效"
+   * 安全得多：后者会在召回时静默给出过期的排序。
+   */
+  refreshReranker() {
+    const tier = this.effectiveRecallTier()
+    if (tier === 'fts' || this.store === null || this.memory === null) {
+      this.memory?.setReranker(null)
+      this.apiVectorIndex = null
+      this.localVectorIndex = null
+      return
+    }
+
+    // 优先本地档：它不花网络、延迟低。本地不可用时用 API 档。
+    const local = localFeature.getActive()
+    const api = apiFeature.getActive()
+    const useLocal = local !== null && this.localEmbedder !== null
+    const embedder = useLocal ? local.embedder : (this.apiEmbedder ?? null)
+    const index = useLocal
+      ? new VectorIndex({ store: this.store, modelId: local.embedder.modelId })
+      : api !== null
+        ? new VectorIndex({ store: this.store, modelId: api.client.modelId })
+        : null
+    if (embedder === null || index === null) {
+      this.memory.setReranker(null)
+      return
+    }
+
+    const vectorWeight = useLocal ? local.weight : (api?.weight ?? 0.7)
+    this.memory.setReranker(
+      async (query, candidates) => {
+        try {
+          const vectors = await embedder.embed([query], 'query')
+          const queryVector = vectors[0]
+          if (queryVector === undefined) return null
+          return rerankWithVectors({
+            queryVector,
+            candidates: candidates.map((row) => ({ addr: String(row.addr), score: Number(row.score) })),
+            index,
+            vectorWeight,
+          })
+        } catch (error) {
+          // 嵌入失败 → 返回 null，召回退回纯 FTS。**不抛错**：向量缺失
+          // 是常规状态，不该让一次召回整体失败。
+          this.log('warn', 'dsh-memory vector rerank failed; falling back to keyword order', error)
+          return null
+        }
+      },
+      { tier, model: embedder.modelId, dim: embedder.dim },
+    )
+  }
+
+  /**
+   * 记录 feature 状态快照。
+   * @param {Record<string, import('../contracts/index.js').FeatureState>} states
+   */
+  recordFeatureStates(states) {
+    for (const [featureName, state] of Object.entries(states)) {
+      this.featureStates.set(featureName, /** @type {any} */ (state))
+    }
+    // 每次状态变化都写审计：这是"某个能力从可用变不可用"的可追溯记录。
+    const summary = Object.entries(states)
+      .map(([featureName, state]) => `${featureName}=${state.state}`)
+      .join(', ')
+    this.auditor?.append('feature', { summary })
+  }
+
+  /**
+   * 重注册记忆 preamble 的 order（`pPin` 的行为入口）。
+   *
+   * 门面本身不持有宿主 `systemPrompt`；这个能力由入口层在注册贡献时通过
+   * `setPreambleReorderer` 注入。未注入时返回失败——feature 据此降级为
+   * 「只检测」而不是假装钉住成功。
+   *
+   * @param {number} order
+   * @returns {Promise<{ ok: boolean, detail?: string }>}
+   */
+  async reorderPreamble(order) {
+    if (this.preambleReorderer === null) {
+      return { ok: false, detail: 'the host did not provide a preamble re-registration entry point' }
+    }
+    try {
+      return await this.preambleReorderer(order)
+    } catch (error) {
+      return { ok: false, detail: error instanceof Error ? error.message : String(error) }
+    }
+  }
+
+  /**
+   * 注入 preamble 重注册能力（由入口层调用）。
+   * @param {((order: number) => Promise<{ ok: boolean, detail?: string }>) | null} reorderer
+   */
+  setPreambleReorderer(reorderer) {
+    this.preambleReorderer = reorderer
+  }
+
+  /**
+   * 注入宿主的 surface / compaction 能力（供 `rTakeover`）。
+   * @param {{ compactRegion?: any, surfaceNodes?: () => any[] }} capabilities
+   */
+  setHostCapabilities(capabilities) {
+    this.hostCapabilities = { ...capabilities }
+  }
+
+  /**
+   * 把一批文本嵌入成向量。
+   *
+   * 优先本地档（`embeddingLocal`），其次 API 档（`embeddingApi`）。两档都没开
+   * 时返回 null——**不抛错**：没有向量是常规状态，调用方据此跳过精排。
+   *
+   * @param {readonly string[]} texts
+   * @param {'query'|'document'} [purpose]
+   * @returns {Promise<Float32Array[] | null>}
+   */
+  async embedQuery(texts, purpose = 'document') {
+    if (this.localEmbedder !== null) {
+      try {
+        return await this.localEmbedder.embed(texts, purpose)
+      } catch (error) {
+        this.log('warn', 'dsh-memory local embedding failed; falling back to keyword recall', error)
+      }
+    }
+    if (this.apiEmbedder !== null) {
+      try {
+        return await this.apiEmbedder.embed(texts)
+      } catch (error) {
+        this.log('warn', 'dsh-memory api embedding failed; falling back to keyword recall', error)
+      }
+    }
+    return null
   }
 
   /**
@@ -199,9 +405,117 @@ export class MemoryFacade {
     this.config.unwatch()
     void this.features?.deactivateAll()
     this.features = null
+    this.localEmbedder = null
+    this.apiEmbedder = null
     this.store?.close()
     this.store = null
     this.memory = null
+  }
+
+  /**
+   * 每轮结束时驱动各项增强（由入口在 `turn-stopping` 时调用）。
+   *
+   * 顺序刻意的：**衰减先于抽取**，抽取先于重排。
+   *
+   *   - 衰减只是算术，最便宜，且它的结果会影响本轮之后的所有召回排序；
+   *   - 抽取要写新记忆，先衰减能让新记忆拿到正确的初始位置；
+   *   - 重排最贵且可能失败，放最后，失败也不影响前两步。
+   *
+   * 全部步骤都**不 await 到阻塞前台**：本方法本身是 async，但调用方
+   * （`turn-stopping` 监听器）不会等待它完成——`turn-stopping` 是串行事件，
+   * 阻塞它会让用户感受到延迟。
+   *
+   * @param {object} [input]
+   * @param {string} [input.conversationText] 本轮可抽取的会话文本。
+   * @param {boolean} [input.mutationHappening] 本轮是否本来就在变异 surface。
+   * @returns {Promise<void>}
+   */
+  async driveFeatures(input = {}) {
+    await this.applyDecay()
+    this.submitExtraction(input.conversationText)
+    await this.tryRebalance(input.mutationHappening === true)
+  }
+
+  /**
+   * 应用衰减（`decay`）。
+   *
+   * 幂等：用绝对公式计算，重跑不会重复衰减。
+   *
+   * @returns {Promise<void>}
+   */
+  async applyDecay() {
+    const scheduler = decayFeature.getScheduler()
+    if (scheduler === null || !scheduler.active) return
+    if (scheduler.lastAppliedTurn === this.turn) return
+    const store = this.store
+    if (store === null) return
+    try {
+      const entries = store.listDecayCandidates(1000)
+      if (entries.length === 0) {
+        scheduler.lastAppliedTurn = this.turn
+        return
+      }
+      const plan = scheduler.plan(entries, this.turn)
+      const changed = plan.filter((entry) => entry.changed)
+      if (changed.length > 0) {
+        store.applyWeights(changed.map((entry) => ({ addr: entry.addr, weight: entry.weight })))
+        scheduler.adjustedTotal += changed.length
+        this.auditor?.append('decay', { turn: this.turn, adjusted: changed.length, scanned: entries.length })
+      }
+      scheduler.lastAppliedTurn = this.turn
+    } catch (error) {
+      this.log('warn', 'dsh-memory decay pass failed', error)
+    }
+  }
+
+  /**
+   * 投递一轮的抽取任务（`llmExtraction`）。**不等待**。
+   * @param {string} [text]
+   */
+  submitExtraction(text) {
+    const extractor = llmFeature.getActive()
+    if (extractor === null) return
+    if (typeof text !== 'string' || text.trim().length === 0) return
+    try {
+      extractor.submit(this.turn, text)
+    } catch (error) {
+      this.log('warn', 'dsh-memory could not submit an extraction job', error)
+    }
+  }
+
+  /**
+   * 尝试一次 surface 重排（`rTakeover`）。
+   *
+   * 只有在本轮**本来就在变异**时才可能真的执行——这条约束写在
+   * `shouldRebalance` 里，不在这里重复判断。
+   *
+   * @param {boolean} mutationHappening
+   * @returns {Promise<void>}
+   */
+  async tryRebalance(mutationHappening) {
+    const takeover = takeoverFeature.getActive()
+    if (takeover === null) return
+    const compactRegion = this.hostCapabilities.compactRegion
+    const surfaceNodes = this.hostCapabilities.surfaceNodes
+    if (compactRegion === undefined || surfaceNodes === undefined) return
+    try {
+      const result = await takeoverFeature.tryRebalance({
+        ctx: {
+          compactRegion,
+          surfaceNodes,
+          agent: this.hostCapabilities.agent,
+        },
+        mutationHappening,
+        windowBudget: /** @type {any} */ (this.config.current.injection ?? {}).s1?.maxTokens ?? 2048,
+        estimatedRemainingTurns: 10,
+        tokenPerNode: 200,
+      })
+      if (result.proceeded) {
+        this.auditor?.append('surface-rebalance', { turn: this.turn, reason: result.reason })
+      }
+    } catch (error) {
+      this.log('warn', 'dsh-memory surface rebalance failed', error)
+    }
   }
 
   /**
@@ -220,6 +534,17 @@ export class MemoryFacade {
     for (const featureName of FEATURE_NAMES) {
       features[featureName] = this.featureStates.get(featureName) ?? { state: 'disabled' }
     }
+    // 各 feature 自己的运行时细节（衰减的半衰期表、takeover 的回收期统计等）。
+    const featureDetails = {}
+    const decayScheduler = decayFeature.getScheduler()
+    if (decayScheduler !== null) featureDetails.decay = decayScheduler.describe()
+    const takeover = takeoverFeature.getActive()
+    if (takeover !== null) featureDetails.rTakeover = takeover.describe()
+    const extractor = llmFeature.getActive()
+    if (extractor !== null) featureDetails.llmExtraction = extractor.describe()
+    const pin = pinFeature.getActive()
+    if (pin !== null) featureDetails.pPin = pin.describe()
+
     return {
       service: {
         version: 1,
@@ -231,7 +556,7 @@ export class MemoryFacade {
         ? { state: 'unavailable', reason: 'memory database is not open' }
         : { state: 'ok', ...memory.stats() },
       recall: {
-        tier: /** @type {Record<string, any>} */ (this.config.current.recall ?? {}).tier ?? 'fts',
+        tier: this.effectiveRecallTier(),
         note: 'fts is keyword matching (CJK bigram + BM25), not semantic recall',
       },
       observer: this.observer.snapshot(),
@@ -245,8 +570,26 @@ export class MemoryFacade {
       },
       auditor: this.auditor?.describe() ?? { enabled: false },
       features,
+      featureDetails,
       warnings: this.startupWarnings,
       config,
     }
+  }
+
+  /**
+   * 当前**实际生效**的召回档位。
+   *
+   * 这是三态纪律在召回上的落法：配置写 `api` 但降级到 `fts` 时，这里必须
+   * 说 `fts`。把配置值当实际值展示，会让用户以为语义召回在工作。
+   *
+   * @returns {'fts'|'api'|'local'|'hybrid'}
+   */
+  effectiveRecallTier() {
+    const local = this.localEmbedder !== null
+    const api = this.apiEmbedder !== null
+    if (local && api) return 'hybrid'
+    if (local) return 'local'
+    if (api) return 'api'
+    return 'fts'
   }
 }

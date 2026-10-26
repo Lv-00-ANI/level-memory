@@ -1,4 +1,4 @@
-﻿/**
+/**
  * 记忆服务 —— 三段式接口（recall / store / forget）的实现。
  *
  * ## 这一层的职责边界
@@ -54,15 +54,31 @@ export class MemoryService {
       options.isSupersedable ?? ((kind) => KIND_POLICY[kind]?.supersedable === true)
     /** @type {number} 当前逻辑时间（rev 水位），由 store 写入后推进。 */
     this.watermark = 0
+    /**
+     * 可选的向量精排器。`null` 表示纯 FTS 召回（默认档）。
+     * @type {((query: string, candidates: any[]) => Promise<{ addr: string, score: number }[] | null>) | null}
+     */
+    this.reranker = null
+    /** @type {string | null} 精排档位（'api' | 'local' | 'hybrid'）。 */
+    this.rerankerTier = null
+    /** @type {string | null} 精排模型标识（进 digest）。 */
+    this.rerankModel = null
+    /** @type {number | null} 向量维度（进 digest）。 */
+    this.rerankDim = null
+    /** @type {string | undefined} 最近一次精排失败的原因（诊断用）。 */
+    this.lastRerankError = undefined
   }
 
   /**
    * 召回记忆。
    *
+   * **现在是 async**：向量精排可能需要一次网络请求（API 档）。纯 FTS 档仍然
+   * 同步完成，但接口统一为 Promise——调用方不必因档位不同而写两套代码。
+   *
    * @param {import('../contracts/index.js').RecallQuery} query
-   * @returns {import('../contracts/index.js').RecallResult}
+   * @returns {Promise<import('../contracts/index.js').RecallResult>}
    */
-  recall(query) {
+  async recall(query) {
     const started = Date.now()
     const k = clampInteger(query.k, 1, 100, 8)
     const asOf = Number.isInteger(query.asOf) ? /** @type {number} */ (query.asOf) : this.store.currentRev()
@@ -112,6 +128,39 @@ export class MemoryService {
       missKeys.sort()
     }
 
+    // ── 向量精排（可选）──────────────────────────────────────────
+    //
+    // 顺序上的两个决定：
+    //   1. **在 key 过滤之后、截断到 k 之前**做精排。放在截断之后会让精排
+    //      只能在已经选定的 k 条里重排，向量就失去了"把被 FTS 埋没的候选
+    //      捞上来"的作用。
+    //   2. 精排失败**不影响召回**：它只是排序优化，不是正确性前提。
+    //
+    // 精排的输入是 `rows`（FTS 粗筛，已按 bm25 排好），输出是重排后的地址序。
+    let effectiveTier = 'fts'
+    if (this.reranker !== null && typeof query.query === 'string' && query.query.trim().length > 0) {
+      try {
+        const reranked = await this.reranker(query.query, rows)
+        if (reranked !== null && Array.isArray(reranked)) {
+          const byAddr = new Map(rows.map((row) => [String(row.addr), row]))
+          /** @type {any[]} */
+          const reordered = []
+          for (const entry of reranked) {
+            const row = byAddr.get(entry.addr)
+            if (row === undefined) continue
+            reordered.push({ ...row, score: entry.score })
+            byAddr.delete(entry.addr)
+          }
+          // 没被向量索引覆盖的候选排在后面（它们的信息更少，但不该被丢弃）。
+          for (const row of byAddr.values()) reordered.push(row)
+          rows = reordered
+          effectiveTier = /** @type {any} */ (this.rerankerTier ?? 'api')
+        }
+      } catch (error) {
+        this.lastRerankError = error instanceof Error ? error.message : String(error)
+      }
+    }
+
     const hits = rows.slice(0, k).map((row) => ({
       addr: /** @type {string} */ (row.addr),
       kind: /** @type {string} */ (row.kind),
@@ -132,13 +181,34 @@ export class MemoryService {
       canonicalJson({
         hits: hits.map((hit) => [hit.addr, hit.rev, hit.status, roundScore(hit.score)]),
         missKeys,
-        tier: 'fts',
-        model: null,
-        dim: null,
+        tier: effectiveTier,
+        // 模型与维度进 digest：换模型即 digest 变化，**不会静默给出"看起来
+        // 一样"的结果**。这是向量档"有条件的确定性"的落法。
+        model: this.rerankModel,
+        dim: this.rerankDim,
       }),
     )
 
-    return { hits, missKeys, digest, tier: 'fts', timedOut, asOf }
+    return { hits, missKeys, digest, tier: /** @type {any} */ (effectiveTier), timedOut, asOf }
+  }
+
+  /**
+   * 注入向量精排能力。
+   *
+   * 签名选择 async 是为了让 API 档的查询嵌入可以发一次网络请求；本地档
+   * 直接返回 Promise 也无妨。
+   *
+   * `reranker` 返回 `null` 表示"这次精排不生效"（比如嵌入失败），召回退回
+   * 纯 FTS——**不抛错**，因为没有任何向量是常规状态。
+   *
+   * @param {((query: string, candidates: any[]) => Promise<{ addr: string, score: number }[] | null>) | null} reranker
+   * @param {{ tier?: string, model?: string, dim?: number }} [meta]
+   */
+  setReranker(reranker, meta = {}) {
+    this.reranker = reranker
+    this.rerankerTier = meta.tier ?? null
+    this.rerankModel = meta.model ?? null
+    this.rerankDim = meta.dim ?? null
   }
 
   /**

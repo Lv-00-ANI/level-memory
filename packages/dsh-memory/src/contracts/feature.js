@@ -1,4 +1,4 @@
-﻿/**
+/**
  * 特征开关契约 —— 六项增强的统一接口与三态纪律。
  *
  * ## 三态纪律（本项目最硬的一条纪律）
@@ -67,6 +67,13 @@ export const FEATURE_NAMES = /** @type {const} */ ([
  * feature 的产物，就必须走 `contracts/` 里公开的类型，而这会被 code review
  * 和 `test/architecture.spec.js` 看见。
  *
+ * ## 可选能力为什么用 `undefined` 而不是抛错
+ *
+ * 每一项可选能力都对应一个"宿主可能不提供"的事实（没有 onnx 运行时、
+ * 没有 compaction 服务、没有 section 重注册入口）。用 `undefined` 表达
+ * **能力缺失**，让 feature 自己决定是降级还是不可用；抛错会把"环境差异"
+ * 变成"程序缺陷"，而两者需要完全不同的处置。
+ *
  * @typedef {object} FeatureContext
  * @property {(level: 'debug'|'info'|'warn'|'error', message: string, detail?: unknown) => void} log
  *   结构化日志。实现方负责脱敏与限流。
@@ -76,9 +83,22 @@ export const FEATURE_NAMES = /** @type {const} */ ([
  * @property {(name: string) => string | undefined} env
  *   只读环境变量读取（用于 `apiKeyEnv` 这类「只存变量名、不落盘明文」的配置）。
  * @property {string} dataDir 本插件数据目录的绝对路径。
- * @property {(summary: string) => Promise<void>} audit
+ * @property {(summary: string, detail?: unknown) => Promise<void>} audit
  *   写一条审计记录。feature 的每个**影响 prompt 字节或记忆状态**的动作都必须
  *   调用它（不变式 I8）。
+ * @property {any} [store] 已打开的 sqlite 存储（向量索引与衰减需要写库）。
+ * @property {any} [memory] 记忆服务（store/recall 接口）。
+ * @property {any} [llm] 宿主 LLM 能力：`{ complete(prompt: string): Promise<string> }`。
+ *   由入口按当前轮路由注入；缺失时 llmExtraction 报 `unavailable`。
+ * @property {((order: number) => Promise<{ ok: boolean, detail?: string }>) } [reorderPreamble]
+ *   重注册记忆 preamble 的 order；缺失时 pPin 退化为「只检测」。
+ * @property {any} [compactRegion] 宿主 `ctx.compaction.compactRegion` 的绑定。
+ * @property {(() => any[]) } [surfaceNodes]
+ *   读取当前会话 surface 节点（`{ seq, type, toolCalls? }`）。
+ * @property {((text: string) => Promise<number[]>) } [tokenizer]
+ *   模型词表的 BPE 分词器；缺失时 embeddingLocal 报 `unavailable`（并说明缺的正是它）。
+ * @property {(texts: readonly string[], purpose?: 'query'|'document') => Promise<Float32Array[]>} [embedQuery]
+ *   把查询文本转成向量（由当前生效的向量档提供）。
  */
 
 /**

@@ -1,4 +1,4 @@
-/**
+﻿/**
  * 配置加载 —— 从独立 YAML 读取，热生效，失败保留旧值。
  *
  * ## 为什么配置不在 Cordis config 里
@@ -365,20 +365,76 @@ export function parseYamlLite(text) {
 
 /**
  * 递归解析一个缩进块。
+ *
+ * ## 列表项支持三种形状
+ *
+ * ```yaml
+ * items:
+ *   - plain            # 标量
+ *   - [a, b]           # 行内数组
+ *   - kind: task_state # 映射（首键与 `- ` 同行）
+ *     halfLifeTurns: 10
+ * ```
+ *
+ * 第三种是**最常用**的一种（规则表、策略表几乎都这么写）。最初的实现只支持
+ * 前两种，于是 `- kind: task_state` 后面的 `halfLifeTurns` 会被当成"意外缩进"
+ * 报错——用户按最自然的方式写配置就会失败，而且错误信息只说"缩进不对"，
+ * 指不到真正的原因。
+ *
  * @param {Array<{ indent: number, content: string, line: number }>} rows
  * @param {number} start
  * @param {number} indent
  * @returns {{ value: unknown, next: number, error?: string }}
  */
 function parseBlock(rows, start, indent) {
-  if (rows[start].content.startsWith('- ')) {
+  if (rows[start].content.startsWith('- ') || rows[start].content === '-') {
     /** @type {unknown[]} */
     const list = []
     let index = start
     while (index < rows.length && rows[index].indent === indent) {
       const row = rows[index]
-      if (!row.content.startsWith('- ')) break
-      list.push(parseScalar(row.content.slice(2).trim(), row.line))
+      if (!row.content.startsWith('-')) break
+      const itemText = row.content === '-' ? '' : row.content.slice(2).trim()
+
+      // 情况一：空项 —— 下一行是更深缩进的子块。
+      if (itemText.length === 0) {
+        const nextRow = rows[index + 1]
+        if (nextRow !== undefined && nextRow.indent > indent) {
+          const child = parseBlock(rows, index + 1, nextRow.indent)
+          if (child.error !== undefined) return { value: null, next: index, error: child.error }
+          list.push(child.value)
+          index = child.next
+          continue
+        }
+        list.push(null)
+        index += 1
+        continue
+      }
+
+      // 情况二：`key: value` 形式 —— 这是一个映射项。
+      //
+      // 判定条件：含冒号，且冒号后是空白或行尾（排除 URL 里的 `https://`）。
+      const colonIndex = findMappingColon(itemText)
+      if (colonIndex > 0) {
+        // 把首键伪造成一条与后续键同缩进的行，复用映射解析器。
+        // 伪行的 indent 取 `indent + 2`（`- ` 占两格），后续键通常也在这层。
+        const baseIndent = indent + 2
+        /** @type {Array<{ indent: number, content: string, line: number }>} */
+        const synthetic = [{ indent: baseIndent, content: itemText, line: row.line }]
+        let scan = index + 1
+        while (scan < rows.length && rows[scan].indent > indent) {
+          synthetic.push({ indent: Math.max(rows[scan].indent, baseIndent), content: rows[scan].content, line: rows[scan].line })
+          scan += 1
+        }
+        const child = parseBlock(synthetic, 0, baseIndent)
+        if (child.error !== undefined) return { value: null, next: index, error: child.error }
+        list.push(child.value)
+        index = scan
+        continue
+      }
+
+      // 情况三：标量或行内数组。
+      list.push(parseScalar(itemText, row.line))
       index += 1
     }
     return { value: list, next: index }
@@ -391,9 +447,11 @@ function parseBlock(rows, start, indent) {
     const row = rows[index]
     if (row.indent < indent) break
     if (row.indent > indent) return { value: null, next: index, error: `unexpected indent at line ${row.line}` }
-    const colon = row.content.indexOf(':')
+    // 用 findMappingColon 而不是 indexOf：键可能带引号（`'a:b': 1`），
+    // 值可能含协议冒号（`https://`）。直接 indexOf 会切错位置。
+    const colon = findMappingColon(row.content)
     if (colon <= 0) return { value: null, next: index, error: `expected \`key: value\` at line ${row.line}` }
-    const key = row.content.slice(0, colon).trim()
+    const key = unquote(row.content.slice(0, colon).trim())
     const rest = row.content.slice(colon + 1).trim()
     if (rest.length > 0) {
       map[key] = parseScalar(rest, row.line)
@@ -416,6 +474,38 @@ function parseBlock(rows, start, indent) {
 }
 
 /**
+ * 找出一个 `key: value` 字符串里那个真正的映射冒号。
+ *
+ * 为什么不能简单用 `indexOf(':')`：值里可能含冒号，最典型的是 URL
+ * （`url: https://example.com`）。判定冒号后必须紧跟空白或行尾，才能排除
+ * `https:` 这种「协议冒号」。
+ *
+ * 同时跳过引号内的冒号，避免把 `'a:b': 1` 这类键切错。
+ *
+ * @param {string} text
+ * @returns {number} 冒号位置；不是映射形式时返回 -1。
+ */
+function findMappingColon(text) {
+  let inSingle = false
+  let inDouble = false
+  for (let index = 0; index < text.length; index += 1) {
+    const char = text[index]
+    if (char === "'" && !inDouble) {
+      inSingle = !inSingle
+      continue
+    }
+    if (char === '"' && !inSingle) {
+      inDouble = !inDouble
+      continue
+    }
+    if (char !== ':' || inSingle || inDouble) continue
+    const next = text[index + 1]
+    if (next === undefined || next === ' ' || next === '\t') return index
+  }
+  return -1
+}
+
+/**
  * 解析标量。
  * @param {string} text
  * @param {number} line
@@ -433,8 +523,21 @@ function parseScalar(text, line) {
   if (text === 'null' || text === '~') return null
   if (/^-?\d+$/u.test(text)) return Number.parseInt(text, 10)
   if (/^-?\d*\.\d+$/u.test(text)) return Number.parseFloat(text)
-  if ((text.startsWith("'") && text.endsWith("'")) || (text.startsWith('"') && text.endsWith('"'))) {
-    return text.slice(1, -1)
+  return unquote(text)
+}
+
+/**
+ * 去掉包裹的引号（成对才算）。
+ * @param {string} text
+ * @returns {string}
+ */
+function unquote(text) {
+  if (text.length >= 2) {
+    const first = text[0]
+    const last = text[text.length - 1]
+    if ((first === "'" && last === "'") || (first === '"' && last === '"')) {
+      return text.slice(1, -1)
+    }
   }
   return text
 }

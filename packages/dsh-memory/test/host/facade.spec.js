@@ -128,14 +128,14 @@ describe('门面：装配', () => {
     assert.equal(instance.describe().storage.state, 'ok')
   })
 
-  test('记忆可写入与召回', () => {
+  test('记忆可写入与召回', async () => {
     const instance = new MemoryFacade({ dataDir })
     facade = instance
     instance.start()
     instance.workspaceKey = '/w'
     instance.sessionKey = 's1'
     instance.memory.store_memory({ body: '用户偏好中文回答', kind: 'preference' })
-    const result = instance.memory.recall({ query: '中文', scope: 'workspace', scopeKey: '/w', k: 5 })
+    const result = await instance.memory.recall({ query: '中文', scope: 'workspace', scopeKey: '/w', k: 5 })
     assert.equal(result.hits.length, 1)
   })
 

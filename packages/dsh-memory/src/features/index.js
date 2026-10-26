@@ -1,4 +1,4 @@
-﻿/**
+/**
  * Feature 注册表 —— 六项增强的统一装载器。
  *
  * ## 一条铁律的落地
@@ -58,6 +58,8 @@ export class FeatureRegistry {
     this.states = new Map()
     /** @type {Map<string, unknown>} 各 feature 的配置快照，便于热更新比对。 */
     this.configs = new Map()
+    /** @type {((featureName: string, state: import('../contracts/index.js').FeatureState) => void) | null} */
+    this.onActivated = null
   }
 
   /**
@@ -99,7 +101,28 @@ export class FeatureRegistry {
     }
     const state = normalizeFeatureState(/** @type {any} */ (featureName), raw)
     this.states.set(featureName, state)
+    // 激活完成后，把"有运行时句柄"的事实通知宿主。门面据此取走具体对象
+    // （EmbeddingClient / DecayScheduler / Extractor）。
+    //
+    // 为什么用回调而不是让门面轮询 `isServing()`：`isServing` 只说明"能用"，
+    // 门面还需要**具体对象**才能驱动它。让 feature 通过模块级 `getActive()`
+    // 暴露对象、门面在回调里取走，是最简单且不引入循环依赖的做法。
+    if (typeof this.onActivated === 'function') {
+      try {
+        this.onActivated(featureName, state)
+      } catch {
+        // 回调失败不影响 feature 状态本身。
+      }
+    }
     return state
+  }
+
+  /**
+   * 注册"激活完成"回调。
+   * @param {(featureName: string, state: import('../contracts/index.js').FeatureState) => void} callback
+   */
+  setActivatedListener(callback) {
+    this.onActivated = callback
   }
 
   /**

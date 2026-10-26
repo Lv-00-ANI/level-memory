@@ -1,4 +1,4 @@
-﻿/**
+/**
  * SQLite 后端 —— 记忆的持久化与检索。
  *
  * ## 为什么用 `node:sqlite` 而不是 better-sqlite3
@@ -406,6 +406,62 @@ export class SqliteStore {
       .prepare(sql)
       .all(params.matchExpression, ...scopeParams, ...params.statuses, params.asOf, params.limit)
       .map(toHit)
+  }
+
+  /**
+   * 列出可参与衰减计算的条目。
+   *
+   * 只取**可召回**状态（`active` / `superseded`）：已遗忘与已过期的条目
+   * 不参与召回，衰减它们没有意义，还会白白消耗写回带宽。
+   *
+   * 按 `rev DESC` 取最新的一批：新记忆对排序的影响更大，旧的即使权重
+   * 略有偏差也不影响结果。
+   *
+   * @param {number} [limit]
+   * @returns {{ addr: string, kind: string, createdTurn: number, weight: number }[]}
+   */
+  listDecayCandidates(limit = 1000) {
+    const rows = this.requireDb()
+      .prepare(
+        `SELECT addr, kind, created_turn, weight FROM memories
+         WHERE status IN ('active', 'superseded')
+         ORDER BY rev DESC LIMIT ?`,
+      )
+      .all(limit)
+    return rows.map((row) => ({
+      addr: String(row.addr),
+      kind: String(row.kind),
+      createdTurn: Number(row.created_turn ?? 0),
+      weight: Number(row.weight ?? 1),
+    }))
+  }
+
+  /**
+   * 批量写回权重。
+   *
+   * 单事务：部分成功会让权重处于"一半已衰减一半没衰减"的中间态，而衰减是
+   * 基于 age 的绝对计算——中间态不会自我修复，只会让下次计算结果对不上。
+   *
+   * @param {readonly { addr: string, weight: number }[]} updates
+   * @returns {number} 实际更新的行数。
+   */
+  applyWeights(updates) {
+    if (updates.length === 0) return 0
+    const db = this.requireDb()
+    const statement = db.prepare('UPDATE memories SET weight = ? WHERE addr = ?')
+    db.exec('BEGIN')
+    try {
+      let changed = 0
+      for (const update of updates) {
+        const result = statement.run(update.weight, update.addr)
+        changed += Number(result.changes ?? 0)
+      }
+      db.exec('COMMIT')
+      return changed
+    } catch (error) {
+      db.exec('ROLLBACK')
+      throw error
+    }
   }
 
   /**

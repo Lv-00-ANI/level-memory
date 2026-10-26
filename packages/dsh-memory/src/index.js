@@ -30,7 +30,8 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { estimateTokens } from './core/budget.js'
 import { MemoryFacade } from './host/facade.js'
-import { CONTRIBUTION_NAMES, CONTRIBUTION_ORDERS, Render, hashRendering, preambleText } from './host/contributions.js'
+import { CONTRIBUTION_NAMES, Render, hashRendering, preambleText } from './host/contributions.js'
+import { ContributionManager } from './host/contributions-manager.js'
 
 /** 插件在 Loader 里的名字。 */
 export const name = 'dsh-memory'
@@ -121,57 +122,21 @@ export function apply(ctx, config) {
 
   // ── 1. 注册 prompt 贡献 ────────────────────────────────────────
   //
-  // `text` 用**函数**而不是字符串：这样每一轮组装 prompt 时读的是当前内存
-  // 里的槽内容，而不是注册时的快照。这让"槽内容随轮次变化"成为可能，同时
-  // 不需要重注册贡献（重注册会改变 contribution 序列，违反 I1）。
-  try {
-    ctx.systemPrompt.section({
-      name: CONTRIBUTION_NAMES.PREAMBLE,
-      order: CONTRIBUTION_ORDERS.PREAMBLE,
-      // P 段必须逐字节稳定（I4）：这里返回的是一个常量字符串，不含任何
-      // 动态内容。**不要**在这里拼接轮次、时间、计数或记忆条目。
-      text: () => preambleText(),
-      interpolate: false,
-    })
-
-    ctx.systemPrompt.context({
-      name: CONTRIBUTION_NAMES.DIGEST,
-      order: CONTRIBUTION_ORDERS.DIGEST,
-      text: () => Render.digest(memory.digestText),
-      interpolate: false,
-    })
-
-    ctx.systemPrompt.context({
-      name: CONTRIBUTION_NAMES.STATE,
-      order: CONTRIBUTION_ORDERS.STATE,
-      text: () => Render.state(memory.stateText),
-      interpolate: false,
-    })
-
-    ctx.systemPrompt.context({
-      name: CONTRIBUTION_NAMES.SLOT,
-      order: CONTRIBUTION_ORDERS.SLOT,
-      // 渲染是槽内容的纯函数（见 contributions.js 的文件头）。
-      //
-      // 渲染时顺带记录本轮各段的 token 估计——这是 Z2 反推缓存点所需的分段
-      // 信息（没有 `|P|` 与 `|Z3|` 就无法判断命中的是哪一段）。记录放在渲染
-      // 里而不是另行计算，是因为**渲染与这几段长度天然同时发生**，分开放会
-      // 产生"记录的长度与实际发出去的不一致"的窗口。
-      text: () => {
-        const rendered = Render.slot(memory.slot?.items ?? [])
-        recordAssembly(memory, rendered)
-        return rendered
-      },
-      interpolate: false,
-    })
-  } catch (error) {
-    log('error', 'dsh-memory could not register prompt contributions', error)
+  // 走 ContributionManager 而不是直接调 `ctx.systemPrompt.*`，因为 `pPin`
+  // 需要"改 order 后重注册"的能力，而 manager 提供那条路径（含失败回滚）。
+  const contributions = new ContributionManager({ systemPrompt: ctx.systemPrompt, memory, log })
+  const registered = contributions.registerAll()
+  if (registered.failed.length > 0) {
     memory.startupWarnings.push({
       name: 'systemPrompt',
-      state: 'unavailable',
-      reason: error instanceof Error ? error.message : String(error),
+      state: registered.ok.length > 0 ? 'degraded' : 'unavailable',
+      reason: `could not register: ${registered.failed.map((entry) => `${entry.name} (${entry.reason})`).join(', ')}`,
     })
   }
+  // 把重注册能力交给门面，`pPin` 通过它改 preamble 的 order。
+  memory.setPreambleReorderer((order) => contributions.reorderPreamble(order))
+  // 槽渲染时回填分段信息（Z2 反推缓存点需要 |P| 与 |Z3|）。
+  memory.onSlotRendered = (rendered) => recordAssembly(memory, rendered)
 
   // ── 2. 监听会话事件，采集缓存观测 ──────────────────────────────
   //
@@ -195,6 +160,51 @@ export function apply(ctx, config) {
     })
   }
 
+  // ── 2b. 每轮结束时驱动增强（衰减 / 抽取 / 重排）────────────────
+  //
+  // `turn-stopping` 是串行事件，**阻塞它会让用户感受到延迟**。所以这里只
+  // 发起 `driveFeatures()` 而不 await：投递即返回，队列在后台跑。
+  try {
+    ctx.on('agent/turn-stopping', () => {
+      void memory.driveFeatures({ mutationHappening: false }).catch((error) => {
+        log('warn', 'dsh-memory feature drive failed', error)
+      })
+    })
+  } catch (error) {
+    log('warn', 'dsh-memory could not subscribe to turn-stopping', error)
+  }
+
+  // ── 2c. 注入宿主能力（surface / compaction / 分词器）───────────
+  //
+  // 这些能力**可能不存在**（composition 不同）。用可选探测而不是硬依赖：
+  // 缺失时对应的 feature 会如实报 unavailable 并说明缺什么。
+  const compactionService = ctx.get('compaction')
+  if (compactionService !== null && compactionService !== undefined) {
+    memory.setHostCapabilities({
+      compactRegion: compactionService.compactRegion.bind(compactionService),
+      surfaceNodes: () => {
+        try {
+          // 当前会话的 surface 节点；`ctx.agent` 在事件上下文里可用，
+          // 拿不到时返回空数组（feature 会报 degraded）。
+          const agent = typeof ctx.agent === 'function' ? ctx.agent() : undefined
+          const session = agent?.session ?? agent
+          const nodes = session?.surface?.nodes
+          if (!Array.isArray(nodes)) return []
+          return nodes.map((seq) => {
+            const event = session.eventAt?.(seq)
+            const calls = event?.data?.message?.content?.filter?.((block) => block.type === 'tool-call')?.length
+            return { seq, type: event?.type ?? 'unknown', toolCalls: typeof calls === 'number' ? calls : 0 }
+          })
+        } catch {
+          return []
+        }
+      },
+    })
+  }
+  if (typeof ctx.tokenizer === 'function') {
+    memory.tokenizer = ctx.tokenizer
+  }
+
   // ── 3. 注册工具 ────────────────────────────────────────────────
   try {
     registerTools(ctx, memory, log)
@@ -210,6 +220,7 @@ export function apply(ctx, config) {
   // ── 4. 卸载时释放资源 ──────────────────────────────────────────
   ctx.on('dispose', () => {
     try {
+      contributions.releaseAll()
       memory.stop()
     } catch {
       // 卸载失败不应影响宿主退出。
@@ -392,11 +403,11 @@ function registerTools(ctx, memory, log) {
         return [{ type: 'text', text: `${lines.join('\n')}\n\n(recall tier: ${value.tier})` }]
       },
     },
-    execute(args) {
+    async execute(args) {
       const service = memory.memory
       if (service === null) throw new Error('memory database is unavailable')
       const k = Math.min(20, Math.max(1, Number(args.k ?? 5) || 5))
-      const result = service.recall({
+      const result = await service.recall({
         query: String(args.query ?? ''),
         scope: 'workspace',
         scopeKey: memory.workspaceKey,
@@ -410,7 +421,10 @@ function registerTools(ctx, memory, log) {
       return {
         hits,
         tier: result.tier,
-        note: 'fts is keyword matching, not semantic recall; results are not ranked by meaning',
+        note:
+          result.tier === 'fts'
+            ? 'fts is keyword matching (CJK bigram + BM25), not semantic recall; results are not ranked by meaning'
+            : `results were re-ranked with ${result.tier} embeddings, but candidates still come from keyword matching first`,
       }
     },
   })
