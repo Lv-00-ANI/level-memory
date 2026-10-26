@@ -1,0 +1,18 @@
+# 统一换行符为 LF。
+#
+# 为什么强制 LF：这个项目的产物会在 Windows / Linux / macOS 上被同一条命令
+# （`node --test`）读取与比较。源码里有一个测试专门断言"渲染结果逐字节相同"，
+# 而 CRLF 与 LF 会让同一段文本产生不同的哈希——一条在 Windows 上通过、在
+# Linux 上失败的测试是最难查的一类。
+#
+# 例外：`.cmd` / `.bat` 必须是 CRLF，否则 Windows 的 cmd.exe 无法正确解析。
+* text=auto eol=lf
+
+*.cmd text eol=crlf
+*.bat text eol=crlf
+
+# 二进制与资源文件不做换行转换。
+*.png binary
+*.ico binary
+*.db binary
+*.onnx binary
