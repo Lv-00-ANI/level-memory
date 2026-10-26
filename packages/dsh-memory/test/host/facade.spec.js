@@ -94,7 +94,7 @@ describe('配置：热更新与降级', () => {
     // 本次 reload 有 error，因此保留旧配置；但 issues 必须可见。
     const described = instance.config.describe()
     // 只看 error/warning：`info` 级是"模板新增字段提示"，与本次断言无关。
-    const actionable = described.issues.filter((issue) => issue.level !== 'info')
+    const actionable = described.issues.filter((issue) => issue.level !== 'info' && issue.path !== 'version')
     assert.ok(actionable.length > 0, 'the invalid field must be reported')
     assert.equal(actionable[0].path, 'injection.slot.maxTokensTotal')
   })
@@ -118,7 +118,7 @@ describe('配置：热更新与降级', () => {
     const next = instance.config.reload()
     assert.ok(next !== undefined)
     // 过滤掉 info（模板新增字段提示），只验证"未识别键"这一条。
-    const issues = instance.config.describe().issues.filter((issue) => issue.level !== 'info')
+    const issues = instance.config.describe().issues.filter((issue) => issue.level !== 'info' && issue.path !== 'version')
     assert.equal(issues.length, 1)
     assert.equal(issues[0].level, 'warning')
     assert.equal(issues[0].path, 'unknownTopLevel')
@@ -348,6 +348,51 @@ describe('装配顺序（真实 bug 回归）', () => {
       instance.stop()
     } finally {
       // Windows 上 sqlite 文件可能仍被短暂持有；清理失败不影响断言结论。
+      try { rmSync(dir, { recursive: true, force: true }) } catch { /* ignore */ }
+    }
+  })
+})
+
+describe('配置：版本迁移提示', () => {
+  test('旧版本配置文件给出警告并说明哪些默认值不会生效', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'dsh-mig-'))
+    try {
+      // 真实的旧配置形态：version 1 + 旧模板写下的 llmExtraction: false。
+      writeFileSync(
+        join(dir, 'config.yaml'),
+        ['version: 1', 'features:', '  llmExtraction:', '    enabled: false', '    reuseRoute: true'].join('\n'),
+        'utf8',
+      )
+      const instance = new MemoryFacade({ dataDir: dir })
+      instance.start()
+      try {
+        const issues = instance.config.describe().issues
+        const migration = issues.find((issue) => issue.path === 'version')
+        assert.ok(migration !== undefined, 'a stale config version must be reported')
+        assert.equal(migration.level, 'warning')
+        // 必须**点名**哪些项不会生效，否则用户不知道该改什么。
+        assert.match(migration.message, /features\.llmExtraction\.enabled/)
+        assert.match(migration.message, /will NOT take effect/)
+        // **不自动改写**：用户文件里的值继续生效，这是刻意的。
+        assert.equal(instance.config.current.features.llmExtraction.enabled, false)
+      } finally {
+        instance.stop()
+      }
+    } finally {
+      try { rmSync(dir, { recursive: true, force: true }) } catch { /* ignore */ }
+    }
+  })
+
+  test('新版本配置不给迁移提示', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'dsh-mig2-'))
+    try {
+      const instance = new MemoryFacade({ dataDir: dir })
+      instance.start()
+      instance.config.reload()
+      const issues = instance.config.describe().issues
+      assert.equal(issues.some((issue) => issue.path === 'version'), false)
+      instance.stop()
+    } finally {
       try { rmSync(dir, { recursive: true, force: true }) } catch { /* ignore */ }
     }
   })

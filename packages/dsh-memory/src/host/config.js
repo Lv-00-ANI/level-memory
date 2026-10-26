@@ -35,6 +35,49 @@ import { readFileSync, writeFileSync, existsSync, mkdirSync, renameSync, watchFi
 import { dirname, join, resolve } from 'node:path'
 
 /**
+ * 当前配置格式版本。
+ *
+ * ## 为什么需要它
+ *
+ * 升级插件时，**旧配置文件里的值会盖住新默认值**。这在一般情况下是对的
+ * （用户的显式选择应当保留），但对"旧模板替用户写下的值"是错的：
+ *
+ * 旧模板里有 `llmExtraction: enabled: false`。用户从没选过它，那是我们当时
+ * 的默认值。新版本把默认改成 `true` 之后，用户的文件里那个 `false` 会继续
+ * 生效——**升级不会带来新行为，而且没有任何迹象**。
+ *
+ * 我们无法区分"用户显式写了 false"与"旧模板写了 false"。所以这里的做法是
+ * **不自动改写，但明确告知**：版本不匹配时给一条 warning，列出改了默认值的
+ * 项与对应片段，让用户自己决定。
+ *
+ * 静默改写用户配置比不升级更糟——那是把"我们改了主意"伪装成"你的选择"。
+ */
+export const CURRENT_CONFIG_VERSION = 2
+
+/**
+ * 每次升版本时的默认值变更清单。
+ *
+ * 只用于**告知**，不用于自动迁移。
+ */
+export const CONFIG_MIGRATIONS = Object.freeze([
+  {
+    from: 1,
+    to: 2,
+    changes: [
+      {
+        path: 'features.llmExtraction.enabled',
+        was: false,
+        now: true,
+        why: '记忆写入对模型无感、由系统自动完成，是核心行为而不是可选增强',
+      },
+      { path: 'recall.llmRerank', was: undefined, now: true, why: '没有向量档时用会话模型做语义精排' },
+      { path: 'memory.isolation', was: undefined, now: 'session', why: '默认按会话隔离记忆' },
+      { path: 'memory.consolidateEveryTurns', was: undefined, now: 50, why: 'AI 整理记忆库默认开启' },
+    ],
+  },
+])
+
+/**
  * 内置默认配置 —— 与"纯本地零依赖无干涉"原则一一对应。
  *
  * 每一项都写了它为什么是这个值。改默认值前请先读那一行注释：这些数字不是
@@ -43,7 +86,7 @@ import { dirname, join, resolve } from 'node:path'
  * @type {Record<string, unknown>}
  */
 export const DEFAULT_CONFIG = Object.freeze({
-  version: 1,
+  version: CURRENT_CONFIG_VERSION,
 
   storage: {
     // 数据目录留空 = 由宿主传入的 dataDir 决定（$DSH_HOME/storages/dsh-memory）。
@@ -284,6 +327,9 @@ export class ConfigManager {
     // 这里只报告"模板里有、你的文件里没有"的**叶子键**，且只报一次（由
     // `templateGeneration` 记录已提示过的版本）。
     detectMissingTemplateKeys(parsed.value, issues)
+
+    // 版本迁移提示：旧文件里"我们自己写下的默认值"会盖住新默认值。
+    detectVersionMigration(parsed.value, issues)
 
     const validated = validate(merged, issues)
 
@@ -908,6 +954,47 @@ function detectMissingTemplateKeys(provided, issues) {
 }
 
 /**
+ * 检测配置版本落后并给出迁移提示。
+ *
+ * ## 为什么只提示、不改写
+ *
+ * 旧配置文件里有 `features.llmExtraction.enabled: false`——那是**旧模板**
+ * 替用户写的，不是用户的选择。新版本把默认改成了 `true`，但文件里的
+ * `false` 会继续生效，于是**升级不会带来新行为，且没有任何迹象**。
+ *
+ * 我们无法区分"用户显式写了 false"与"旧模板写了 false"。两种处理都有代价：
+ *
+ *   - 自动改写：可能覆盖用户的明确选择，而且把"我们改了主意"伪装成"你的选择"
+ *   - 不提示：用户永远停在旧行为上，以为升级已经生效
+ *
+ * 所以取第三条路：**明确告知，让用户决定**。提示里给出可直接粘贴的片段。
+ *
+ * @param {Record<string, unknown>} provided
+ * @param {ConfigIssue[]} issues
+ */
+function detectVersionMigration(provided, issues) {
+  const raw = provided?.version
+  const fileVersion = typeof raw === 'number' && Number.isFinite(raw) ? raw : 1
+  if (fileVersion >= CURRENT_CONFIG_VERSION) return
+
+  for (const migration of CONFIG_MIGRATIONS) {
+    if (fileVersion >= migration.to) continue
+    const changes = migration.changes
+      .map((change) => `${change.path} (was ${JSON.stringify(change.was)}, now ${JSON.stringify(change.now)}: ${change.why})`)
+      .join('; ')
+    issues.push({
+      level: 'warning',
+      path: 'version',
+      message:
+        `your config.yaml is version ${fileVersion}, the current format is ${CURRENT_CONFIG_VERSION}. ` +
+        `The values already in your file keep overriding the new defaults, so these changes will NOT take effect until you update it: ${changes}. ` +
+        'Edit the file (or delete it after backing up to regenerate a fully commented template) and set version: 2.',
+      received: fileVersion,
+    })
+  }
+}
+
+/**
  * 判断是否为普通对象（排除数组与 null）。
  * @param {unknown} value
  * @returns {boolean}
@@ -927,7 +1014,7 @@ export function renderTemplate() {
 # 每次成功重载前会把旧文件备份为 config.yaml.bak。
 # 校验失败的字段会降级为默认值，并在 memory_stats 工具输出里报告。
 
-version: 1
+version: 2
 
 storage:
   # 留空 = 使用 $DSH_HOME/storages/dsh-memory

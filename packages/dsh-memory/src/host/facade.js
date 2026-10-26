@@ -145,6 +145,15 @@ export class MemoryFacade {
     this.lastInjection = null
     /** @type {Record<string, unknown> | null} 最近一次抽取的结果（诊断用）。 */
     this.lastExtraction = null
+    /**
+     * 最近一次**真的写入了记忆**的抽取结果。
+     *
+     * 与 `lastExtraction` 分开的理由：实时提取成功后，轮末那次往往只看到
+     * 助手回答而被闸门拦下，于是 `last` 显示 "gated"。用户刚看到记忆被写入，
+     * 转头在 memory_stats 里却看到"没有信号"，会以为没工作。
+     * @type {Record<string, unknown> | null}
+     */
+    this.lastStoredExtraction = null
     /** @type {number} 累计注入条数。 */
     this.injectedTotal = 0
     /** @type {number} 上一轮观测到的 prompt 总量（Z4 估 R 窗口用）。 */
@@ -1330,6 +1339,17 @@ export class MemoryFacade {
         ...(result.reason === undefined ? {} : { reason: result.reason }),
       }
       if (result.stored > 0) {
+        // 单独记一份"最近一次真的写入了记忆"的结果。
+        //
+        // 为什么需要：实时提取成功后，轮末那次往往只看到助手回答而被闸门
+        // 拦下，于是 `last` 会显示 "gated"——用户刚看到记忆被写入，转头
+        // 在 memory_stats 里却看到"没有信号"，会以为没工作。
+        this.lastStoredExtraction = {
+          turn: this.turn,
+          path: result.path,
+          stored: result.stored,
+          signals: verdict.kinds,
+        }
         this.auditor?.append('extraction', {
           turn: this.turn,
           path: result.path,
@@ -1516,6 +1536,7 @@ export class MemoryFacade {
       },
       extraction: {
         last: this.lastExtraction,
+        lastStored: this.lastStoredExtraction,
         transcript: this.transcript.describe(),
       },
       // S0 / S1 是 prompt 里的两个段，它们有内容才说明"三段式"真的成立。

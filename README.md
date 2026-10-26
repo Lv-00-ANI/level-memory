@@ -1,6 +1,6 @@
 ﻿# dsh-memory
 
-> 给 \\\[DeepSeek-Harness](https://github.com/deepseek-ai/deepseek-harness) 的\\\*\\\*缓存感知记忆插件\\\*\\\*。
+> 给 \\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\[DeepSeek-Harness](https://github.com/deepseek-ai/deepseek-harness) 的\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\*\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\*缓存感知记忆插件\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\*\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\*。
 >
 > 默认纯本地、零依赖、零外部调用；六项增强各自独立开关。
 
@@ -55,14 +55,14 @@
 dsh plugin install ./packages/dsh-memory
 ```
 
-或让会话里的 agent 安装（它会调用 `plugin\\\_manager`）：
+或让会话里的 agent 安装（它会调用 `plugin\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\_manager`）：
 
 > 安装 `packages/dsh-memory` 这个 bundle
 
 装完后重启 Harness。首次启动会自动写出配置文件：
 
 ```
-$DSH\\\_HOME/storages/dsh-memory/
+$DSH\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\_HOME/storages/dsh-memory/
 ├── config.yaml        ← 全部配置，改完约 1 秒自动生效
 ├── memory.db          ← 记忆库（sqlite，含 FTS5 索引）
 └── audit/
@@ -74,12 +74,12 @@ $DSH\\\_HOME/storages/dsh-memory/
 
 在任意会话里问模型：
 
-> 用 memory\\\_stats 看看记忆插件的状态
+> 用 memory\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\_stats 看看记忆插件的状态
 
 或直接检查文件是否存在：
 
 ```powershell
-Test-Path "$env:DSH\\\_HOME\\\\storages\\\\dsh-memory\\\\config.yaml"
+Test-Path "$env:DSH\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\_HOME\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\storages\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\dsh-memory\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\config.yaml"
 ```
 
 ### 卸载
@@ -88,7 +88,7 @@ Test-Path "$env:DSH\\\_HOME\\\\storages\\\\dsh-memory\\\\config.yaml"
 dsh plugin remove @level0000x/dsh-memory
 ```
 
-数据目录不会自动删除。要清干净就手动删 `$DSH\\\_HOME/storages/dsh-memory`。
+数据目录不会自动删除。要清干净就手动删 `$DSH\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\_HOME/storages/dsh-memory`。
 
 \---
 
@@ -114,7 +114,7 @@ dsh plugin remove @level0000x/dsh-memory
 
 ## 配置
 
-配置文件是 `$DSH\\\_HOME/storages/dsh-memory/config.yaml`。
+配置文件是 `$DSH\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\_HOME/storages/dsh-memory/config.yaml`。
 
 **为什么配置不在 Cordis config 里**：Cordis 的 config 在装载时解析一次，
 改它需要重载插件；而重载会丢掉缓存点观测的跨轮累积状态——那是缓存估计的
@@ -146,7 +146,7 @@ observer:
 改完保存，约 1 秒自动生效。每次成功重载前会把旧文件备份为 `config.yaml.bak`。
 
 **校验失败不会让插件挂掉**：类型错误的字段降级为默认值，问题在
-`memory\\\_stats` 里可见。
+`memory\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\_stats` 里可见。
 
 \---
 
@@ -185,14 +185,14 @@ observer:
 |`degraded`|能用但有损失，**必带原因**|
 |`unavailable`|不能用，**必带原因**|
 
-`memory\\\_stats` 会逐项如实回显。**绝不把 `unavailable` 显示成 `ok`。**
+`memory\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\_stats` 会逐项如实回显。**绝不把 `unavailable` 显示成 `ok`。**
 
 ### decay 的语义边界（重要）
 
 衰减**只降入选优先级，不删除记录**：
 
 * `weight` 低 → 该记忆不会被选进注入槽
-* 但它仍然 `active`，`memory\\\_search` 仍然**查得到**
+* 但它仍然 `active`，`memory\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\_search` 仍然**查得到**
 * 要真正让它消失，得显式 `forget`（标 tombstone，原文仍保留）
 
 这是「有衰减机制但不自动删」的落法，对应 harness 原则 11（记忆长期保留）。
@@ -212,11 +212,11 @@ pPin 只做两件事：把我们的 preamble 放到**比所有现有 section 更
 
 |工具|用途|
 |-|-|
-|`memory\\\_search`|主动检索：给定查询与可选类型，返回命中条目与 `mem://` 地址|
-|`memory\\\_get`|按地址精确读取一条记忆|
-|`memory\\\_stats`|**诊断**：缓存观测状态、槽使用量、召回档位、审计链状态、各增强项真实状态|
+|`memory\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\_search`|主动检索：给定查询与可选类型，返回命中条目与 `mem://` 地址|
+|`memory\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\_get`|按地址精确读取一条记忆|
+|`memory\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\_stats`|**诊断**：缓存观测状态、槽使用量、召回档位、审计链状态、各增强项真实状态|
 
-`memory\\\_stats` 是理解这个插件在做什么的唯一入口。推荐第一次使用时先看它。
+`memory\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\_stats` 是理解这个插件在做什么的唯一入口。推荐第一次使用时先看它。
 
 \---
 
@@ -227,10 +227,10 @@ pPin 只做两件事：把我们的 preamble 放到**比所有现有 section 更
 **P 段覆盖率** — 系统提示的稳定部分是否每次都被完整命中。应接近 1.0。
 注意 DeepSeek 有 12–30 token 的固定 miss 余量，**永远不存在 100% 命中**。
 
-**尾窗重算占比** — `(prompt\\\_tokens - cached\\\_tokens) / prompt\\\_tokens`。
+**尾窗重算占比** — `(prompt\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\_tokens - cached\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\_tokens) / prompt\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\_tokens`。
 目标 ≤ 30%。若长期高于 50%，通常意味着槽顺序被破坏或 S0 在频繁重建。
 
-**注入的实际价值** — 保守代理：被注入的条目后续是否被 `memory\\\_get` 按地址
+**注入的实际价值** — 保守代理：被注入的条目后续是否被 `memory\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\_get` 按地址
 读过。一条被注入 20 次却从未被引用的记忆，占着预算没有贡献。
 
 ### observer 状态的含义
@@ -238,12 +238,12 @@ pPin 只做两件事：把我们的 preamble 放到**比所有现有 section 更
 |状态|含义|该做什么|
 |-|-|-|
 |`NORMAL`|观测稳定，边界可信|无|
-|`LOW\\\_CONFIDENCE`|样本不足或波动大，边界保守|看 `history` 里的原因|
-|`COLD\\\_START`|刚启动，样本不够|等几轮|
-|`TTL\\\_EXPIRED`|距上次命中超过 TTL|正常事件，下次命中自动恢复|
+|`LOW\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\_CONFIDENCE`|样本不足或波动大，边界保守|看 `history` 里的原因|
+|`COLD\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\_START`|刚启动，样本不够|等几轮|
+|`TTL\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\_EXPIRED`|距上次命中超过 TTL|正常事件，下次命中自动恢复|
 |`ANOMALY`|P 段漂移 / 缓存键变化 / 读数越界|**看审计日志的 reason**|
 
-`LOW\\\_CONFIDENCE` 的两个常见原因：
+`LOW\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\_CONFIDENCE` 的两个常见原因：
 
 * `hit ratio ... below floor 50%` → 缓存几乎没在工作（查 P 段长度、模型路由）
 * `volatility d=... > dHigh=...` → 缓存点真的在动（这是真信号）
@@ -263,7 +263,7 @@ host        装配：config 热更新 / 审计哈希链 / 贡献管理 / 门面
    ↑
 features    六项增强（只依赖 contracts、core/order、features/shared）
    ↑
-index.js    宿主绑定（唯一接触 @deepseek-ai/\\\* 的文件）
+index.js    宿主绑定（唯一接触 @deepseek-ai/\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\* 的文件）
 ```
 
 每一道边界由 `test/architecture.spec.js` 强制——违反一次，测试红一次。
@@ -276,13 +276,13 @@ index.js    宿主绑定（唯一接触 @deepseek-ai/\\\* 的文件）
 cd packages/dsh-memory
 
 # 全部测试（259 项，约 1 秒）
-node --test "test/\\\*\\\*/\\\*.spec.js"
+node --test "test/\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\*\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\*/\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\*.spec.js"
 
 # 分组
-node --test "test/core/\\\*.spec.js"              # 内核算法
-node --test "test/backend/\\\*.spec.js"           # 存储与接口
-node --test "test/host/\\\*.spec.js"              # 装配与配置
-node --test "test/features/\\\*.spec.js"          # 六项增强的实现
+node --test "test/core/\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\*.spec.js"              # 内核算法
+node --test "test/backend/\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\*.spec.js"           # 存储与接口
+node --test "test/host/\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\*.spec.js"              # 装配与配置
+node --test "test/features/\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\*.spec.js"          # 六项增强的实现
 node --test test/architecture.spec.js          # 依赖方向
 node --test test/features-isolation.spec.js    # 增强隔离
 ```
@@ -292,7 +292,7 @@ node --test test/features-isolation.spec.js    # 增强隔离
 
 > 如果你在 Windows 上用系统自带的 `node`（< 24），`node:sqlite` 不可用，
 > 测试会失败。用 DSH 自带的 Node 24：
-> `C:\\\\Users\\\\<you>\\\\AppData\\\\Local\\\\Programs\\\\DeepSeek-Harness\\\\resources\\\\runtime\\\\primary-runtime\\\\dependencies\\\\node\\\\bin\\\\node.exe`
+> `C:\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\Users\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\<you>\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\AppData\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\Local\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\Programs\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\DeepSeek-Harness\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\resources\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\runtime\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\primary-runtime\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\dependencies\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\node\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\bin\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\node.exe`
 
 \---
 
@@ -325,7 +325,7 @@ node --test test/features-isolation.spec.js    # 增强隔离
 |Phase 1|核心算法（Z2 / 价值 / 预算 / 槽）+ slot 注入|✅ 完成|
 |Phase 2|记忆后端（sqlite + FTS5 + bigram）、三接口、三个工具|✅ 完成|
 |Phase 3|六项增强的完整实现|✅ 完成|
-|Phase 4|真实 DeepSeek 实测标定（块粒度、`fixed\\\_miss`、阈值）|⬜ 待做|
+|Phase 4|真实 DeepSeek 实测标定（块粒度、`fixed\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\_miss`、阈值）|⬜ 待做|
 
 **Phase 4 为什么重要**：v6.0 明确要求未标定的参数是 D 级证据，"不得作为验收
 门槛"。当前配置里的 `minValueThreshold: 0.45`、各半衰期等都是初始值，标定后
