@@ -72,6 +72,13 @@ export class TurnTranscript {
      * @type {string}
      */
     this.latestUserText = ''
+    /**
+     * 已处理到的条目位置。
+     *
+     * 实时提取消费过某段内容后，游标推进，轮末的兜底提取就只看到新增部分。
+     * @type {number}
+     */
+    this.cursor = 0
   }
 
   /** 清空，准备下一轮。 */
@@ -79,6 +86,7 @@ export class TurnTranscript {
     this.entries = []
     this.used = { user: 0, assistant: 0, tool: 0 }
     this.dropped = 0
+    this.cursor = 0
     // 注意：**不清空** `latestUserText`。它跨轮保留，因为 `agent/pre-step`
     // 与 `session/event` 的到达顺序不保证——用户消息可能在本轮 step 之前
     // 就记录过，清空会让注入拿不到查询文本。
@@ -165,8 +173,40 @@ export class TurnTranscript {
   }
 
   /**
+   * 渲染**自上次标记以来**新增的内容。
+   *
+   * ## 为什么需要它
+   *
+   * 实时提取意味着"一条值得记的话一出现就抽"，而不是等到轮末。但轮末还要
+   * 再抽一次（补上工具结果里的坑）。如果两次都渲染全文，同一段内容会被抽
+   * 两遍——内容寻址能去重，但**两次模型调用**的账已经花掉了。
+   *
+   * 游标让每段内容只被抽取一次：实时那次消费了用户消息，轮末那次只看到
+   * 助手回答与工具往返。
+   *
+   * @returns {string}
+   */
+  renderDelta() {
+    if (this.cursor >= this.entries.length) return ''
+    return this.entries
+      .slice(this.cursor)
+      .map((entry) => `[${entry.kind}] ${entry.text}`)
+      .join('\n\n')
+  }
+
+  /**
+   * 把游标推到末尾（表示"到这里的内容已被处理"）。
+   * @returns {number} 被消费的条目数。
+   */
+  markExtracted() {
+    const consumed = Math.max(0, this.entries.length - this.cursor)
+    this.cursor = this.entries.length
+    return consumed
+  }
+
+  /**
    * 诊断信息（供 `memory_stats`）。
-   * @returns {{ entries: number, used: Record<string, number>, dropped: number, chars: number }}
+   * @returns {{ entries: number, used: Record<string, number>, dropped: number, chars: number, unextracted: number }}
    */
   describe() {
     return {
@@ -174,6 +214,7 @@ export class TurnTranscript {
       used: { ...this.used },
       dropped: this.dropped,
       chars: this.used.user + this.used.assistant + this.used.tool,
+      unextracted: Math.max(0, this.entries.length - this.cursor),
     }
   }
 }

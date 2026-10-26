@@ -1,4 +1,4 @@
-﻿/**
+/**
  * `llmExtraction` —— 用**当前会话正在用的模型**从对话里抽取记忆。
  *
  * ## 设计前提（用户裁定）
@@ -105,6 +105,8 @@ export class Extractor {
    * @param {(level: string, message: string, detail?: unknown) => void} options.log
    * @param {number} [options.timeoutMs]
    * @param {boolean} [options.allowRuleFallback]
+   * @param {() => { scope: string, scopeKey: string }} [options.scopeProvider]
+   *   作用域来源。默认不提供时用 `store_memory` 的按类型默认值。
    */
   constructor(options) {
     this.memory = options.memory
@@ -113,6 +115,7 @@ export class Extractor {
     this.log = options.log
     this.timeoutMs = options.timeoutMs ?? 20_000
     this.allowRuleFallback = options.allowRuleFallback !== false
+    this.scopeProvider = options.scopeProvider
     /** @type {'llm'|'rule'|'none'} 最近一次抽取实际走的路径。 */
     this.lastPath = 'none'
     /** @type {number} */
@@ -210,6 +213,9 @@ export class Extractor {
    */
   store(items, turn, extractor) {
     const entries = toStoreEntries(items.slice(0, MAX_ITEMS), { turn, extractor })
+    // 作用域由门面给出（会话隔离默认开启时一律写进 session 作用域）。
+    // 不在这里推断：隔离是**用户要的边界**，它优先于按类型推断的默认值。
+    const scope = typeof this.scopeProvider === 'function' ? this.scopeProvider() : undefined
     let written = 0
     for (const entry of entries) {
       try {
@@ -218,6 +224,7 @@ export class Extractor {
           kind: /** @type {any} */ (entry.kind),
           source: entry.source,
           turn: entry.turn,
+          ...(scope === undefined ? {} : { scope: scope.scope, scopeKey: scope.scopeKey }),
         })
         if (!result.deduplicated) written += 1
       } catch (error) {
@@ -295,6 +302,8 @@ export async function activate(ctx, cfg) {
       log: ctx.log,
       timeoutMs: typeof cfg.timeoutMs === 'number' ? cfg.timeoutMs : 20_000,
       allowRuleFallback: true,
+      // 会话隔离：作用域由门面决定，feature 只如实使用。
+      ...(typeof host.writeScope === 'function' ? { scopeProvider: host.writeScope } : {}),
     })
 
     if (cfg.reuseRoute === false) {

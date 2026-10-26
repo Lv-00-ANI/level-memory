@@ -1,4 +1,4 @@
-﻿/**
+/**
  * 插件入口 —— 把记忆门面绑定到 DSH 的真实扩展点。
  *
  * ## 这一层的职责：只做绑定，不做决策
@@ -194,8 +194,18 @@ export function apply(ctx, config) {
   try {
     ctx.on('session/event', (session, event) => {
       try {
-        collectTranscript(memory, event)
+        // 先处理事件头（会话标识、compaction 摘要），再采集文本——否则
+        // 实时提取可能用到旧的 sessionKey，把记忆写进错误的会话作用域。
         handleSessionEvent(memory, session, event, log)
+        collectTranscript(memory, event)
+        refreshTodos(memory, ctx, session)
+        // 实时提取：用户一说完就抽，不等轮末。
+        // 不 await：事件处理是同步通道，阻塞它会拖慢整个 session 写入。
+        if (event?.type === 'user/message') {
+          void memory.extractNow().catch((error) => {
+            log('warn', 'dsh-memory real-time extraction failed', error)
+          })
+        }
       } catch (error) {
         // 单个事件处理失败不影响后续事件。
         log('warn', 'dsh-memory failed to process a session event', error)
@@ -245,6 +255,11 @@ export function apply(ctx, config) {
   try {
     ctx.on('agent/pre-step', async (payload, next) => {
       try {
+        // surface 节点：I3 检查（R 批结构）与 Z4 转移（选可压缩区间）都要它。
+        if (typeof capabilities.surfaceNodes === 'function') {
+          memory.rNodes = capabilities.surfaceNodes()
+        }
+        memory.hostCapabilities.agent = payload?.agent
         await memory.inject()
       } catch (error) {
         log('warn', 'dsh-memory injection failed; continuing without it', error)
@@ -392,6 +407,41 @@ export function handleSessionEvent(memory, session, event, log) {
     memory.nextTurn()
     return
   }
+
+  // ── 会话标识：每会话隔离要靠它 ────────────────────────────────
+  //
+  // 在每条事件上刷新（而不是只在启动时读一次）：会话可能在插件装载之后
+  // 才建立，或者一个进程里有多个会话。
+  try {
+    const sessionId = session?.header?.sessionId ?? session?.id ?? session?.header?.id
+    if (typeof sessionId === 'string' && sessionId.length > 0 && memory.sessionKey !== sessionId) {
+      memory.sessionKey = sessionId
+    }
+    const workspace =
+      session?.header?.workspaceKey ??
+      session?.header?.cwd ??
+      session?.workspaceKey
+    if (typeof workspace === 'string' && workspace.length > 0 && memory.workspaceKey !== workspace) {
+      memory.workspaceKey = workspace
+    }
+  } catch {
+    // 会话头部形状不符不影响后续处理。
+  }
+
+  // ── compaction 摘要 → S0 的免费来源 ────────────────────────────
+  //
+  // `compaction-basic` 压缩上下文后会写一条 `user/message`，`source.kind`
+  // 是 `compact-checkpoint`，正文包在 `<compacted-summary>` 里。那份摘要
+  // 已经概括了被压掉的历史——正好是 S0 想要的东西，零额外调用。
+  if (event?.type === 'user/message') {
+    try {
+      memory.ingestCompactionSummary(event.data?.message ?? event.data)
+    } catch (error) {
+      log('warn', 'dsh-memory could not ingest a compaction summary', error)
+    }
+    return
+  }
+
   if (event?.type !== 'assistant/message') return
 
   const usage = event.data?.usage
@@ -415,6 +465,9 @@ export function handleSessionEvent(memory, session, event, log) {
   const promptTokens = freshInput + cachedTokens + cacheWriteTokens
   if (!Number.isFinite(promptTokens) || promptTokens <= 0) return
   if (!Number.isFinite(cachedTokens) || cachedTokens < 0) return
+
+  // Z4 需要"本轮 prompt 有多大"来估算 R 窗口。
+  memory.lastPromptTokens = promptTokens
 
   // 观测器需要 P 段与 Z3 的长度来反推缓存点。这里用上一轮记录的快照；
   // 没有快照时（第一轮）用 0，观测器会把它当作"无法分段"处理并走保守路径。
@@ -449,6 +502,45 @@ export function handleSessionEvent(memory, session, event, log) {
     recomputeRequest: promptTokens - cachedTokens,
     recomputeMarginal: promptTokens - cachedTokens,
   })
+}
+
+/**
+ * 从会话投影里读待办，喂给 S1。
+ *
+ * `ctx.sessionProjections.snapshot(session)` 返回 `{ asOfSeq, values }`，
+ * `values.todos` 是 `dsh-tool-todo` 注册的单元。
+ *
+ * **全程可选**：没有这个服务、没有 todo 单元、或者形状不对，都只是让 S1
+ * 少一块内容，不影响其他任何东西。
+ *
+ * @param {MemoryFacade} memory
+ * @param {any} ctx
+ * @param {any} session
+ */
+export function refreshTodos(memory, ctx, session) {
+  try {
+    const projections = ctx.get?.('sessionProjections')
+    if (projections === null || projections === undefined) return
+    if (typeof projections.snapshot !== 'function') return
+    const snapshot = projections.snapshot(session)
+    const todos = snapshot?.values?.todos
+    const items = Array.isArray(todos) ? todos : Array.isArray(todos?.items) ? todos.items : null
+    if (items === null) return
+    /** @type {{ content: string, status: string }[]} */
+    const normalized = []
+    for (const item of items) {
+      if (item === null || typeof item !== 'object') continue
+      const content = typeof item.content === 'string' ? item.content : typeof item.text === 'string' ? item.text : ''
+      if (content.trim().length === 0) continue
+      normalized.push({
+        content,
+        status: typeof item.status === 'string' ? item.status : 'pending',
+      })
+    }
+    memory.todos = normalized
+  } catch {
+    // 投影读取失败只是少了待办这一块内容。
+  }
 }
 
 /**
@@ -515,10 +607,8 @@ function registerTools(ctx, memory, log) {
       const k = Math.min(20, Math.max(1, Number(args.k ?? 5) || 5))
       const result = await service.recall({
         query: String(args.query ?? ''),
-        scope: 'workspace',
-        scopeKey: memory.workspaceKey,
-        sessionKey: memory.sessionKey,
-        workspaceKey: memory.workspaceKey,
+        // 召回作用域跟随隔离策略：默认只查本会话。
+        ...memory.recallScope(),
         k,
       })
       const hits = result.hits
@@ -530,7 +620,9 @@ function registerTools(ctx, memory, log) {
         note:
           result.tier === 'fts'
             ? 'fts is keyword matching (CJK bigram + BM25), not semantic recall; results are not ranked by meaning'
-            : `results were re-ranked with ${result.tier} embeddings, but candidates still come from keyword matching first`,
+            : result.tier === 'llm'
+              ? 'candidates come from keyword matching first, then the session model re-ranked them by meaning'
+              : `results were re-ranked with ${result.tier} embeddings, but candidates still come from keyword matching first`,
       }
     },
   })

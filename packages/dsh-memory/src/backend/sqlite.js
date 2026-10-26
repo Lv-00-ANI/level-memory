@@ -471,7 +471,10 @@ export class SqliteStore {
    */
   getByAddr(addr) {
     const row = this.requireDb()
-      .prepare('SELECT addr, kind, body, rev, status, scope, scope_key, source, weight, confidence, 0 AS score FROM memories WHERE addr = ?')
+      .prepare(
+        'SELECT addr, kind, body, rev, status, scope, scope_key, source, weight, confidence, ' +
+          'superseded_by, 0 AS score FROM memories WHERE addr = ?',
+      )
       .get(addr)
     return row === undefined ? undefined : toHit(row)
   }
@@ -495,6 +498,40 @@ export class SqliteStore {
    * @param {readonly string[]} addrs
    * @returns {number} 实际被标记的行数。
    */
+  /**
+   * 把一组地址标记为 `superseded`，指向同一个后继。
+   *
+   * 用于记忆库整理（把同一件事的多种说法合并成一条）。与 `tombstone`
+   * 的区别：这里**保留可追溯的取代链**——被合并的旧条目仍能查到"它被哪条
+   * 取代了"。tombstone 表示"遗忘"，语义不同。
+   *
+   * 保护：`byAddr` 自己不会被标掉（否则新记忆一写就被自己废弃）。
+   *
+   * @param {readonly string[]} addrs
+   * @param {string} byAddr 后继地址。
+   * @returns {number} 实际被标记的行数。
+   */
+  supersedeBy(addrs, byAddr) {
+    if (addrs.length === 0) return 0
+    const db = this.requireDb()
+    const statement = db.prepare(
+      'UPDATE memories SET status = ?, superseded_by = ? WHERE addr = ? AND status = ? AND addr != ?',
+    )
+    db.exec('BEGIN')
+    try {
+      let changed = 0
+      for (const addr of addrs) {
+        const result = statement.run('superseded', byAddr, addr, 'active', byAddr)
+        changed += Number(result.changes ?? 0)
+      }
+      db.exec('COMMIT')
+      return changed
+    } catch (error) {
+      db.exec('ROLLBACK')
+      throw error
+    }
+  }
+
   tombstone(addrs) {
     if (addrs.length === 0) return 0
     const db = this.requireDb()
@@ -597,6 +634,11 @@ function toHit(row) {
     weight: Number(row.weight),
     confidence: Number(row.confidence),
     score: Number(row.score ?? 0),
+    // 取代链：被合并/被取代的条目仍能查出"它被哪条取代了"。
+    // 缺这一列会让"记忆长期保留、可追溯"变成只有结论没有证据。
+    supersededBy: typeof row.superseded_by === 'string' && row.superseded_by.length > 0
+      ? String(row.superseded_by)
+      : null,
   }
 }
 

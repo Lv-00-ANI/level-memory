@@ -88,6 +88,11 @@ export class MemoryService {
       scopeKey: query.scopeKey,
       sessionKey: query.sessionKey,
       workspaceKey: query.workspaceKey,
+      // 会话隔离：默认配置下只查 session 作用域。
+      // 不把这两个开关透传出去，"隔离"就只是写入侧的行为——库里已有的
+      // 全局记忆照样会被读到。
+      includeWorkspace: query.includeWorkspace !== false,
+      includeGlobal: query.includeGlobal !== false,
     })
 
     const tokens = tokenize(query.query ?? '')
@@ -288,6 +293,62 @@ export class MemoryService {
       addrs: [...addrs].sort(),
       digest: sha256(canonicalJson({ addrs: [...addrs].sort() })),
     }
+  }
+
+  /**
+   * 把一组同义记忆合并成一条。
+   *
+   * ## 为什么不是"删除旧的重写新的"
+   *
+   * 内容寻址 + 取代链的语义天然给出了正确做法：
+   *
+   *   1. 把规范正文当**新记忆**写入（地址由内容算出来，自动去重）
+   *   2. 把旧的那组标记为 `superseded`，`superseded_by` 指向新的
+   *
+   * 结果是：注入时只看到一条规范表述，但**被合并的旧表述仍然可查**。
+   * 这符合 harness 原则 11（记忆长期保留）——"我们曾经这样表述过"本身
+   * 就是有价值的信息。
+   *
+   * 反过来（原地改写正文）会让地址失效，等于凭空制造一条来历不明的记忆。
+   *
+   * @param {object} input
+   * @param {readonly string[]} input.addrs 被合并的地址。
+   * @param {string} input.body 规范正文。
+   * @param {string} input.kind 合并后的类型。
+   * @param {number} [input.turn]
+   * @param {object} [input.scope] 写入作用域 `{ scope, scopeKey }`。
+   * @returns {{ addr: string, superseded: number, created: boolean }}
+   */
+  consolidate(input) {
+    if (!Array.isArray(input.addrs) || input.addrs.length < 2) {
+      throw new TypeError('consolidate requires at least two addresses')
+    }
+    if (!isMemoryKind(input.kind)) {
+      throw new TypeError(`unknown memory kind: ${String(input.kind)}`)
+    }
+    // 取被合并条目的作用域：合并结果落在同一个作用域里，否则会出现
+    // "会话内的记忆被合并进了全局"这种串味。
+    const first = this.store.getByAddr(input.addrs[0])
+    const scope = input.scope ?? {
+      scope: /** @type {any} */ (first?.scope ?? 'workspace'),
+      scopeKey: String(first?.scopeKey ?? ''),
+    }
+
+    const created = this.store_memory({
+      body: input.body,
+      kind: input.kind,
+      scope: scope.scope,
+      scopeKey: scope.scopeKey,
+      source: {
+        kind: 'consolidation',
+        merged: [...input.addrs],
+        turn: input.turn ?? -1,
+      },
+      ...(typeof input.turn === 'number' ? { turn: input.turn } : {}),
+    })
+
+    const superseded = this.store.supersedeBy(input.addrs, created.addr)
+    return { addr: created.addr, superseded, created: created.created }
   }
 
   /**

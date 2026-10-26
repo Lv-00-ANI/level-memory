@@ -24,7 +24,26 @@ import * as llmFeature from '../features/llm-extraction/index.js'
 import * as pinFeature from '../features/p-pin/index.js'
 import * as takeoverFeature from '../features/r-takeover/index.js'
 import { runInjection, slotSummary } from './injection.js'
+import { BackfillScheduler } from './backfill.js'
+import {
+  ConsolidationState,
+  buildConsolidationPrompt,
+  parseConsolidationResult,
+  shouldConsolidate,
+} from './consolidation.js'
+import { DigestState, buildSummaryPrompt, clipDigest, extractCompactionSummary } from './digest.js'
+import { InvariantMonitor, captureEvidence } from './invariant-monitor.js'
+import { OverflowState, estimateWindowTokens, performTransfer, planTransfer, shouldTransfer } from './overflow.js'
+import {
+  MAX_CANDIDATES,
+  buildRerankPrompt,
+  mergeScores,
+  parseRerankResult,
+  shouldRerank,
+} from './llm-rerank.js'
 import { RouteTracker } from './route.js'
+import { withDeadline } from '../features/shared/math.js'
+import { StateHolder, renderState } from './state.js'
 import { TurnTranscript } from './transcript.js'
 import { Auditor } from './auditor.js'
 import { ConfigManager } from './config.js'
@@ -73,12 +92,35 @@ export class MemoryFacade {
     this.features = null
     /** @type {Record<string, unknown> | null} 上一轮的组装快照。 */
     this.previousSnapshot = null
-    /** @type {string} 当前 S0 摘要。 */
-    this.digestText = ''
-    /** @type {string} 当前 S1 状态。 */
-    this.stateText = ''
+    /** @type {DigestState} S0 滚动摘要的状态（文本由 getter 渲染）。 */
+    this.digestState = new DigestState()
+    /** @type {StateHolder} S1 高频状态（文本由 getter 渲染）。 */
+    this.stateHolder = new StateHolder()
     /** @type {Array<{ name: string, state: string, reason?: string }>} */
     this.startupWarnings = []
+
+    /** @type {OverflowState} Z4 溢出状态。 */
+    this.overflow = new OverflowState()
+    /** @type {ConsolidationState} 记忆库整理状态。 */
+    this.consolidation = new ConsolidationState()
+    /** @type {BackfillScheduler} 向量补嵌调度。 */
+    this.backfill = new BackfillScheduler()
+    /** @type {InvariantMonitor} I1–I8 监视器。 */
+    this.invariants = new InvariantMonitor()
+    /** @type {Array<{ id: string, snapshotId: string }>} 本轮全部注入决策（I7 用）。 */
+    this.turnDecisions = []
+    /** @type {string[]} 本轮影响 prompt 字节的动作 id（I8 用）。 */
+    this.turnActions = []
+    /** @type {string[]} 本轮已审计的动作 id（I8 用）。 */
+    this.turnAudited = []
+    /** @type {{ name: string, description: string, parameters: unknown }[]} 工具集快照（I4 用）。 */
+    this.toolsSnapshot = []
+    /** @type {Array<{ seq: number, type: string, toolCalls?: number }>} surface 节点快照（I3 / Z4 用）。 */
+    this.rNodes = []
+    /** @type {Record<string, string>} 各贡献的渲染哈希（I1 用）。 */
+    this.contributionHashes = {}
+    /** @type {Array<{ content: string, status: string }>} 宿主 todo 投影（S1 用）。 */
+    this.todos = []
 
     /** @type {((order: number) => Promise<{ ok: boolean, detail?: string }>) | null} */
     this.preambleReorderer = null
@@ -105,6 +147,96 @@ export class MemoryFacade {
     this.lastExtraction = null
     /** @type {number} 累计注入条数。 */
     this.injectedTotal = 0
+    /** @type {number} 上一轮观测到的 prompt 总量（Z4 估 R 窗口用）。 */
+    this.lastPromptTokens = 0
+    /** @type {any | null} 当前生效的向量索引（补嵌需要它）。 */
+    this.activeVectorIndex = null
+    /** @type {boolean} 实时提取的并发保护。 */
+    this.extracting = false
+  }
+
+  /**
+   * S0 摘要的渲染结果（prompt 贡献读这个）。
+   *
+   * 用 getter 而不是普通字段：段预算可能随配置热更新变化，getter 保证了
+   * 每次渲染都用**当前**预算裁剪，不需要在改配置时同步更新字段。
+   *
+   * @returns {string}
+   */
+  get digestText() {
+    const maxTokens = /** @type {any} */ (this.config.current.injection)?.s0?.maxTokens ?? 4096
+    return clipDigest(this.digestState.text, maxTokens)
+  }
+
+  /**
+   * S1 状态的渲染结果（prompt 贡献读这个）。
+   * @returns {string}
+   */
+  get stateText() {
+    return this.stateHolder.text
+  }
+
+  /**
+   * 记忆是否默认按会话隔离。
+   *
+   * 默认 `true`。这是刻意的默认：**两个不相关的会话不应该互相污染**。
+   * 在项目 A 的会话里说"以后都用 pnpm"，不该让项目 B 的会话也收到这条指令。
+   *
+   * 关掉它（`memory.isolation: workspace`）才会让记忆跨会话共享。
+   *
+   * @returns {boolean}
+   */
+  get sessionIsolated() {
+    const memoryConfig = /** @type {any} */ (this.config.current.memory ?? {})
+    return memoryConfig.isolation !== 'workspace'
+  }
+
+  /**
+   * 写入时用的作用域。
+   *
+   * 隔离开启时一律写进 `session` 作用域——即使 `KIND_POLICY` 说某种类型的
+   * 默认作用域是 `global`。理由：隔离是**用户明确要的边界**，它优先于按
+   * 类型推断的默认值。
+   *
+   * @returns {{ scope: 'session'|'workspace'|'global', scopeKey: string }}
+   */
+  writeScope() {
+    if (this.sessionIsolated) {
+      return { scope: 'session', scopeKey: this.sessionKey || 'default' }
+    }
+    return {
+      scope: this.workspaceKey.length > 0 ? 'workspace' : 'global',
+      scopeKey: this.workspaceKey,
+    }
+  }
+
+  /**
+   * 召回时用的作用域参数。
+   *
+   * 隔离开启时只查本会话，**不把 workspace / global 带进来**。只改写入侧
+   * 是不够的：库里已经存在的全局记忆照样会被任何会话读到，"隔离"就成了
+   * 一句空话。
+   *
+   * @returns {Record<string, unknown>}
+   */
+  recallScope() {
+    if (this.sessionIsolated) {
+      return {
+        scope: 'session',
+        scopeKey: this.sessionKey || 'default',
+        sessionKey: this.sessionKey || 'default',
+        includeWorkspace: false,
+        includeGlobal: false,
+      }
+    }
+    return {
+      scope: 'session',
+      scopeKey: this.sessionKey || 'default',
+      sessionKey: this.sessionKey,
+      workspaceKey: this.workspaceKey,
+      includeWorkspace: true,
+      includeGlobal: true,
+    }
   }
 
   /**
@@ -138,6 +270,10 @@ export class MemoryFacade {
       return { recalled: 0, accepted: 0, skipped: 'no-query-text' }
     }
 
+    // S1 必须先于注入刷新：它包含"本轮请求"，那是每轮都变的，而召回的相关度
+    // 判断也要看它。
+    this.refreshState()
+
     const budget = {
       maxTokensPerInjection: slotConfig.maxTokensPerInjection ?? 512,
       maxTokensTotal: slotConfig.maxTokensTotal ?? 2048,
@@ -145,23 +281,33 @@ export class MemoryFacade {
       minValueThreshold: slotConfig.minValueThreshold ?? 0.45,
     }
 
+    // 本轮所有决策共用一个快照标识（I7 要求）。
+    const snapshotId = this.newSnapshotId()
     const result = await runInjection({
       memory: this.memory,
       slot: this.slot,
       budget,
       query: {
         query: queryText,
-        scope: 'session',
-        scopeKey: this.sessionKey || 'default',
-        sessionKey: this.sessionKey,
-        workspaceKey: this.workspaceKey,
+        // 作用域由隔离策略决定：默认只查本会话，不把 workspace / global 带进来。
+        ...this.recallScope(),
         k: /** @type {any} */ (this.config.current.recall)?.k ?? 8,
         timeoutMs: /** @type {any} */ (this.config.current.recall)?.timeoutMs ?? 3000,
       },
       turn: this.turn,
-      snapshotId: this.newSnapshotId(),
+      snapshotId,
       audit: (kind, detail) => this.auditor?.append(kind, detail),
     })
+
+    // I7 记账：本轮每一条决策都带着同一个 snapshotId。
+    for (const decision of result.decisions ?? []) {
+      this.turnDecisions.push({ snapshotId, candidateId: String(decision.id ?? '') })
+    }
+    // I8 记账：注入是本轮影响 prompt 字节的动作，且已由 runInjection 审计。
+    if ((result.accepted ?? 0) > 0 || (result.decisions ?? []).length > 0) {
+      this.turnActions.push(`injection:${this.turn}`)
+      this.turnAudited.push(`injection:${this.turn}`)
+    }
 
     this.injectedTotal += result.accepted
     this.lastInjection = { turn: this.turn, ...result }
@@ -237,6 +383,8 @@ export class MemoryFacade {
       embedQuery: (texts, purpose) => this.embedQuery(texts, purpose),
       // 路由：抽取要用会话当前正在用的 provider/model。
       route: () => this.routes.get(),
+      // 写入作用域：会话隔离默认开启，由门面统一决定。
+      writeScope: () => thisFacade.writeScope(),
       get store() {
         return thisFacade.store
       },
@@ -321,11 +469,16 @@ export class MemoryFacade {
    * 安全得多：后者会在召回时静默给出过期的排序。
    */
   refreshReranker() {
-    const tier = this.effectiveRecallTier()
-    if (tier === 'fts' || this.store === null || this.memory === null) {
-      this.memory?.setReranker(null)
+    // 先看有没有向量档。**不能用 `effectiveRecallTier()` 做前置判断**：
+    // 它在没有向量时返回 'fts'，而 'fts' 恰恰是"应该尝试第三档"的情形。
+    // 早期版本就是这样提前返回的，结果 LLM 精排永远装配不上。
+    const hasVectorTier = this.localEmbedder !== null || this.apiEmbedder !== null
+    if (!hasVectorTier || this.store === null || this.memory === null) {
       this.apiVectorIndex = null
       this.localVectorIndex = null
+      this.activeVectorIndex = null
+      // 没有向量 → 尝试用会话模型做精排。失败则彻底摘掉 reranker。
+      this.setupLlmReranker()
       return
     }
 
@@ -340,7 +493,8 @@ export class MemoryFacade {
         ? new VectorIndex({ store: this.store, modelId: api.client.modelId })
         : null
     if (embedder === null || index === null) {
-      this.memory.setReranker(null)
+      // 没有向量档 → 尝试第三档：用会话模型做精排。
+      this.setupLlmReranker()
       return
     }
 
@@ -364,8 +518,116 @@ export class MemoryFacade {
           return null
         }
       },
-      { tier, model: embedder.modelId, dim: embedder.dim },
+      { tier: useLocal ? 'local' : 'api', model: embedder.modelId, dim: embedder.dim },
     )
+    // 补嵌需要索引本身（不只是精排闭包）。
+    this.activeVectorIndex = index
+    this.llmRerankActive = false
+  }
+
+  /**
+   * 装配第三档精排：用会话正在跑的模型给候选打分。
+   *
+   * ## 为什么要有这一档
+   *
+   * 默认档是 FTS（词形匹配），查询与记忆零词形重叠就召不到。向量档能解决，
+   * 但要用户配模型。而 DSH **已经有一个可用模型**——会话正在跑的那个。
+   *
+   * 所以这一档不需要任何额外配置：路由一建立，语义精排就能工作。
+   *
+   * ## 硬约束
+   *
+   * - 只在**前台召回的硬截止之内**跑（`recall.timeoutMs`，默认 3s）。
+   *   超时就退回 FTS 顺序，绝不让用户等。
+   * - 失败一律退回 FTS 顺序，不抛错。
+   * - 候选不足（< 3 条）不调模型。
+   *
+   * @returns {boolean} 是否装配成功。
+   */
+  setupLlmReranker() {
+    const recall = /** @type {any} */ (this.config.current.recall ?? {})
+    if (recall.llmRerank === false) {
+      this.llmRerankActive = false
+      this.memory?.setReranker(null)
+      return false
+    }
+    const stream = this.hostCapabilities.llmStream
+    if (typeof stream !== 'function') {
+      this.llmRerankActive = false
+      this.memory?.setReranker(null)
+      return false
+    }
+
+    const weight = typeof recall.llmWeight === 'number' ? recall.llmWeight : 0.7
+    const timeoutMs = typeof recall.timeoutMs === 'number' ? recall.timeoutMs : 3000
+
+    this.memory.setReranker(
+      async (query, candidates) => {
+        const gate = shouldRerank({
+          query,
+          candidateCount: candidates.length,
+          modelAvailable: this.routes.get() !== null,
+        })
+        if (!gate.rerank) return null
+
+        const route = this.routes.get()
+        const pool = candidates.slice(0, MAX_CANDIDATES).map((row) => ({
+          addr: String(row.addr),
+          kind: String(row.kind ?? 'fact'),
+          body: String(row.body ?? ''),
+        }))
+        if (pool.length === 0) return null
+
+        const prompt = buildRerankPrompt({ query, candidates: pool })
+        try {
+          /** @type {string[]} */
+          const parts = []
+          let failure = null
+          await withDeadline(
+            (async () => {
+              for await (const chunk of stream({
+                provider: /** @type {any} */ (route).provider,
+                model: /** @type {any} */ (route).model,
+                messages: [{ role: 'user', content: [{ type: 'text', text: prompt }] }],
+              })) {
+                if (chunk === null || typeof chunk !== 'object') continue
+                const node = /** @type {{ kind?: unknown, delta?: unknown, failure?: unknown }} */ (chunk)
+                if (node.kind === 'text-delta' && typeof node.delta === 'string') parts.push(node.delta)
+                if (node.kind === 'finish') {
+                  if (node.failure !== undefined && node.failure !== null) failure = node.failure
+                  break
+                }
+              }
+            })(),
+            // 留一点余量给外层的召回截止：精排自己先放弃，比让整个召回超时好。
+            Math.max(200, timeoutMs - 200),
+            () => new Error('llm rerank exceeded its share of the recall deadline'),
+          )
+          if (failure !== null) throw new Error(String(failure))
+
+          const parsed = parseRerankResult(parts.join(''), pool.map((entry) => entry.addr))
+          if (parsed.scores.size === 0) {
+            if (parsed.rejected.length > 0) {
+              this.log('warn', 'dsh-memory llm rerank produced no usable scores', parsed.rejected)
+            }
+            return null
+          }
+          return mergeScores({
+            candidates: candidates.map((row) => ({ addr: String(row.addr), ftsScore: Number(row.score) })),
+            scores: parsed.scores,
+            weight,
+          })
+        } catch (error) {
+          // 精排失败 → 退回 FTS 顺序。**不抛错**：召回不能因为精排坏了而崩。
+          this.log('warn', 'dsh-memory llm rerank failed; falling back to keyword order', error)
+          return null
+        }
+      },
+      { tier: 'llm', model: `${this.routes.get()?.provider ?? '?'}/${this.routes.get()?.model ?? '?'}`, dim: 0 },
+    )
+    this.llmRerankActive = true
+    this.activeVectorIndex = null
+    return true
   }
 
   /**
@@ -512,11 +774,436 @@ export class MemoryFacade {
 
   /**
    * 递增轮次。
+   *
+   * 同时**重置本轮的决策/动作记账**——I7 与 I8 都是"按轮"的，
+   * 跨轮累积会让它们永远失败。
+   *
    * @returns {number}
    */
   nextTurn() {
     this.turn += 1
+    this.turnDecisions = []
+    this.turnActions = []
+    this.turnAudited = []
     return this.turn
+  }
+
+  /**
+   * 收录一条 compaction 摘要（S0 的免费来源）。
+   *
+   * @param {any} message checkpoint 消息。
+   * @returns {boolean} 是否收录了。
+   */
+  ingestCompactionSummary(message) {
+    const summary = extractCompactionSummary(message)
+    if (summary === null) return false
+    this.digestState.replace(summary, 'compaction', this.turn)
+    this.overflow.noteHostCompaction(this.turn)
+    this.auditor?.append('digest', {
+      turn: this.turn,
+      source: 'compaction',
+      chars: summary.length,
+    })
+    return true
+  }
+
+  /**
+   * 刷新 S1（高频状态）。
+   *
+   * 纯确定性渲染，无模型调用。每次 `pre-step` 与 `turn-stopping` 都会调用，
+   * 因为它包含"本轮请求"——那是每轮都变的。
+   *
+   * @returns {boolean} 内容是否变化。
+   */
+  refreshState() {
+    const s1 = /** @type {any} */ (this.config.current.injection)?.s1 ?? {}
+    // 进行中的任务取自 `task_state` 记忆。取最近 5 条（`listDecayCandidates`
+    // 按 rev 倒序，最新的在前）。
+    /** @type {{ body: string, addr: string }[]} */
+    let taskStates = []
+    try {
+      const candidates = this.store?.listDecayCandidates(200) ?? []
+      const addresses = candidates
+        .filter((entry) => entry.kind === 'task_state')
+        .slice(0, 5)
+        .map((entry) => entry.addr)
+      for (const addr of addresses) {
+        const hit = this.store?.getByAddr(addr)
+        if (hit === undefined) continue
+        if (String(hit.status) !== 'active') continue
+        taskStates.push({ body: String(hit.body), addr })
+      }
+    } catch {
+      taskStates = []
+    }
+
+    const rendered = renderState({
+      // 当前请求优先用显式设置的值；否则用 transcript 里最近一条用户消息。
+      //
+      // 早期版本只读 `stateHolder.currentRequest`，而从来没有任何代码给它
+      // 赋值——于是 S1 的"本轮请求"那一行永远是空的，S1 整段也就渲染不出
+      // 内容。这类"字段建好了但没人写"的缺口和"函数写好了但没人调"是同一个
+      // 病，只是更难发现：输出是空串而不是报错。
+      currentRequest: this.stateHolder.currentRequest || this.transcript.latestUserText,
+      taskStates,
+      todos: this.todos,
+      maxTokens: typeof s1.maxTokens === 'number' ? s1.maxTokens : 2048,
+    })
+    const changed = this.stateHolder.replace(rendered)
+    if (changed) {
+      this.auditor?.append('state', { turn: this.turn, chars: rendered.length })
+    }
+    return changed
+  }
+
+  /**
+   * 需要时重新生成 S0 摘要。
+   *
+   * 走 `llmStream` + 当前路由。失败只记录，不抛错——摘要是增强，不是前提。
+   *
+   * @returns {Promise<{ generated: boolean, reason: string }>}
+   */
+  async maybeRegenerateDigest() {
+    const s0 = /** @type {any} */ (this.config.current.injection)?.s0 ?? {}
+    const due = this.digestState.isDue({
+      currentTurn: this.turn,
+      minIntervalTurns: typeof s0.minIntervalTurns === 'number' ? s0.minIntervalTurns : 10,
+    })
+    if (!due.due) return { generated: false, reason: due.reason }
+
+    const stream = this.hostCapabilities.llmStream
+    const route = this.routes.get()
+    if (typeof stream !== 'function' || route === null) {
+      return { generated: false, reason: 'no routed model is available to summarize with' }
+    }
+
+    const maxTokens = typeof s0.maxTokens === 'number' ? s0.maxTokens : 4096
+    const prompt = buildSummaryPrompt({
+      previous: this.digestState.text,
+      incoming: this.digestState.pendingSource,
+      maxChars: Math.max(200, maxTokens * 3 - 50),
+    })
+
+    try {
+      /** @type {string[]} */
+      const parts = []
+      let failure = null
+      for await (const chunk of stream({
+        provider: route.provider,
+        model: route.model,
+        messages: [{ role: 'user', content: [{ type: 'text', text: prompt }] }],
+      })) {
+        if (chunk === null || typeof chunk !== 'object') continue
+        const node = /** @type {{ kind?: unknown, delta?: unknown, failure?: unknown }} */ (chunk)
+        if (node.kind === 'text-delta' && typeof node.delta === 'string') parts.push(node.delta)
+        if (node.kind === 'finish') {
+          if (node.failure !== undefined && node.failure !== null) failure = node.failure
+          break
+        }
+      }
+      if (failure !== null) throw new Error(String(failure))
+      const text = parts.join('').trim()
+      if (text.length === 0) {
+        this.digestState.lastError = 'the summarizer returned no text'
+        return { generated: false, reason: this.digestState.lastError }
+      }
+      this.digestState.replace(text, 'llm', this.turn)
+      this.auditor?.append('digest', { turn: this.turn, source: 'llm', chars: text.length })
+      return { generated: true, reason: `${text.length} chars` }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      this.digestState.lastError = message
+      this.log('warn', 'dsh-memory could not regenerate the S0 summary', error)
+      return { generated: false, reason: message }
+    }
+  }
+
+  /**
+   * 需要时整理一次记忆库。
+   *
+   * 让模型审视整个活跃记忆列表，把「换了个说法的同一件事」合并成一条。
+   * 内容寻址能去逐字重复，但去不掉同义表述——时间一长，注入槽会被同义句
+   * 挤满，真正新的信息反而进不来。
+   *
+   * **只合并，不删除**：被合并的旧条目仍可查，取代链保留。
+   *
+   * @returns {Promise<{ consolidated: boolean, merged: number, reason: string }>}
+   */
+  async maybeConsolidate() {
+    const settings = /** @type {any} */ (this.config.current.memory ?? {})
+    const features = /** @type {any} */ (this.config.current.features?.llmExtraction ?? {})
+    if (features.enabled !== true) {
+      const reason = 'consolidation needs a routed model; llmExtraction is disabled'
+      this.consolidation.lastReason = reason
+      return { consolidated: false, merged: 0, reason }
+    }
+    if (this.store === null || this.memory === null) {
+      return { consolidated: false, merged: 0, reason: 'storage is unavailable' }
+    }
+
+    // 取活跃记忆。限制条数，避免 prompt 无限膨胀。
+    //
+    // **整理范围跟随隔离策略**：隔离开启时只整理本会话的记忆——把别的会话
+    // 的记忆合进本会话的规范表述，等于跨会话搬运内容，正好破坏隔离。
+    //
+    // 先收集再判断"够不够多"，因为隔离时的"活跃记忆数"应该是**本会话的**
+    // 条数，而不是全库条数。用全库条数会让一个空会话也触发整理，然后发现
+    // 只有 1 条可选。
+    const isolated = this.sessionIsolated
+    const scopedKey = this.sessionKey || 'default'
+    /** @type {{ addr: string, kind: string, body: string }[]} */
+    const entries = []
+    /** @type {number} 被隔离策略排除的条数（诊断用）。 */
+    let skippedByIsolation = 0
+    try {
+      for (const candidate of this.store.listDecayCandidates(500)) {
+        if (entries.length >= 80) break
+        const hit = this.store.getByAddr(candidate.addr)
+        if (hit === undefined) continue
+        if (String(hit.status) !== 'active') continue
+        if (isolated && (String(hit.scope) !== 'session' || String(hit.scopeKey) !== scopedKey)) {
+          skippedByIsolation += 1
+          continue
+        }
+        entries.push({ addr: String(hit.addr), kind: String(hit.kind), body: String(hit.body) })
+      }
+    } catch (error) {
+      this.consolidation.failures += 1
+      const reason = error instanceof Error ? error.message : String(error)
+      this.consolidation.lastReason = `cannot list memories: ${reason}`
+      return { consolidated: false, merged: 0, reason: this.consolidation.lastReason }
+    }
+    if (entries.length < 2) {
+      this.consolidation.lastReason = 'fewer than two memories are available to compare'
+      return { consolidated: false, merged: 0, reason: this.consolidation.lastReason }
+    }
+
+    // 用**范围内的**条数判断"够不够多"。隔离开启时是全库里属于本会话的那部分。
+    const verdict = shouldConsolidate({
+      currentTurn: this.turn,
+      lastRunTurn: this.consolidation.lastRunTurn,
+      activeCount: entries.length,
+      minIntervalTurns: typeof settings.consolidateEveryTurns === 'number' ? settings.consolidateEveryTurns : undefined,
+      minEntries: typeof settings.consolidateMinEntries === 'number' ? settings.consolidateMinEntries : undefined,
+      modelAvailable: typeof this.hostCapabilities.llmStream === 'function' && this.routes.get() !== null,
+    })
+    if (!verdict.run) {
+      this.consolidation.skips += 1
+      this.consolidation.lastReason = verdict.reason
+      return { consolidated: false, merged: 0, reason: verdict.reason }
+    }
+    this.consolidation.lastScope = isolated ? `session:${scopedKey}` : 'all-scopes'
+    this.consolidation.lastScopeSkipped = skippedByIsolation
+
+    const route = this.routes.get()
+    const stream = this.hostCapabilities.llmStream
+    const prompt = buildConsolidationPrompt({ entries })
+
+    let output
+    try {
+      /** @type {string[]} */
+      const parts = []
+      let failure = null
+      for await (const chunk of stream({
+        provider: /** @type {any} */ (route).provider,
+        model: /** @type {any} */ (route).model,
+        messages: [{ role: 'user', content: [{ type: 'text', text: prompt }] }],
+      })) {
+        if (chunk === null || typeof chunk !== 'object') continue
+        const node = /** @type {{ kind?: unknown, delta?: unknown, failure?: unknown }} */ (chunk)
+        if (node.kind === 'text-delta' && typeof node.delta === 'string') parts.push(node.delta)
+        if (node.kind === 'finish') {
+          if (node.failure !== undefined && node.failure !== null) failure = node.failure
+          break
+        }
+      }
+      if (failure !== null) throw new Error(String(failure))
+      output = parts.join('')
+    } catch (error) {
+      this.consolidation.failures += 1
+      const reason = error instanceof Error ? error.message : String(error)
+      this.consolidation.lastReason = `consolidation call failed: ${reason}`
+      this.log('warn', 'dsh-memory could not run a consolidation pass', error)
+      return { consolidated: false, merged: 0, reason: this.consolidation.lastReason }
+    }
+
+    const parsed = parseConsolidationResult(output, entries.map((entry) => entry.addr))
+    this.consolidation.runs += 1
+    this.consolidation.lastRunTurn = this.turn
+
+    let merged = 0
+    const scope = this.writeScope()
+    for (const group of parsed.merges) {
+      try {
+        const result = this.memory.consolidate({
+          addrs: group.addrs,
+          body: group.body,
+          kind: /** @type {any} */ (group.kind),
+          turn: this.turn,
+          scope,
+        })
+        merged += result.superseded
+        this.auditor?.append('consolidation', {
+          turn: this.turn,
+          addr: result.addr,
+          merged: group.addrs,
+          superseded: result.superseded,
+        })
+      } catch (error) {
+        this.consolidation.failures += 1
+        this.log('warn', 'dsh-memory could not apply one consolidation group', error)
+      }
+    }
+    this.consolidation.merged += merged
+    this.consolidation.lastReason = merged > 0
+      ? `merged ${merged} entr(ies) into ${parsed.merges.length} canonical memor(ies)`
+      : 'the model found nothing worth merging'
+    return { consolidated: true, merged, reason: this.consolidation.lastReason }
+  }
+
+  /**
+   * 判断并执行一次 Z4 转移。
+   *
+   * @param {object} [options]
+   * @param {boolean} [options.inOpenTurn] 当前是否在开放轮次内。
+   * @param {number} [options.outputReserve]
+   * @returns {Promise<{ transferred: boolean, reason: string }>}
+   */
+  async maybeTransfer(options = {}) {
+    const budget = /** @type {any} */ (this.config.current.injection)?.r ?? {}
+    const budgetTokens = typeof budget.budgetTokens === 'number' ? budget.budgetTokens : 0
+    const windowTokens = estimateWindowTokens({
+      promptTokens: Number(this.lastPromptTokens ?? 0),
+      outputReserve: options.outputReserve ?? 0,
+      layout: Object.fromEntries(this.lastLayout),
+    })
+
+    this.overflow.lastWindowTokens = windowTokens
+    const verdict = shouldTransfer({
+      windowTokens: windowTokens ?? Number.NaN,
+      budgetTokens,
+      currentTurn: this.turn,
+      lastTransferTurn: this.overflow.lastTransferTurn,
+      lastHostCompactionTurn: this.overflow.lastHostCompactionTurn,
+      canCompact: typeof this.hostCapabilities.compactRegion === 'function',
+      inOpenTurn: options.inOpenTurn === true,
+      triggerRatio: budget.triggerRatio,
+      cooldownTurns: budget.cooldownTurns,
+    })
+    this.overflow.lastReason = verdict.reason
+    if (!verdict.transfer) {
+      this.overflow.skips += 1
+      return { transferred: false, reason: verdict.reason }
+    }
+
+    const plan = planTransfer(this.rNodes, {
+      keepRecent: typeof budget.keepRecentNodes === 'number' ? budget.keepRecentNodes : 6,
+    })
+    if (plan === null) {
+      return { transferred: false, reason: 'no balanced span can be transferred yet' }
+    }
+
+    const result = await performTransfer({
+      compactRegion: this.hostCapabilities.compactRegion,
+      agent: this.hostCapabilities.agent,
+      startSeq: plan.startSeq,
+      endSeq: plan.endSeq,
+    })
+    this.overflow.noteTransfer({ ok: result.ok, turn: this.turn, detail: result.detail })
+    this.auditor?.append('overflow-transfer', {
+      turn: this.turn,
+      ok: result.ok,
+      startSeq: plan.startSeq,
+      endSeq: plan.endSeq,
+      nodes: plan.count,
+      detail: result.detail,
+    })
+    return {
+      transferred: result.ok,
+      reason: result.ok ? `transferred ${plan.count} node(s)` : (result.detail ?? 'transfer failed'),
+    }
+  }
+
+  /**
+   * 跑一批向量补嵌。
+   *
+   * @returns {Promise<Record<string, unknown>>}
+   */
+  async runBackfill() {
+    const tier = this.effectiveRecallTier()
+    if (tier === 'fts') {
+      return { embedded: 0, remaining: false, reason: 'vector tier is not active' }
+    }
+    const embedder = this.localEmbedder ?? this.apiEmbedder
+    const index = this.activeVectorIndex
+    if (embedder === null || index === null) {
+      return { embedded: 0, remaining: false, reason: 'no embedder or index is wired' }
+    }
+    const result = await this.backfill.runBatch({
+      index,
+      store: this.store,
+      embedder,
+    })
+    if (result.embedded > 0) {
+      this.auditor?.append('backfill', { turn: this.turn, embedded: result.embedded, remaining: result.remaining })
+    }
+    return result
+  }
+
+  /**
+   * 跑一遍 I1–I8 检查并写审计。
+   *
+   * @returns {Record<string, unknown>}
+   */
+  checkInvariants() {
+    const injection = /** @type {any} */ (this.config.current.injection) ?? {}
+    const slotConfig = injection.slot ?? {}
+    const evidence = captureEvidence({
+      turn: this.turn,
+      contributions: [
+        { name: 'memory-preamble', order: -900 },
+        { name: 'memory-digest', order: 100 },
+        { name: 'memory-state', order: 200 },
+        { name: 'memory-slot', order: 300 },
+      ],
+      hashes: this.contributionHashes,
+      segmentTokens: Object.fromEntries(this.lastLayout),
+      segmentCaps: {
+        'memory-digest': injection.s0?.maxTokens ?? 4096,
+        'memory-state': injection.s1?.maxTokens ?? 2048,
+        'memory-slot': slotConfig.maxTokensTotal ?? 2048,
+      },
+      rNodes: this.rNodes,
+      preamble: this.contributionHashes['memory-preamble'] ?? '',
+      tools: this.toolsSnapshot,
+      slotItems: this.slot?.items ?? [],
+      slotGen: this.slot?.gen ?? 1,
+      s1Text: this.stateText,
+    })
+
+    const result = this.invariants.checkTurn({
+      evidence,
+      decisions: this.turnDecisions,
+      actions: this.turnActions,
+      audited: this.turnAudited,
+    })
+
+    this.auditor?.append('invariants', {
+      turn: this.turn,
+      checked: result.checked,
+      failed: result.failed,
+      skipped: result.skipped,
+      // 失败时把细节也带上——否则事后无法归因。
+      ...(result.failed.length === 0
+        ? {}
+        : { details: result.checks.filter((check) => check.verdict === 'fail').map((check) => ({ id: check.id, detail: check.detail })) }),
+    })
+
+    return {
+      checked: result.checked,
+      failed: result.failed,
+      skipped: result.skipped,
+    }
   }
 
   /**
@@ -564,11 +1251,30 @@ export class MemoryFacade {
    * @returns {Promise<void>}
    */
   async driveFeatures(input = {}) {
+    // 顺序刻意的：便宜的先、贵的后、失败影响小的先。
+    //
+    //   1. 衰减          纯算术，最快，且结果影响之后所有召回排序
+    //   2. S1 刷新       纯渲染，无模型调用
+    //   3. 抽取          写新记忆（闸门在前，多数轮次零成本）
+    //   4. S0 摘要       可能调一次模型（间隔 + 字符双闸门）
+    //   5. 记忆库整理    可能调一次模型（间隔 + 条目数双闸门）
+    //   6. 向量补嵌      一批，按轮限流
+    //   7. Z4 转移       最贵且可能失败
+    //   8. 不变式检查    只读，最后做，因为它要看本轮最终状态
     await this.applyDecay()
+    this.refreshState()
     await this.extractFromTurn(input.conversationText)
-    await this.tryRebalance(input.mutationHappening === true)
-    // 轮末清空累积，准备下一轮。放在最后：抽取已经用过本轮全文。
+    // 把本轮内容追加进 S0 的待摘要缓冲（滚动摘要必须涵盖"自上次摘要以来"
+    // 的全部内容，而每轮的 transcript 会在轮末清空）。
+    this.digestState.append(this.transcript.render())
+    await this.maybeRegenerateDigest()
+    await this.maybeConsolidate()
+    await this.runBackfill()
+    await this.maybeTransfer({ inOpenTurn: input.inOpenTurn === true })
+    const invariants = this.checkInvariants()
+    // 轮末清空累积，准备下一轮。放在最后：抽取与摘要都用过本轮全文。
     this.transcript.reset()
+    return invariants
   }
 
   /**
@@ -591,21 +1297,31 @@ export class MemoryFacade {
       return this.lastExtraction
     }
 
-    const text = typeof overrideText === 'string' && overrideText.length > 0 ? overrideText : this.transcript.render()
+    // 默认只看**自上次处理以来**新增的内容（实时提取已经消费过前面的段落）。
+    const text = typeof overrideText === 'string' && overrideText.length > 0
+      ? overrideText
+      : this.transcript.renderDelta()
     if (text.trim().length === 0) {
-      this.lastExtraction = { turn: this.turn, path: 'none', stored: 0, reason: 'empty-transcript' }
+      this.lastExtraction = { turn: this.turn, path: 'none', stored: 0, reason: 'no-new-content' }
       return this.lastExtraction
     }
 
     const verdict = gate(text)
     if (!verdict.extract) {
       // 闸门拦下：零成本跳过。这是常态，不是异常。
+      //
+      // **不推进游标**：这段内容单独看没有信号，但与后面到达的助手回答
+      // 合起来可能有。留着让轮末的兜底再判一次，成本只是免费的模式匹配。
       this.lastExtraction = { turn: this.turn, path: 'none', stored: 0, reason: verdict.reason, gated: true }
       return this.lastExtraction
     }
 
     try {
       const result = await extractor.extract({ turn: this.turn, text })
+      // 抽取跑过了（无论抽取到几条），推进游标——避免同一段内容被抽两遍。
+      // 关键在于"跑过"而不是"抽到"：模型说"没有值得记的"也是一个结论，
+      // 不该因为结论是空的就再问一遍。
+      if (typeof overrideText !== 'string') this.transcript.markExtracted()
       this.lastExtraction = {
         turn: this.turn,
         path: result.path,
@@ -627,6 +1343,40 @@ export class MemoryFacade {
       this.lastExtraction = { turn: this.turn, path: 'none', stored: 0, reason: String(error) }
       this.log('warn', 'dsh-memory extraction threw unexpectedly', error)
       return this.lastExtraction
+    }
+  }
+
+  /**
+   * 实时提取 —— 一有值得记的内容就抽，不等轮末。
+   *
+   * ## 为什么实时比轮末好
+   *
+   * 轮末提取的记忆要等到**下一轮**才会被注入。而用户说完"以后都用 pnpm"
+   * 之后，同一个轮次里往往还有好几个 step（工具调用、追问）。实时提取让这
+   * 条待在**本轮下一个 step** 就可见。
+   *
+   * ## 为什么不与轮末冲突
+   *
+   * 两者共用 transcript 的游标：实时消费了用户消息，轮末只看到助手回答与
+   * 工具往返。每段内容只被抽取一次。
+   *
+   * ## 并发保护
+   *
+   * 事件是并发的（用户可能连说两句）。用一个标志串行化：同一时刻只跑一个
+   * 提取，后来的直接跳过——它们的内容会在下一次触发时被一起处理。
+   *
+   * @returns {Promise<Record<string, unknown> | null>}
+   */
+  async extractNow() {
+    if (this.extracting) return null
+    this.extracting = true
+    try {
+      const result = await this.extractFromTurn()
+      // 实时提取后立刻检查整理条件：整理也是实时的，不攒到某个固定时刻。
+      if (result.stored > 0) await this.maybeConsolidate()
+      return result
+    } finally {
+      this.extracting = false
     }
   }
 
@@ -750,7 +1500,12 @@ export class MemoryFacade {
         : { state: 'ok', ...memory.stats() },
       recall: {
         tier: this.effectiveRecallTier(),
-        note: 'fts is keyword matching (CJK bigram + BM25), not semantic recall',
+        note:
+          this.effectiveRecallTier() === 'fts'
+            ? 'fts is keyword matching (CJK bigram + BM25), not semantic recall'
+            : this.effectiveRecallTier() === 'llm'
+              ? 'candidates come from keyword matching first, then the session model re-ranks them by meaning'
+              : 'candidates come from keyword matching first, then embeddings re-rank them',
       },
       observer: this.observer.snapshot(),
       slot: slotSummary(this.slot),
@@ -763,6 +1518,27 @@ export class MemoryFacade {
         last: this.lastExtraction,
         transcript: this.transcript.describe(),
       },
+      // S0 / S1 是 prompt 里的两个段，它们有内容才说明"三段式"真的成立。
+      digest: {
+        ...this.digestState.describe(),
+        renderedChars: this.digestText.length,
+      },
+      state: {
+        ...this.stateHolder.describe(),
+        renderedChars: this.stateText.length,
+        todos: this.todos.length,
+      },
+      isolation: {
+        mode: this.sessionIsolated ? 'session' : 'workspace',
+        writeScope: this.writeScope(),
+        note: this.sessionIsolated
+          ? 'memories are read and written only in this session; consolidation is scoped the same way'
+          : 'memories are shared across the workspace and visible to every session in it',
+      },
+      overflow: this.overflow.describe(),
+      consolidation: this.consolidation.describe(),
+      backfill: this.backfill.describe(),
+      invariants: this.invariants.describe(),
       route: this.routes.get() === null
         ? { known: false }
         : { known: true, provider: this.routes.get()?.provider, model: this.routes.get()?.model },
@@ -780,7 +1556,7 @@ export class MemoryFacade {
    * 这是三态纪律在召回上的落法：配置写 `api` 但降级到 `fts` 时，这里必须
    * 说 `fts`。把配置值当实际值展示，会让用户以为语义召回在工作。
    *
-   * @returns {'fts'|'api'|'local'|'hybrid'}
+   * @returns {'fts'|'llm'|'api'|'local'|'hybrid'}
    */
   effectiveRecallTier() {
     const local = this.localEmbedder !== null
@@ -788,6 +1564,8 @@ export class MemoryFacade {
     if (local && api) return 'hybrid'
     if (local) return 'local'
     if (api) return 'api'
+    // 第三档：没有向量模型，但会话模型可以做语义精排。
+    if (this.llmRerankActive === true) return 'llm'
     return 'fts'
   }
 }

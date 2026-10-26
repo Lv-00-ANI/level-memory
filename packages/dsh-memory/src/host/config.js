@@ -71,6 +71,20 @@ export const DEFAULT_CONFIG = Object.freeze({
     },
     s0: { maxTokens: 4096, minIntervalTurns: 10 },
     s1: { maxTokens: 2048, maxUpdatesPerTurn: 2 },
+    /**
+     * R 段的预算与 Z4 溢出转移。
+     *
+     * `budgetTokens: 0` 表示"不设自己的预算"——完全交给宿主的 compaction
+     * 策略（按上下文压力触发）。设一个正数则 Z4 会按 **R 段自己的成本** 判断，
+     * 通常比宿主更早动手：在还能优雅转移时转移，而不是等到被迫压缩。
+     */
+    r: {
+      budgetTokens: 0,
+      triggerRatio: 0.85,
+      cooldownTurns: 5,
+      hostCooldownTurns: 3,
+      keepRecentNodes: 6,
+    },
   },
 
   observer: {
@@ -101,6 +115,35 @@ export const DEFAULT_CONFIG = Object.freeze({
     // 前台召回绝对截止。MemOS 的成熟结论：只能缩短不能延长。
     timeoutMs: 3000,
     k: 8,
+    /**
+     * 第三档语义召回：**用会话正在跑的模型**给候选精排。
+     *
+     * 默认开启。它不需要任何额外配置——路由一建立就能工作，解决了"没配
+     * 向量模型时白话说搜不到"的问题。
+     *
+     * 成本：每次召回一次模型调用，但只在候选 ≥ 3 条时发生，且有硬截止。
+     * 不需要的话关掉即可退回纯 FTS。
+     */
+    llmRerank: true,
+    // 模型分在混合排序里的权重（其余给 FTS 分）。
+    llmWeight: 0.7,
+  },
+
+  memory: {
+    /**
+     * 会话隔离。默认 `session`：记忆只在本会话可见。
+     *
+     * 这是刻意的默认。两个不相关的会话不该互相污染——在项目 A 的会话里说
+     * "以后都用 pnpm"，不该让项目 B 的会话也收到这条指令。
+     *
+     * 改成 `workspace` 会让记忆按工作目录共享（同一项目跨会话可见），
+     * 并把 `KIND_POLICY` 的按类型默认作用域重新交还给各类型。
+     */
+    isolation: 'session',
+    /** 记忆库整理的间隔（轮）。 */
+    consolidateEveryTurns: 50,
+    /** 达到多少条活跃记忆才值得整理。 */
+    consolidateMinEntries: 20,
   },
 
   auditor: {
@@ -699,6 +742,42 @@ export function validate(config, issues) {
   }
   recall.timeoutMs = num('recall.timeoutMs', recall.timeoutMs, 3000, 0, 60_000)
   recall.k = num('recall.k', recall.k, 8, 1, 100)
+  recall.llmRerank = bool('recall.llmRerank', recall.llmRerank, true)
+  recall.llmWeight = num('recall.llmWeight', recall.llmWeight, 0.7, 0, 1)
+
+  // 记忆作用域与整理。
+  const memoryConfig = /** @type {Record<string, any>} */ (out.memory)
+  if (!['session', 'workspace'].includes(memoryConfig.isolation)) {
+    issues.push({
+      level: 'error',
+      path: 'memory.isolation',
+      message: "expected 'session' or 'workspace'",
+      received: memoryConfig.isolation,
+    })
+    memoryConfig.isolation = 'session'
+  }
+  memoryConfig.consolidateEveryTurns = num(
+    'memory.consolidateEveryTurns',
+    memoryConfig.consolidateEveryTurns,
+    50,
+    0,
+    100_000,
+  )
+  memoryConfig.consolidateMinEntries = num(
+    'memory.consolidateMinEntries',
+    memoryConfig.consolidateMinEntries,
+    20,
+    2,
+    10_000,
+  )
+
+  // Z4 的 R 段预算。
+  const rBudget = /** @type {Record<string, any>} */ (/** @type {any} */ (out.injection).r)
+  rBudget.budgetTokens = num('injection.r.budgetTokens', rBudget.budgetTokens, 0, 0, 10_000_000)
+  rBudget.triggerRatio = num('injection.r.triggerRatio', rBudget.triggerRatio, 0.85, 0.1, 1)
+  rBudget.cooldownTurns = num('injection.r.cooldownTurns', rBudget.cooldownTurns, 5, 0, 10_000)
+  rBudget.hostCooldownTurns = num('injection.r.hostCooldownTurns', rBudget.hostCooldownTurns, 3, 0, 10_000)
+  rBudget.keepRecentNodes = num('injection.r.keepRecentNodes', rBudget.keepRecentNodes, 6, 1, 1000)
 
   const features = /** @type {Record<string, any>} */ (out.features)
   for (const name of Object.keys(DEFAULT_CONFIG.features)) {
@@ -871,6 +950,15 @@ injection:
   s1:
     maxTokens: 2048
     maxUpdatesPerTurn: 2
+  r:
+    # R 段（会话历史）自己的预算。0 = 不设预算，交给宿主的 compaction 策略。
+    # 设正数则 Z4 会按"R 段的成本"判断，通常比宿主更早动手——
+    # 在还能优雅转移时转移，而不是等到被迫压缩。
+    budgetTokens: 0
+    triggerRatio: 0.85
+    cooldownTurns: 5
+    hostCooldownTurns: 3
+    keepRecentNodes: 6
 
 observer:
   enabled: true
@@ -893,13 +981,26 @@ recall:
   tier: fts              # fts（默认，零依赖）| api | local
   timeoutMs: 3000        # 前台绝对截止，只能缩短
   k: 8
+  # 第三档语义召回：用会话正在跑的模型给候选精排。
+  # 不需要额外配置、不需要 API key —— 路由一建立就能工作。
+  # 关掉则退回纯关键词（FTS）匹配。
+  llmRerank: true
+  llmWeight: 0.7         # 模型分在混合排序里的权重（其余给关键词分）
+
+memory:
+  # 会话隔离。session（默认）= 记忆只在本会话可见；workspace = 按工作目录共享。
+  isolation: session
+  # AI 整理记忆库：把"换了个说法的同一件事"合并成一条。只合并，不删除。
+  # 两个条件都满足才跑：间隔够长，且活跃记忆够多。
+  consolidateEveryTurns: 50
+  consolidateMinEntries: 20
 
 auditor:
   enabled: true
   dir: ''
 
 extraction:
-  rules: true            # 规则化抽取，零额外模型调用
+  rules: true            # 模型不可用时的规则兜底（零额外模型调用）
 
 # ─────────────────────────────────────────────────────────────
 # 六项增强，全部默认关闭。开启任一项都是独立决策：

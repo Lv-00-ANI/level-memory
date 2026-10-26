@@ -1,4 +1,4 @@
-﻿/**
+/**
  * 记忆状态与作用域 —— 状态是闭集，作用域是三层隔离。
  *
  * ## 状态闭集
@@ -104,18 +104,36 @@ export const MEMORY_SCOPES = /** @type {const} */ ([
  * 返回 `[{ scope, scopeKey }, ...]`，供查询构造 `IN` 条件使用。
  * 顺序固定，因此同一份数据跨实现得到同一份候选多重集。
  *
- * @param {{ scope: typeof MEMORY_SCOPES[number], scopeKey: string, sessionKey?: string, workspaceKey?: string }} context
+ * ## `includeGlobal` 与 `includeWorkspace`
+ *
+ * 这两个开关服务于**会话隔离**：默认配置下记忆只在本会话可见，所以召回应
+ * 当只查 `session` 作用域。把 global 硬编码进结果会让"隔离"变成一句空话
+ * ——库里所有全局记忆照样能被任何会话读到。
+ *
+ * 默认都是 `true`，保持"由内向外"的完整语义；只有调用方显式要求隔离时
+ * 才关掉。
+ *
+ * @param {{
+ *   scope: typeof MEMORY_SCOPES[number],
+ *   scopeKey: string,
+ *   sessionKey?: string,
+ *   workspaceKey?: string,
+ *   includeWorkspace?: boolean,
+ *   includeGlobal?: boolean,
+ * }} context
  *   调用方上下文。`sessionKey` / `workspaceKey` 缺省时用 `scopeKey` 兜底。
  * @returns {Array<{ scope: typeof MEMORY_SCOPES[number], scopeKey: string }>}
  */
 export function expandScopes(context) {
   const sessionKey = context.sessionKey ?? (context.scope === MemoryScope.SESSION ? context.scopeKey : '')
   const workspaceKey = context.workspaceKey ?? (context.scope === MemoryScope.WORKSPACE ? context.scopeKey : '')
+  const includeWorkspace = context.includeWorkspace !== false
+  const includeGlobal = context.includeGlobal !== false
   /** @type {Array<{ scope: typeof MEMORY_SCOPES[number], scopeKey: string }>} */
   const out = []
   if (sessionKey) out.push({ scope: MemoryScope.SESSION, scopeKey: sessionKey })
-  if (workspaceKey) out.push({ scope: MemoryScope.WORKSPACE, scopeKey: workspaceKey })
-  out.push({ scope: MemoryScope.GLOBAL, scopeKey: '' })
+  if (workspaceKey && includeWorkspace) out.push({ scope: MemoryScope.WORKSPACE, scopeKey: workspaceKey })
+  if (includeGlobal) out.push({ scope: MemoryScope.GLOBAL, scopeKey: '' })
   return out
 }
 
