@@ -44,12 +44,15 @@ describe('配置：首次启动', () => {
     assert.match(content, /rTakeover/)
   })
 
-  test('默认配置下六项增强全部关闭', () => {
+  test('默认配置下只有自动抽取开启，其余五项增强关闭', () => {
     const instance = new MemoryFacade({ dataDir })
     facade = instance
     instance.start()
     const features = /** @type {Record<string, { enabled: boolean }>} */ (instance.config.current.features)
-    for (const name of ['rTakeover', 'pPin', 'embeddingApi', 'embeddingLocal', 'llmExtraction', 'decay']) {
+    // llmExtraction 默认开启：记忆写入对模型无感、由系统自动完成，
+    // 这是核心行为而不是可选增强。
+    assert.equal(features.llmExtraction.enabled, true, 'automatic extraction must be on by default')
+    for (const name of ['rTakeover', 'pPin', 'embeddingApi', 'embeddingLocal', 'decay']) {
       assert.equal(features[name].enabled, false, `${name} must default to disabled`)
     }
   })
@@ -248,7 +251,8 @@ describe('配置：升级提示', () => {
         instance.stop()
       }
     } finally {
-      rmSync(dir, { recursive: true, force: true })
+      // Windows 上 sqlite 文件可能仍被短暂持有；清理失败不影响断言结论。
+      try { rmSync(dir, { recursive: true, force: true }) } catch { /* ignore */ }
     }
   })
 
@@ -263,7 +267,88 @@ describe('配置：升级提示', () => {
       assert.equal(info.length, 0, 'a freshly generated template must not trigger the upgrade hint')
       instance.stop()
     } finally {
-      rmSync(dir, { recursive: true, force: true })
+      // Windows 上 sqlite 文件可能仍被短暂持有；清理失败不影响断言结论。
+      try { rmSync(dir, { recursive: true, force: true }) } catch { /* ignore */ }
+    }
+  })
+})
+
+describe('装配顺序（真实 bug 回归）', () => {
+  /** 一个最小的假流：返回给定 JSON。 */
+  const fakeStream = (payload) => async function* () {
+    yield { kind: 'text-delta', delta: payload }
+    yield { kind: 'finish' }
+  }
+
+  test('能力在 start() 之前注入时，llmExtraction 激活为 ok', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'dsh-order-'))
+    try {
+      const instance = new MemoryFacade({ dataDir: dir, log: () => {} })
+      // **必须**在 start 之前注入——这正是 bug 的形态：
+      // 先 start 会让 llmExtraction 在激活那一刻发现"没有模型调用能力"，
+      // 之后永远不会重新激活。
+      instance.setHostCapabilities({ llmStream: fakeStream('{"items":[]}') })
+      instance.start()
+      await new Promise((resolve) => setTimeout(resolve, 200))
+      assert.equal(
+        instance.describe().features.llmExtraction.state,
+        'ok',
+        'capabilities injected before start() must be visible to feature activation',
+      )
+      instance.stop()
+    } finally {
+      // Windows 上 sqlite 文件可能仍被短暂持有；清理失败不影响断言结论。
+      try { rmSync(dir, { recursive: true, force: true }) } catch { /* ignore */ }
+    }
+  })
+
+  test('能力在 start() 之后注入时，重新激活让 llmExtraction 变成 ok', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'dsh-order2-'))
+    try {
+      const instance = new MemoryFacade({ dataDir: dir, log: () => {} })
+      instance.start()
+      await new Promise((resolve) => setTimeout(resolve, 200))
+      const before = instance.describe().features.llmExtraction.state
+      assert.equal(before, 'unavailable', 'without a stream the extractor cannot activate')
+
+      // 晚到的能力：注入后必须重新激活，否则永远停在 unavailable。
+      instance.setHostCapabilities({ llmStream: fakeStream('{"items":[]}') })
+      await instance.reactivateFeatures()
+      assert.equal(
+        instance.describe().features.llmExtraction.state,
+        'ok',
+        'a late capability injection must reactivate features, not leave them stuck',
+      )
+      instance.stop()
+    } finally {
+      // Windows 上 sqlite 文件可能仍被短暂持有；清理失败不影响断言结论。
+      try { rmSync(dir, { recursive: true, force: true }) } catch { /* ignore */ }
+    }
+  })
+
+  test('setPreambleReorderer 会触发重新激活（pPin 需要晚到的入口）', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'dsh-order3-'))
+    try {
+      const instance = new MemoryFacade({ dataDir: dir, log: () => {} })
+      instance.start()
+      await new Promise((resolve) => setTimeout(resolve, 200))
+      // 先打开 pPin，再注入重注册入口。
+      instance.config.current.features.pPin = { enabled: true, position: 'front', excludeSections: [] }
+      await instance.reactivateFeatures()
+      assert.equal(instance.describe().features.pPin.state, 'degraded', 'without a reorderer pPin can only observe')
+
+      let seenOrder = null
+      instance.setPreambleReorderer(async (order) => {
+        seenOrder = order
+        return { ok: true }
+      })
+      await new Promise((resolve) => setTimeout(resolve, 200))
+      assert.equal(instance.describe().features.pPin.state, 'ok')
+      assert.equal(seenOrder, -999, 'pPin must move the preamble to the pinned order')
+      instance.stop()
+    } finally {
+      // Windows 上 sqlite 文件可能仍被短暂持有；清理失败不影响断言结论。
+      try { rmSync(dir, { recursive: true, force: true }) } catch { /* ignore */ }
     }
   })
 })

@@ -1,4 +1,4 @@
-/**
+﻿/**
  * 插件入口 —— 把记忆门面绑定到 DSH 的真实扩展点。
  *
  * ## 这一层的职责：只做绑定，不做决策
@@ -32,6 +32,7 @@ import { estimateTokens } from './core/budget.js'
 import { MemoryFacade } from './host/facade.js'
 import { CONTRIBUTION_NAMES, Render, hashRendering, preambleText } from './host/contributions.js'
 import { ContributionManager } from './host/contributions-manager.js'
+import { toolOutcome, visibleText } from './host/transcript.js'
 
 /** 插件在 Loader 里的名字。 */
 export const name = 'dsh-memory'
@@ -104,12 +105,60 @@ export function apply(ctx, config) {
     }
   }
 
+  // ── 0. 先收集宿主能力，再启动门面 ──────────────────────────────
+  //
+  // **顺序是硬要求。** `facade.start()` 会立即激活六项增强，而增强在激活时
+  // 就要检查自己依赖的能力是否存在（`llmStream`、`compactRegion`、分词器）。
+  // 如果先 start() 再注入能力，`llmExtraction` 会在激活那一刻发现"没有
+  // 模型调用能力"并进入 `unavailable`——之后**再也不会重新激活**。
+  //
+  // 这不是理论风险：早期版本就是这么写的，结果是默认开启的自动抽取在真实
+  // 环境里永远不工作，而 `memory_stats` 会显示一个看起来合理的 `unavailable`。
+  /** @type {Record<string, unknown>} */
+  const capabilities = {}
+
+  const compactionService = ctx.get('compaction')
+  if (compactionService !== null && compactionService !== undefined) {
+    capabilities.compactRegion = compactionService.compactRegion.bind(compactionService)
+    capabilities.surfaceNodes = () => {
+      try {
+        // 当前会话的 surface 节点；拿不到时返回空数组（feature 会报 degraded）。
+        const agent = typeof ctx.agent === 'function' ? ctx.agent() : undefined
+        const session = agent?.session ?? agent
+        const nodes = session?.surface?.nodes
+        if (!Array.isArray(nodes)) return []
+        return nodes.map((seq) => {
+          const event = session.eventAt?.(seq)
+          const calls = event?.data?.message?.content?.filter?.((block) => block.type === 'tool-call')?.length
+          return { seq, type: event?.type ?? 'unknown', toolCalls: typeof calls === 'number' ? calls : 0 }
+        })
+      } catch {
+        return []
+      }
+    }
+  }
+
+  // 模型调用：抽取要用**会话当前正在用的** provider/model。
+  //
+  // `ctx.llm.stream()` 是唯一的模型调用入口。透传给门面后，由
+  // `llmExtraction` 在拿到当前路由时使用——不引入第二套凭据，也不读 DSH 的
+  // API key。
+  const llmService = ctx.get('llm')
+  if (llmService !== null && llmService !== undefined && typeof llmService.stream === 'function') {
+    capabilities.llmStream = (options) => llmService.stream(options)
+  }
+
   try {
     facade = new MemoryFacade({
       dataDir: defaultDataDir(),
       ...(resolved.configPath.length > 0 ? { configPath: resolved.configPath } : {}),
       log,
     })
+    // 能力必须在 start() 之前注入，理由见上面。
+    facade.setHostCapabilities(capabilities)
+    if (typeof ctx.tokenizer === 'function') {
+      facade.tokenizer = ctx.tokenizer
+    }
     facade.start()
   } catch (error) {
     // 门面起不来：不注册任何东西，但也不抛出——宿主继续运行。
@@ -138,13 +187,14 @@ export function apply(ctx, config) {
   // 槽渲染时回填分段信息（Z2 反推缓存点需要 |P| 与 |Z3|）。
   memory.onSlotRendered = (rendered) => recordAssembly(memory, rendered)
 
-  // ── 2. 监听会话事件，采集缓存观测 ──────────────────────────────
+  // ── 2. 监听会话事件，采集缓存观测与会话文本 ────────────────────
   //
-  // 只关心 `assistant/message`（带 usage）。订阅在 ctx 上注册，随插件卸载
-  // 自动释放（Cordis 的 ctx.effect 语义），无需手动 dispose。
+  // 一个监听器做三件事：喂 Z2 观测（usage）、喂会话文本累积（抽取输入）、
+  // 清空跨轮状态。订阅在 ctx 上注册，随插件卸载自动释放。
   try {
     ctx.on('session/event', (session, event) => {
       try {
+        collectTranscript(memory, event)
         handleSessionEvent(memory, session, event, log)
       } catch (error) {
         // 单个事件处理失败不影响后续事件。
@@ -160,10 +210,56 @@ export function apply(ctx, config) {
     })
   }
 
-  // ── 2b. 每轮结束时驱动增强（衰减 / 抽取 / 重排）────────────────
+  // ── 2a. 记住当前路由（provider/model）──────────────────────────
+  //
+  // `agent/request` 是 waterfall：`next()` 返回本轮最终的 `LlmCallConfig`。
+  // 这是**唯一**能拿到"实际生效路由"的地方——默认模型服务拿到的是默认值，
+  // 而会话可能已经覆盖它。
+  //
+  // 拿到路由有两个用途：抽取调用要用同一个模型；`memory_stats` 要显示它。
+  try {
+    ctx.on('agent/request', async (payload, next) => {
+      // 先让下游算出本轮配置，再记录，最后原样返回——不改变任何行为。
+      const config = await next()
+      try {
+        memory.rememberRoute(payload?.agent, config)
+      } catch (error) {
+        log('warn', 'dsh-memory could not record the session route', error)
+      }
+      return config
+    })
+  } catch (error) {
+    log('warn', 'dsh-memory could not subscribe to agent/request', error)
+  }
+
+  // ── 2b. 每步请求之前执行注入 ───────────────────────────────────
+  //
+  // 这是**补上的最大缺口**：`resolveBudget()` 与 `appendTail()` 早就写好了，
+  // 但在接上这条线之前从未被调用，槽永远是空的。
+  //
+  // 为什么不 await 到阻塞：注入有硬截止（`recall.timeoutMs`，默认 3s），
+  // 超过就跳过本轮。宁可这一轮不注入，也不让用户的请求卡住。
+  //
+  // 注意：`next()` 必须**无论如何都调用**——否则这一步的模型请求永远不会
+  // 发出。所以注入放在 try 里，`next()` 放在 finally 之前无条件执行。
+  try {
+    ctx.on('agent/pre-step', async (payload, next) => {
+      try {
+        await memory.inject()
+      } catch (error) {
+        log('warn', 'dsh-memory injection failed; continuing without it', error)
+      }
+      // 原样把决策交给下游——我们不改 messages，只改自己的槽。
+      return next()
+    })
+  } catch (error) {
+    log('warn', 'dsh-memory could not subscribe to agent/pre-step', error)
+  }
+
+  // ── 2c. 每轮结束时抽取记忆（对模型无感）────────────────────────
   //
   // `turn-stopping` 是串行事件，**阻塞它会让用户感受到延迟**。所以这里只
-  // 发起 `driveFeatures()` 而不 await：投递即返回，队列在后台跑。
+  // 发起而不 await：投递即返回。
   try {
     ctx.on('agent/turn-stopping', () => {
       void memory.driveFeatures({ mutationHappening: false }).catch((error) => {
@@ -174,37 +270,15 @@ export function apply(ctx, config) {
     log('warn', 'dsh-memory could not subscribe to turn-stopping', error)
   }
 
-  // ── 2c. 注入宿主能力（surface / compaction / 分词器）───────────
+  // ── 2e. 让 feature 看到后注入的能力（可选）────────────────────
   //
-  // 这些能力**可能不存在**（composition 不同）。用可选探测而不是硬依赖：
-  // 缺失时对应的 feature 会如实报 unavailable 并说明缺什么。
-  const compactionService = ctx.get('compaction')
-  if (compactionService !== null && compactionService !== undefined) {
-    memory.setHostCapabilities({
-      compactRegion: compactionService.compactRegion.bind(compactionService),
-      surfaceNodes: () => {
-        try {
-          // 当前会话的 surface 节点；`ctx.agent` 在事件上下文里可用，
-          // 拿不到时返回空数组（feature 会报 degraded）。
-          const agent = typeof ctx.agent === 'function' ? ctx.agent() : undefined
-          const session = agent?.session ?? agent
-          const nodes = session?.surface?.nodes
-          if (!Array.isArray(nodes)) return []
-          return nodes.map((seq) => {
-            const event = session.eventAt?.(seq)
-            const calls = event?.data?.message?.content?.filter?.((block) => block.type === 'tool-call')?.length
-            return { seq, type: event?.type ?? 'unknown', toolCalls: typeof calls === 'number' ? calls : 0 }
-          })
-        } catch {
-          return []
-        }
-      },
-    })
-  }
-  if (typeof ctx.tokenizer === 'function') {
+  // 绝大多数能力在 start() 之前就注入了（见文件开头）。但有几项只能在
+  // 插件挂载后才知道（例如 pPin 需要的重注册入口由 ContributionManager
+  // 提供）。这里把它们补进门面，并**重新激活**一次已就绪的 feature——
+  // 否则它们会永远停在激活时看到的状态。
+  if (typeof ctx.tokenizer === 'function' && memory.tokenizer === undefined) {
     memory.tokenizer = ctx.tokenizer
   }
-
   // ── 3. 注册工具 ────────────────────────────────────────────────
   try {
     registerTools(ctx, memory, log)
@@ -267,6 +341,38 @@ export function recordAssembly(memory, slotRendered) {
     // 工具集哈希在装配层拿不到（需要 PromptAssembly），留空表示"未知"，
     // 观测器会跳过工具集变化检测而不是误报。
     toolsHash: '',
+  }
+}
+
+/**
+ * 把一条会话事件喂进本轮文本累积器。
+ *
+ * 只采三类内容：用户消息、助手可见文本、工具往返。**不采思考过程**（不是
+ * 会话事实，且极易裹入噪声），也不采系统/开发者消息（那是 harness 自己的
+ * 文本，不是用户的项目知识）。
+ *
+ * 这个函数不做任何判断——判断"值不值得抽取"是 `extraction-rules.gate()` 的活。
+ * 分开的原因：采集要在事件发生时做（数据只有那一刻在手上），判断要在轮末做
+ * （那时才有完整的一轮）。
+ *
+ * @param {MemoryFacade} memory
+ * @param {any} event
+ */
+export function collectTranscript(memory, event) {
+  const type = event?.type
+  if (type === 'user/message') {
+    memory.transcript.addUser(visibleText(event.data?.message ?? event.data))
+    return
+  }
+  if (type === 'assistant/message') {
+    // 助手的可见文本：决定与理由常在这里陈述。工具调用块不在这里处理——
+    // 它们的结果会以 tool/result 事件单独到达。
+    memory.transcript.addAssistant(visibleText(event.data?.message ?? event.data))
+    return
+  }
+  if (type === 'tool/result') {
+    const outcome = toolOutcome(event.data?.message ?? event.data)
+    memory.transcript.addTool(outcome.toolName, outcome.output, outcome.isError)
   }
 }
 

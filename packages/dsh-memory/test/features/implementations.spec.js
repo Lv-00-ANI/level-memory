@@ -596,49 +596,112 @@ describe('llmExtraction：队列', () => {
 })
 
 describe('llmExtraction：激活', () => {
+  /** 构造一个可用的流式假实现：把给定文本作为 text-delta 发出去。 */
+  const fakeStream = (text) => async function* () {
+    yield { kind: 'text-delta', delta: text }
+    yield { kind: 'finish' }
+  }
+
   test('关闭时 disabled', async () => {
     const { ctx } = makeContext()
     assert.deepEqual(await llmExtraction.activate(ctx, { enabled: false }), { state: 'disabled' })
   })
 
-  test('缺 llm 服务时 unavailable 并说明原因', async () => {
+  test('缺模型调用能力时 unavailable 并说明需要什么', async () => {
     const { ctx } = makeContext()
     const state = await llmExtraction.activate(ctx, { enabled: true })
     assert.equal(state.state, 'unavailable')
-    assert.match(state.reason, /ctx\.llm/)
+    assert.match(state.reason, /llm\.stream/)
   })
 
   test('reuseRoute=false 且无专属路由时 degraded', async () => {
     const { ctx } = makeContext({
-      llm: { complete: async () => '{"items":[]}' },
+      llmStream: fakeStream('{"items":[]}'),
+      route: () => ({ provider: 'p', model: 'm' }),
     })
     const state = await llmExtraction.activate(ctx, { enabled: true, reuseRoute: false })
     assert.equal(state.state, 'degraded')
     await llmExtraction.deactivate()
   })
 
-  test('正常路径真的写入记忆（行为测试）', async () => {
+  test('正常路径真的用会话路由写入记忆（行为测试）', async () => {
+    /** @type {any} */
+    let used = null
     const { ctx, memory } = makeContext({
-      llm: {
-        complete: async () => '{"items":[{"kind":"preference","body":"用户偏好中文回答"}]}',
+      llmStream: (options) => {
+        used = options
+        return fakeStream('{"items":[{"kind":"preference","body":"用户偏好中文回答"}]}')()
       },
+      route: () => ({ provider: 'my-provider', model: 'my-model' }),
     })
     const state = await llmExtraction.activate(ctx, { enabled: true })
     assert.equal(state.state, 'ok')
+
     const extractor = llmExtraction.getActive()
     assert.ok(extractor !== null)
-    extractor.submit(7, '用户说以后都用中文')
-    await new Promise((resolve) => setTimeout(resolve, 80))
+    const result = await extractor.extract({ turn: 7, text: '以后都用中文回答' })
+    assert.equal(result.path, 'llm')
+    assert.equal(result.stored, 1)
+
+    // **关键断言**：调用用的是会话自己的 provider/model，不是别的。
+    assert.equal(used.provider, 'my-provider')
+    assert.equal(used.model, 'my-model')
+
     const stats = memory.stats()
     assert.equal(stats.counts.active, 1, 'the extracted memory must be stored')
     assert.equal(stats.kinds.preference, 1)
     await llmExtraction.deactivate()
   })
 
-  test('投递空文本是安全的无操作', async () => {
-    const { ctx } = makeContext({ llm: { complete: async () => '{"items":[]}' } })
+  test('没有路由时退回规则抽取（不是完全停止）', async () => {
+    const { ctx, memory } = makeContext({
+      llmStream: fakeStream('{"items":[]}'),
+      route: () => null,
+    })
+    const state = await llmExtraction.activate(ctx, { enabled: true })
+    assert.equal(state.state, 'ok')
+    const result = await llmExtraction.getActive().extract({ turn: 1, text: '以后都用 pnpm 构建' })
+    assert.equal(result.path, 'rule', 'without a route the extractor must fall back to rules, not give up')
+    assert.ok(result.stored >= 1)
+    assert.ok(memory.stats().counts.active >= 1)
+    await llmExtraction.deactivate()
+  })
+
+  test('模型调用失败时退回规则抽取并记录错误', async () => {
+    const { ctx } = makeContext({
+      llmStream: () => {
+        throw new Error('network down')
+      },
+      route: () => ({ provider: 'p', model: 'm' }),
+    })
     await llmExtraction.activate(ctx, { enabled: true })
-    assert.doesNotThrow(() => llmExtraction.getActive().submit(1, ''))
+    const result = await llmExtraction.getActive().extract({ turn: 2, text: '记住：构建用 pnpm' })
+    assert.equal(result.path, 'rule')
+    assert.match(String(result.reason), /network down/)
+    await llmExtraction.deactivate()
+  })
+
+  test('空文本是安全的无操作', async () => {
+    const { ctx } = makeContext({
+      llmStream: fakeStream('{"items":[]}'),
+      route: () => ({ provider: 'p', model: 'm' }),
+    })
+    await llmExtraction.activate(ctx, { enabled: true })
+    const result = await llmExtraction.getActive().extract({ turn: 1, text: '' })
+    // 空文本仍会走规则（规则返回 0 条），但绝不能抛错。
+    assert.equal(typeof result.stored, 'number')
+    await llmExtraction.deactivate()
+  })
+
+  test('模型返回空列表是正常结果，不算失败', async () => {
+    const { ctx } = makeContext({
+      llmStream: fakeStream('{"items":[]}'),
+      route: () => ({ provider: 'p', model: 'm' }),
+    })
+    await llmExtraction.activate(ctx, { enabled: true })
+    const result = await llmExtraction.getActive().extract({ turn: 1, text: '随便聊聊天气' })
+    assert.equal(result.path, 'llm')
+    assert.equal(result.stored, 0)
     await llmExtraction.deactivate()
   })
 })

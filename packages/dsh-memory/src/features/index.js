@@ -146,6 +146,31 @@ export class FeatureRegistry {
   }
 
   /**
+   * **强制**重新激活全部 feature，不管配置有没有变。
+   *
+   * 与 `reconfigure()` 的区别：后者只重跑配置变了的项（避免无意义抖动），
+   * 而本方法用于**能力晚到**的场景——配置没变，但 feature 激活时看到的
+   * 宿主能力变了（例如 `pPin` 需要 `reorderPreamble`，它只有在贡献注册
+   * 完成后才存在）。
+   *
+   * 不重新激活的后果：那个 feature 会永远停在第一次激活时的判断上，而那个
+   * 判断在当时是正确的——所以看起来完全合理，只是之后再也不会更新。
+   *
+   * @param {Record<string, unknown>} featuresConfig
+   * @returns {Promise<Record<string, import('../contracts/index.js').FeatureState>>}
+   */
+  async reactivateAll(featuresConfig) {
+    for (const featureName of FEATURE_NAMES) {
+      await this.deactivateOne(featureName)
+      // 清掉配置快照，让 activateOne 重新记录——否则下次 reconfigure 会
+      // 误判"配置没变"而跳过。
+      this.configs.delete(featureName)
+      await this.activateOne(featureName, /** @type {any} */ (featuresConfig?.[featureName] ?? { enabled: false }))
+    }
+    return this.snapshot()
+  }
+
+  /**
    * 释放单个 feature（幂等，永不抛错）。
    * @param {string} featureName
    */

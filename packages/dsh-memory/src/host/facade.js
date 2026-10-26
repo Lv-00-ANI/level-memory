@@ -19,9 +19,13 @@ import * as apiFeature from '../features/embedding-api/index.js'
 import * as localFeature from '../features/embedding-local/index.js'
 import { VectorIndex, rerankWithVectors } from '../features/embedding-api/index.js'
 import * as decayFeature from '../features/decay/index.js'
+import { gate } from '../features/llm-extraction/rules.js'
 import * as llmFeature from '../features/llm-extraction/index.js'
 import * as pinFeature from '../features/p-pin/index.js'
 import * as takeoverFeature from '../features/r-takeover/index.js'
+import { runInjection, slotSummary } from './injection.js'
+import { RouteTracker } from './route.js'
+import { TurnTranscript } from './transcript.js'
 import { Auditor } from './auditor.js'
 import { ConfigManager } from './config.js'
 
@@ -88,6 +92,80 @@ export class MemoryFacade {
     this.tokenizer = undefined
     /** @type {Map<string, number>} 各贡献的 token 估计（由 contributions 管理器回填）。 */
     this.lastLayout = new Map()
+
+    /** @type {RouteTracker} 当前会话的路由（provider/model）。 */
+    this.routes = new RouteTracker()
+    /** @type {TurnTranscript} 本轮累积的会话文本（抽取的输入）。 */
+    this.transcript = new TurnTranscript()
+    /** @type {boolean} 本轮是否已经注入过（防止同一步重复注入）。 */
+    this.injectedThisStep = false
+    /** @type {Record<string, unknown> | null} 最近一次注入的结果（诊断用）。 */
+    this.lastInjection = null
+    /** @type {Record<string, unknown> | null} 最近一次抽取的结果（诊断用）。 */
+    this.lastExtraction = null
+    /** @type {number} 累计注入条数。 */
+    this.injectedTotal = 0
+  }
+
+  /**
+   * 记录会话路由（由入口在 `agent/request` 时调用）。
+   * @param {object} [agent]
+   * @param {unknown} config
+   */
+  rememberRoute(agent, config) {
+    this.routes.remember(agent, config)
+  }
+
+  /**
+   * 执行一轮注入（由入口在 `agent/pre-step` 时调用）。
+   *
+   * 这是**补上的最大缺口**：在它之前 `resolveBudget()` 与 `appendTail()`
+   * 都写好了但从未被调用，槽永远是空的。
+   *
+   * @param {object} [options]
+   * @param {string} [options.query] 召回查询文本；缺省用本轮的用户消息。
+   * @returns {Promise<Record<string, unknown>>}
+   */
+  async inject(options = {}) {
+    if (this.memory === null || this.slot === null) {
+      return { recalled: 0, accepted: 0, skipped: 'backend-unavailable' }
+    }
+    const slotConfig = /** @type {Record<string, any>} */ (/** @type {any} */ (this.config.current.injection)?.slot ?? {})
+    const queryText = typeof options.query === 'string' && options.query.trim().length > 0
+      ? options.query
+      : this.transcript.latestUserText ?? ''
+    if (queryText.trim().length === 0) {
+      return { recalled: 0, accepted: 0, skipped: 'no-query-text' }
+    }
+
+    const budget = {
+      maxTokensPerInjection: slotConfig.maxTokensPerInjection ?? 512,
+      maxTokensTotal: slotConfig.maxTokensTotal ?? 2048,
+      maxInjectionsPerTurn: slotConfig.maxInjectionsPerTurn ?? 3,
+      minValueThreshold: slotConfig.minValueThreshold ?? 0.45,
+    }
+
+    const result = await runInjection({
+      memory: this.memory,
+      slot: this.slot,
+      budget,
+      query: {
+        query: queryText,
+        scope: 'session',
+        scopeKey: this.sessionKey || 'default',
+        sessionKey: this.sessionKey,
+        workspaceKey: this.workspaceKey,
+        k: /** @type {any} */ (this.config.current.recall)?.k ?? 8,
+        timeoutMs: /** @type {any} */ (this.config.current.recall)?.timeoutMs ?? 3000,
+      },
+      turn: this.turn,
+      snapshotId: this.newSnapshotId(),
+      audit: (kind, detail) => this.auditor?.append(kind, detail),
+    })
+
+    this.injectedTotal += result.accepted
+    this.lastInjection = { turn: this.turn, ...result }
+    return { ...result }
   }
 
   /**
@@ -132,7 +210,20 @@ export class MemoryFacade {
     // 传给 feature 的上下文是**窄接口**（见 contracts/feature.js）：只给它们
     // 需要的东西，并且每一样都是"可能缺失"的可选能力。这样 feature 自己能
     // 判断"是因为缺什么而不可用"，而不是笼统地失败。
-    this.features = new FeatureRegistry({
+    //
+    // ## 为什么用 getter 而不是普通字段
+    //
+    // 普通字段是**在 start() 那一刻的快照**。而有些能力是在 start() 之后才
+    // 注入的（贡献注册完成后才有 `reorderPreamble` 的实体、分词器可能晚到）。
+    // 快照的后果：那些 feature 会永远停在"激活时没有这个能力"的判断上——
+    // 而那个判断在当时是正确的，所以看起来完全合理，只是之后再也不会更新。
+    //
+    // 这不是理论问题：早期版本就是这么写的，默认开启的自动抽取在真实环境里
+    // 永远不可用，而 `memory_stats` 显示一个看起来合理的 `unavailable`。
+    //
+    // getter 让"能力晚到"变成 feature 下次激活时自然可见的事实。
+    /** @type {any} */
+    const featureContext = {
       log: (level, message, detail) => this.log(level, message, detail),
       nowTurns: () => this.turn,
       env: (name) => this.env(name),
@@ -140,18 +231,33 @@ export class MemoryFacade {
       audit: async (summary, detail) => {
         this.auditor?.append('feature', { summary, ...(detail === undefined ? {} : { detail }) })
       },
-      // 存储与记忆服务：向量索引、衰减写回都需要它们。
-      ...(this.store === null ? {} : { store: this.store }),
-      ...(this.memory === null ? {} : { memory: this.memory }),
-      // pPin 的入口：重注册 preamble 的 order。由入口层在注册贡献后填入。
+      // pPin 的入口：重注册 preamble 的 order。
       reorderPreamble: (order) => this.reorderPreamble(order),
-      // rTakeover 的入口：宿主 surface 与 compaction 能力，由入口层填入。
-      ...(this.hostCapabilities ?? {}),
       // 向量查询：由当前生效的档位（api / local）提供，供召回排序使用。
       embedQuery: (texts, purpose) => this.embedQuery(texts, purpose),
-      // 分词器：宿主不提供，除非用户为本地模型装了分词实现。
-      ...(this.tokenizer === undefined ? {} : { tokenizer: this.tokenizer }),
-    })
+      // 路由：抽取要用会话当前正在用的 provider/model。
+      route: () => this.routes.get(),
+      get store() {
+        return thisFacade.store
+      },
+      get memory() {
+        return thisFacade.memory
+      },
+      get tokenizer() {
+        return thisFacade.tokenizer
+      },
+      get llmStream() {
+        return thisFacade.hostCapabilities.llmStream
+      },
+      get compactRegion() {
+        return thisFacade.hostCapabilities.compactRegion
+      },
+      get surfaceNodes() {
+        return thisFacade.hostCapabilities.surfaceNodes
+      },
+    }
+    const thisFacade = this
+    this.features = new FeatureRegistry(featureContext)
     // 激活完成回调：把 feature 的运行时句柄接进门面——向量客户端、衰减
     // 调度器、抽取器、takeover 状态各自通过模块级 `getActive()` 暴露。
     //
@@ -304,14 +410,41 @@ export class MemoryFacade {
    */
   setPreambleReorderer(reorderer) {
     this.preambleReorderer = reorderer
+    // 注入后必须重新激活：`pPin` 在激活时要调用这个入口，而它只有在贡献
+    // 注册完成后才存在。不重新激活的话，`pPin` 会永远停在激活那一刻看到的
+    // "没有重注册能力"上——那在当时是正确的判断，但之后就不再正确了。
+    void this.reactivateFeatures()
   }
 
   /**
    * 注入宿主的 surface / compaction 能力（供 `rTakeover`）。
-   * @param {{ compactRegion?: any, surfaceNodes?: () => any[] }} capabilities
+   * @param {{ compactRegion?: any, surfaceNodes?: () => any[], llmStream?: any }} capabilities
    */
   setHostCapabilities(capabilities) {
-    this.hostCapabilities = { ...capabilities }
+    this.hostCapabilities = { ...this.hostCapabilities, ...capabilities }
+  }
+
+  /**
+   * 用当前配置重新激活全部 feature。
+   *
+   * 用于"能力晚到"的场景：某项能力在 `start()` 之后才被注入（贡献注册完成、
+   * 分词器到位、模型服务可用）。不重新激活的话，依赖它的 feature 会永远停留
+   * 在激活时的判断上——而那个判断在当时是正确的。
+   *
+   * **不是**用来掩盖错误的：它只重跑激活，不改变任何 feature 的语义。
+   *
+   * @returns {Promise<void>}
+   */
+  async reactivateFeatures() {
+    if (this.features === null) return
+    try {
+      const states = await this.features.reactivateAll(
+        /** @type {Record<string, unknown>} */ (this.config.current.features ?? {}),
+      )
+      this.recordFeatureStates(states)
+    } catch (error) {
+      this.log('warn', 'dsh-memory could not reactivate features after a late capability injection', error)
+    }
   }
 
   /**
@@ -432,8 +565,69 @@ export class MemoryFacade {
    */
   async driveFeatures(input = {}) {
     await this.applyDecay()
-    this.submitExtraction(input.conversationText)
+    await this.extractFromTurn(input.conversationText)
     await this.tryRebalance(input.mutationHappening === true)
+    // 轮末清空累积，准备下一轮。放在最后：抽取已经用过本轮全文。
+    this.transcript.reset()
+  }
+
+  /**
+   * 从本轮对话里抽取记忆（**自动、对模型无感**）。
+   *
+   * 流程：闸门（免费）→ 模型抽取（花钱）→ 规则兜底。
+   *
+   * 闸门在第一位的意义：让成本按"有信号的轮次"计，而不是按"会话长度"计。
+   * 一个 200 轮的长会话里可能只有十几轮真的说了值得记的东西。
+   *
+   * @param {string} [overrideText] 显式提供的文本（测试或外部驱动用）。
+   * @returns {Promise<Record<string, unknown>>}
+   */
+  async extractFromTurn(overrideText) {
+    const extractor = llmFeature.getActive()
+    if (extractor === null) {
+      // 抽取能力未激活（用户关掉了，或模型服务不可用）。**不静默假装成功**：
+      // 把这个事实记进 lastExtraction，memory_stats 会显示。
+      this.lastExtraction = { turn: this.turn, path: 'none', stored: 0, reason: 'extractor-not-active' }
+      return this.lastExtraction
+    }
+
+    const text = typeof overrideText === 'string' && overrideText.length > 0 ? overrideText : this.transcript.render()
+    if (text.trim().length === 0) {
+      this.lastExtraction = { turn: this.turn, path: 'none', stored: 0, reason: 'empty-transcript' }
+      return this.lastExtraction
+    }
+
+    const verdict = gate(text)
+    if (!verdict.extract) {
+      // 闸门拦下：零成本跳过。这是常态，不是异常。
+      this.lastExtraction = { turn: this.turn, path: 'none', stored: 0, reason: verdict.reason, gated: true }
+      return this.lastExtraction
+    }
+
+    try {
+      const result = await extractor.extract({ turn: this.turn, text })
+      this.lastExtraction = {
+        turn: this.turn,
+        path: result.path,
+        stored: result.stored,
+        signals: verdict.kinds,
+        ...(result.reason === undefined ? {} : { reason: result.reason }),
+      }
+      if (result.stored > 0) {
+        this.auditor?.append('extraction', {
+          turn: this.turn,
+          path: result.path,
+          stored: result.stored,
+          signals: verdict.kinds,
+        })
+      }
+      return this.lastExtraction
+    } catch (error) {
+      // extractor.extract 自己承诺不抛错，这里是最后一道防线。
+      this.lastExtraction = { turn: this.turn, path: 'none', stored: 0, reason: String(error) }
+      this.log('warn', 'dsh-memory extraction threw unexpectedly', error)
+      return this.lastExtraction
+    }
   }
 
   /**
@@ -469,18 +663,17 @@ export class MemoryFacade {
   }
 
   /**
-   * 投递一轮的抽取任务（`llmExtraction`）。**不等待**。
+   * 供外部驱动的一次抽取（兼容旧入口）。
+   *
+   * 已由 `extractFromTurn()` 取代：新流程走闸门 + 模型抽取 + 规则兜底，
+   * 而不是把任务丢进一个独立的队列。保留这个方法是为了让"外部显式喂文本"
+   * 这个用法仍然可用。
+   *
    * @param {string} [text]
+   * @returns {Promise<Record<string, unknown>>}
    */
-  submitExtraction(text) {
-    const extractor = llmFeature.getActive()
-    if (extractor === null) return
-    if (typeof text !== 'string' || text.trim().length === 0) return
-    try {
-      extractor.submit(this.turn, text)
-    } catch (error) {
-      this.log('warn', 'dsh-memory could not submit an extraction job', error)
-    }
+  async submitExtraction(text) {
+    return this.extractFromTurn(text)
   }
 
   /**
@@ -560,14 +753,19 @@ export class MemoryFacade {
         note: 'fts is keyword matching (CJK bigram + BM25), not semantic recall',
       },
       observer: this.observer.snapshot(),
-      slot: {
-        gen: this.slot.gen,
-        items: this.slot.items.length,
-        tokens: this.slot.tokens,
-        remaining: this.slot.remaining,
-        consumedTokens: this.slot.consumedTokens,
-        churnedTokens: this.slot.churnedTokens,
+      slot: slotSummary(this.slot),
+      // 注入与抽取是"这个插件到底在做什么"的两个核心行为，必须可见。
+      injection: {
+        last: this.lastInjection,
+        injectedTotal: this.injectedTotal,
       },
+      extraction: {
+        last: this.lastExtraction,
+        transcript: this.transcript.describe(),
+      },
+      route: this.routes.get() === null
+        ? { known: false }
+        : { known: true, provider: this.routes.get()?.provider, model: this.routes.get()?.model },
       auditor: this.auditor?.describe() ?? { enabled: false },
       features,
       featureDetails,

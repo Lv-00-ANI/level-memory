@@ -110,7 +110,15 @@ export const DEFAULT_CONFIG = Object.freeze({
   },
 
   extraction: {
-    // 默认开启"规则化抽取"：零依赖、零额外模型调用。
+    /**
+     * 允许规则化兜底。
+     *
+     * 模型抽取是主路径（`features.llmExtraction`），但它可能不可用：没有
+     * LLM 服务、路由还没建立、调用失败。此时规则抽取是**免费、离线、
+     * 确定性**的兜底——粗，但比完全停止记忆强。
+     *
+     * 关掉它意味着"模型不可用时彻底不抽取"。默认开启。
+     */
     rules: true,
   },
 
@@ -120,7 +128,7 @@ export const DEFAULT_CONFIG = Object.freeze({
     pPin: { enabled: false, position: 'front', excludeSections: [] },
     embeddingApi: { enabled: false, baseURL: '', apiKeyEnv: '', model: '', timeoutMs: 5000, vectorWeight: 0.7 },
     embeddingLocal: { enabled: false, model: 'bge-small-zh-v1.5', dim: 0, sha256: '', vectorWeight: 0.7 },
-    llmExtraction: { enabled: false, reuseRoute: true },
+    llmExtraction: { enabled: true, reuseRoute: true, timeoutMs: 20000 },
     decay: { enabled: false, rules: [] },
   },
 })
@@ -930,8 +938,15 @@ features:
     vectorWeight: 0.7          # 向量分在混合精排里的权重
 
   llmExtraction:
-    enabled: false       # LLM 驱动抽取（复用当前轮路由，不引入第二套凭据）
+    # 自动记忆抽取。**默认开启**：记忆写入对模型无感，由系统在每轮结束时
+    # 用会话当前正在用的模型从对话里提取。
+    #
+    # 成本：只有通过闸门的轮次才调模型——闸门用词形规则判断"这一轮有没有
+    # 值得记的信号"，没有就零成本跳过。
+    # 复用当前路由的 provider/model，不需要第二套凭据。
+    enabled: true
     reuseRoute: true
+    timeoutMs: 20000     # 单次抽取调用的硬截止
 
   decay:
     enabled: false       # 权重衰减：只降入选优先级，不删记录
