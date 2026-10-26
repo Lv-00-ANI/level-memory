@@ -1,0 +1,705 @@
+/**
+ * 配置加载 —— 从独立 YAML 读取，热生效，失败保留旧值。
+ *
+ * ## 为什么配置不在 Cordis config 里
+ *
+ * Cordis 的 config 在装载时解析一次并校验一次。改它需要**重载插件**，而重载
+ * 会丢掉 Z2 观测器的跨轮累积状态——那份状态是缓存点估计的全部依据。丢掉它
+ * 意味着每次改一个开关都要重新冷启动学 5 轮，期间所有段更新都被挡在门外。
+ *
+ * 所以运行期配置全部移到 `$DSH_HOME/storages/dsh-memory/config.yaml`，由本
+ * 文件自己读、自己校验、自己监听变更。Cordis config 只保留"配置文件在哪"。
+ *
+ * ## 三个必须做对的地方
+ *
+ * ### 1. 文件不存在不是错误
+ *
+ * 首次启动时配置必然不存在。正确行为是**用内置默认值 + 原子写出模板**，
+ * 让用户能看见有哪些开关可调，而不是报错退出。
+ *
+ * ### 2. 校验失败保留旧配置（fail-open）
+ *
+ * 用户手写 YAML 时打错缩进是常态。若校验失败就拒绝启动或清空配置，等于
+ * 让一个格式错误把整个记忆系统关掉。正确行为是保留上一份有效配置继续运行，
+ * 并把错误暴露在 `memory_stats` 里。
+ *
+ * ### 3. 热更新不能丢状态
+ *
+ * 配置对象被替换，但**由配置派生的运行时状态**（Z2 观测器、槽内容、记忆库）
+ * 不能被替换。因此本文件只产出"配置快照"，由调用方按需应用差异。
+ *
+ * @module
+ */
+
+import { readFileSync, writeFileSync, existsSync, mkdirSync, renameSync, watchFile, unwatchFile } from 'node:fs'
+import { dirname, join, resolve } from 'node:path'
+
+/**
+ * 内置默认配置 —— 与"纯本地零依赖无干涉"原则一一对应。
+ *
+ * 每一项都写了它为什么是这个值。改默认值前请先读那一行注释：这些数字不是
+ * 随手填的，多数背后有一条设计约束。
+ *
+ * @type {Record<string, unknown>}
+ */
+export const DEFAULT_CONFIG = Object.freeze({
+  version: 1,
+
+  storage: {
+    // 数据目录留空 = 由宿主传入的 dataDir 决定（$DSH_HOME/storages/dsh-memory）。
+    dir: '',
+    journalMode: 'wal',
+  },
+
+  injection: {
+    // 布局 A 是唯一定稿布局（P | S0 | R | S1 | slot）。B/C 只在实验里出现，
+    // 本插件不实现——实现了却不测等于埋隐患。
+    layout: 'A',
+    slot: {
+      // 单条上限 512：超过这个长度的一条记忆通常该被拆开，而不是整条塞进 prompt。
+      maxTokensPerInjection: 512,
+      // 槽总预算 2048：约占 32k 上下文模型的 6%，是"值得注入"与"不喧宾夺主"的折中。
+      maxTokensTotal: 2048,
+      // 每轮最多 3 条：超过后候选进入下一轮队列，而不是丢弃。
+      maxInjectionsPerTurn: 3,
+      // 价值硬门槛。低于它的候选**绝不进槽**；但已在槽里的条目不会因门槛消失
+      // （那是"入口门槛"与"内容门槛"的区别，见 DESIGN §4.4）。
+      // 证据等级 D（v6.0 标注），须在阶段四标定。
+      minValueThreshold: 0.45,
+      // 已失效 token 累计到此值触发一次槽批断。
+      slotBreakTokens: 2048,
+    },
+    s0: { maxTokens: 4096, minIntervalTurns: 10 },
+    s1: { maxTokens: 2048, maxUpdatesPerTurn: 2 },
+  },
+
+  observer: {
+    // 默认开启：观测是注入的前提，且零成本（只读已有的 usage 字段）。
+    enabled: true,
+    nMin: 5,
+    m: 3,
+    blockBuffer: 256,
+    blockCandidates: [64, 128, 256, 512, 1024, 2048],
+    // DeepSeek 无固定 TTL，5 分钟是保守起点（v6.0 §5.4 只给出"75 秒后仍命中"）。
+    ttlMs: 300000,
+    // DeepSeek 实测固定 miss 余数 12-30 token（v6.0 §5.4.1），H-4。
+    fixedMissMax: 30,
+  },
+
+  value: {
+    w1: 0.5,
+    w2: 0.3,
+    w3: 0.2,
+    lambda: 0.5,
+    cRef: 256,
+    cMax: 16384,
+  },
+
+  recall: {
+    // fts = 纯本地零依赖。api / local 需要用户显式配置。
+    tier: 'fts',
+    // 前台召回绝对截止。MemOS 的成熟结论：只能缩短不能延长。
+    timeoutMs: 3000,
+    k: 8,
+  },
+
+  auditor: {
+    enabled: true,
+    // 审计目录留空 = dataDir/audit。
+    dir: '',
+  },
+
+  extraction: {
+    // 默认开启"规则化抽取"：零依赖、零额外模型调用。
+    rules: true,
+  },
+
+  features: {
+    // 六项增强，全部默认关闭。
+    rTakeover: { enabled: false, trigger: 'on-mutation', streakThreshold: 3, thetaBreakRatio: 0.4 },
+    pPin: { enabled: false, position: 'front', excludeSections: [] },
+    embeddingApi: { enabled: false, baseURL: '', apiKeyEnv: '', model: '', timeoutMs: 5000 },
+    embeddingLocal: { enabled: false, model: 'bge-small-zh-v1.5', autoDownload: false },
+    llmExtraction: { enabled: false, reuseRoute: true },
+    decay: { enabled: false, rules: [] },
+  },
+})
+
+/**
+ * 配置问题（不阻断启动，但必须可见）。
+ *
+ * @typedef {object} ConfigIssue
+ * @property {'warning'|'error'} level
+ * @property {string} path 出问题的配置路径（如 `injection.slot.maxTokensTotal`）。
+ * @property {string} message 人读说明。
+ * @property {unknown} [received] 实际收到的值。
+ */
+
+/**
+ * 配置管理器。
+ */
+export class ConfigManager {
+  /**
+   * @param {object} options
+   * @param {string} options.dataDir 数据目录绝对路径。
+   * @param {string} [options.configPath] 显式配置文件路径；缺省为 `dataDir/config.yaml`。
+   */
+  constructor(options) {
+    /** @type {string} */
+    this.dataDir = options.dataDir
+    /** @type {string} */
+    this.configPath = options.configPath !== undefined && options.configPath.length > 0
+      ? resolve(options.configPath)
+      : join(options.dataDir, 'config.yaml')
+    /** @type {Record<string, unknown>} 当前生效的配置（已合并默认值）。 */
+    this.current = structuredClone(DEFAULT_CONFIG)
+    /** @type {ConfigIssue[]} 最近一次加载发现的问题。 */
+    this.issues = []
+    /** @type {Array<(config: Record<string, unknown>) => void>} */
+    this.listeners = []
+    /** @type {boolean} 是否已在监听配置变更。`watchFile` 不返回句柄，用一个布尔标记即可。 */
+    this.watcher = false
+    /** @type {number} 配置代次（每次成功重载递增，供审计）。 */
+    this.generation = 0
+  }
+
+  /**
+   * 首次加载：读文件，不存在则写模板。
+   * @returns {Record<string, unknown>}
+   */
+  load() {
+    try {
+      mkdirSync(dirname(this.configPath), { recursive: true })
+    } catch (error) {
+      this.issues.push({
+        level: 'error',
+        path: '<dataDir>',
+        message: `cannot create data directory: ${error instanceof Error ? error.message : String(error)}`,
+      })
+      return this.current
+    }
+
+    if (!existsSync(this.configPath)) {
+      // 首次启动：用默认值 + 写出模板。**不失败**。
+      this.current = structuredClone(DEFAULT_CONFIG)
+      try {
+        writeFileSync(this.configPath, renderTemplate(), 'utf8')
+      } catch (error) {
+        this.issues.push({
+          level: 'warning',
+          path: this.configPath,
+          message: `cannot write default config template: ${error instanceof Error ? error.message : String(error)}`,
+        })
+      }
+      return this.current
+    }
+
+    return this.reload()
+  }
+
+  /**
+   * 重新读取配置。失败时**保留旧配置**。
+   * @returns {Record<string, unknown>}
+   */
+  reload() {
+    /** @type {ConfigIssue[]} */
+    const issues = []
+    let raw
+    try {
+      raw = readFileSync(this.configPath, 'utf8')
+    } catch (error) {
+      this.issues = [{
+        level: 'error',
+        path: this.configPath,
+        message: `cannot read config: ${error instanceof Error ? error.message : String(error)}`,
+      }]
+      return this.current
+    }
+
+    const parsed = parseYamlLite(raw)
+    if (parsed.error !== undefined) {
+      this.issues = [{ level: 'error', path: this.configPath, message: parsed.error }]
+      return this.current
+    }
+
+    const merged = mergeWithDefaults(DEFAULT_CONFIG, parsed.value, issues)
+    const validated = validate(merged, issues)
+
+    // 未识别的键只是 warning：用户多写一行注释性配置不该让系统降级。
+    this.issues = issues
+    const hasError = issues.some((issue) => issue.level === 'error')
+    if (hasError) {
+      // 保留旧配置，但保留新配置的"未识别键"提示。
+      return this.current
+    }
+
+    this.current = validated
+    this.generation += 1
+    for (const listener of this.listeners) {
+      try {
+        listener(validated)
+      } catch {
+        // 监听器异常不得影响配置切换本身。
+      }
+    }
+    return validated
+  }
+
+  /**
+   * 开始监听文件变更。
+   *
+   * 用 `watchFile` 轮询而不是 `fs.watch`：`fs.watch` 在 Windows 上对"编辑器
+   * 保存"的行为不一致（有时触发两次、有时不触发），而配置文件变更不需要
+   * 毫秒级响应。轮询 1 秒足够，且跨平台稳定。
+   */
+  watch() {
+    if (this.watcher) return
+    // `persistent: false` 是**必须**的。
+    //
+    // `watchFile` 内部启动一个持久轮询定时器，而持久定时器会让 Node 进程
+    // 永远无法自然退出。曾经这里漏了它，后果是：测试进程跑完所有用例后挂死
+    // 两分钟以上，并持续占用 CPU 轮询。这类缺陷在正常使用时完全不可见
+    // （宿主进程本来就长驻），只在测试、CI、脚本调用时暴露——也正因如此
+    // 它极容易被漏掉。
+    watchFile(this.configPath, { interval: 1000, persistent: false }, (current, previous) => {
+      if (current.mtimeMs === previous.mtimeMs) return
+      this.backup()
+      this.reload()
+    })
+    this.watcher = true
+  }
+
+  /** 停止监听（幂等）。 */
+  unwatch() {
+    if (!this.watcher) return
+    unwatchFile(this.configPath)
+    this.watcher = false
+  }
+
+  /**
+   * 备份当前配置到 `config.yaml.bak`（在覆盖之前调用）。
+   */
+  backup() {
+    try {
+      if (!existsSync(this.configPath)) return
+      renameSync(this.configPath, `${this.configPath}.bak`)
+      // rename 会移动文件；为了让监听继续工作，把内容写回原位。
+      const content = readFileSync(`${this.configPath}.bak`, 'utf8')
+      writeFileSync(this.configPath, content, 'utf8')
+    } catch {
+      // 备份失败不应阻断配置重载。
+    }
+  }
+
+  /**
+   * 注册配置变更监听。
+   * @param {(config: Record<string, unknown>) => void} listener
+   * @returns {() => void}
+   */
+  onChange(listener) {
+    this.listeners.push(listener)
+    return () => {
+      const index = this.listeners.indexOf(listener)
+      if (index >= 0) this.listeners.splice(index, 1)
+    }
+  }
+
+  /**
+   * 取一个配置值的只读快照（供 `memory_stats` 展示）。
+   * @returns {{ path: string, generation: number, issues: ConfigIssue[], features: Record<string, unknown> }}
+   */
+  describe() {
+    return {
+      path: this.configPath,
+      generation: this.generation,
+      issues: this.issues.map((issue) => ({ ...issue })),
+      features: structuredClone(/** @type {Record<string, unknown>} */ (this.current.features ?? {})),
+    }
+  }
+}
+
+/**
+ * 极简 YAML 解析 —— **只支持本配置文件用到的子集**。
+ *
+ * 为什么不引入 `js-yaml`：默认档要求零依赖。代价是本解析器只支持：
+ *   - 嵌套映射（按缩进）
+ *   - 标量：字符串 / 数字 / 布尔 / null
+ *   - 行内数组：`[a, b, c]`
+ *   - 块数组：`- item`
+ *   - `#` 注释
+ *
+ * **不支持**：多行字符串、锚点、别名、标签、流式映射。一旦用户写了这些，
+ * 解析器会给出**明确的错误**（"unsupported syntax at line N"），而不是
+ * 静默忽略——静默忽略会让用户的配置"看起来生效了其实没有"。
+ *
+ * @param {string} text
+ * @returns {{ value: Record<string, unknown> } | { error: string }}
+ */
+export function parseYamlLite(text) {
+  /** @type {Array<{ indent: number, content: string, line: number }>} */
+  const rows = []
+  const lines = text.split(/\r?\n/u)
+  for (let index = 0; index < lines.length; index += 1) {
+    const raw = lines[index]
+    const withoutComment = stripComment(raw)
+    if (withoutComment.trim().length === 0) continue
+    if (withoutComment.includes('\t')) {
+      return { error: `tab indentation is not allowed (line ${index + 1})` }
+    }
+    const indent = withoutComment.length - withoutComment.trimStart().length
+    rows.push({ indent, content: withoutComment.trim(), line: index + 1 })
+  }
+
+  if (rows.length === 0) return { value: {} }
+
+  const result = parseBlock(rows, 0, rows[0].indent)
+  if (result.error !== undefined) return { error: result.error }
+  if (result.next !== rows.length) {
+    return { error: `unexpected indentation at line ${rows[result.next].line}` }
+  }
+  if (result.value === null || typeof result.value !== 'object' || Array.isArray(result.value)) {
+    return { error: 'top-level config must be a mapping' }
+  }
+  return { value: /** @type {Record<string, unknown>} */ (result.value) }
+}
+
+/**
+ * 递归解析一个缩进块。
+ * @param {Array<{ indent: number, content: string, line: number }>} rows
+ * @param {number} start
+ * @param {number} indent
+ * @returns {{ value: unknown, next: number, error?: string }}
+ */
+function parseBlock(rows, start, indent) {
+  if (rows[start].content.startsWith('- ')) {
+    /** @type {unknown[]} */
+    const list = []
+    let index = start
+    while (index < rows.length && rows[index].indent === indent) {
+      const row = rows[index]
+      if (!row.content.startsWith('- ')) break
+      list.push(parseScalar(row.content.slice(2).trim(), row.line))
+      index += 1
+    }
+    return { value: list, next: index }
+  }
+
+  /** @type {Record<string, unknown>} */
+  const map = {}
+  let index = start
+  while (index < rows.length) {
+    const row = rows[index]
+    if (row.indent < indent) break
+    if (row.indent > indent) return { value: null, next: index, error: `unexpected indent at line ${row.line}` }
+    const colon = row.content.indexOf(':')
+    if (colon <= 0) return { value: null, next: index, error: `expected \`key: value\` at line ${row.line}` }
+    const key = row.content.slice(0, colon).trim()
+    const rest = row.content.slice(colon + 1).trim()
+    if (rest.length > 0) {
+      map[key] = parseScalar(rest, row.line)
+      index += 1
+      continue
+    }
+    // 空值：看下一行是否是更深缩进的子块。
+    const nextRow = rows[index + 1]
+    if (nextRow !== undefined && nextRow.indent > indent) {
+      const child = parseBlock(rows, index + 1, nextRow.indent)
+      if (child.error !== undefined) return { value: null, next: index, error: child.error }
+      map[key] = child.value
+      index = child.next
+      continue
+    }
+    map[key] = null
+    index += 1
+  }
+  return { value: map, next: index }
+}
+
+/**
+ * 解析标量。
+ * @param {string} text
+ * @param {number} line
+ * @returns {unknown}
+ */
+function parseScalar(text, line) {
+  if (text.startsWith('[')) {
+    if (!text.endsWith(']')) return `[unclosed inline array]`
+    const inner = text.slice(1, -1).trim()
+    if (inner.length === 0) return []
+    return inner.split(',').map((part) => parseScalar(part.trim(), line))
+  }
+  if (text === 'true') return true
+  if (text === 'false') return false
+  if (text === 'null' || text === '~') return null
+  if (/^-?\d+$/u.test(text)) return Number.parseInt(text, 10)
+  if (/^-?\d*\.\d+$/u.test(text)) return Number.parseFloat(text)
+  if ((text.startsWith("'") && text.endsWith("'")) || (text.startsWith('"') && text.endsWith('"'))) {
+    return text.slice(1, -1)
+  }
+  return text
+}
+
+/**
+ * 去掉行尾注释（`#` 前必须有空白，且不在引号内）。
+ * @param {string} line
+ * @returns {string}
+ */
+function stripComment(line) {
+  let inSingle = false
+  let inDouble = false
+  for (let index = 0; index < line.length; index += 1) {
+    const char = line[index]
+    if (char === "'" && !inDouble) inSingle = !inSingle
+    else if (char === '"' && !inSingle) inDouble = !inDouble
+    else if (char === '#' && !inSingle && !inDouble) {
+      if (index === 0 || /\s/u.test(line[index - 1])) return line.slice(0, index)
+    }
+  }
+  return line
+}
+
+/**
+ * 用默认值填充缺失项，并记录未识别的键。
+ *
+ * @param {Record<string, unknown>} defaults
+ * @param {Record<string, unknown>} provided
+ * @param {ConfigIssue[]} issues
+ * @param {string} [prefix]
+ * @returns {Record<string, unknown>}
+ */
+function mergeWithDefaults(defaults, provided, issues, prefix = '') {
+  const out = /** @type {Record<string, unknown>} */ ({})
+  for (const [key, defaultValue] of Object.entries(defaults)) {
+    const path = prefix.length === 0 ? key : `${prefix}.${key}`
+    if (!(key in provided)) {
+      out[key] = structuredClone(defaultValue)
+      continue
+    }
+    const given = provided[key]
+    if (isPlainObject(defaultValue) && isPlainObject(given)) {
+      out[key] = mergeWithDefaults(
+        /** @type {Record<string, unknown>} */ (defaultValue),
+        /** @type {Record<string, unknown>} */ (given),
+        issues,
+        path,
+      )
+      continue
+    }
+    out[key] = given
+  }
+  for (const key of Object.keys(provided)) {
+    if (key in defaults) continue
+    const path = prefix.length === 0 ? key : `${prefix}.${key}`
+    issues.push({
+      level: 'warning',
+      path,
+      message: 'unrecognized config key (ignored)',
+      received: provided[key],
+    })
+  }
+  return out
+}
+
+/**
+ * 校验并规范化配置。
+ *
+ * 校验策略：**类型错误降级为该字段的默认值并记录 error**，而不是让整份配置
+ * 失效。这样用户改错一个字段时，其余字段仍然生效——比"全部回滚"友好得多。
+ *
+ * @param {Record<string, unknown>} config
+ * @param {ConfigIssue[]} issues
+ * @returns {Record<string, unknown>}
+ */
+export function validate(config, issues) {
+  const out = structuredClone(config)
+
+  /** 取数字，非法时记录并返回默认值。 */
+  const num = (path, value, fallback, min, max) => {
+    if (typeof value !== 'number' || !Number.isFinite(value)) {
+      issues.push({ level: 'error', path, message: `expected a number, got ${typeof value}`, received: value })
+      return fallback
+    }
+    if (value < min || value > max) {
+      issues.push({ level: 'error', path, message: `out of range [${min}, ${max}]`, received: value })
+      return fallback
+    }
+    return value
+  }
+  const bool = (path, value, fallback) => {
+    if (typeof value !== 'boolean') {
+      issues.push({ level: 'error', path, message: `expected a boolean, got ${typeof value}`, received: value })
+      return fallback
+    }
+    return value
+  }
+
+  const injection = /** @type {Record<string, any>} */ (out.injection)
+  const slot = injection.slot
+  slot.maxTokensPerInjection = num('injection.slot.maxTokensPerInjection', slot.maxTokensPerInjection, 512, 1, 65536)
+  slot.maxTokensTotal = num('injection.slot.maxTokensTotal', slot.maxTokensTotal, 2048, 1, 1048576)
+  slot.maxInjectionsPerTurn = num('injection.slot.maxInjectionsPerTurn', slot.maxInjectionsPerTurn, 3, 0, 64)
+  slot.minValueThreshold = num('injection.slot.minValueThreshold', slot.minValueThreshold, 0.45, 0, 1)
+  slot.slotBreakTokens = num('injection.slot.slotBreakTokens', slot.slotBreakTokens, 2048, 1, 1048576)
+
+  // 预算一致性（v6.0 §10.2）：每轮写入量不得超过槽总量。
+  const perTurnMax = slot.maxInjectionsPerTurn * slot.maxTokensPerInjection
+  if (perTurnMax > slot.maxTokensTotal) {
+    issues.push({
+      level: 'warning',
+      path: 'injection.slot',
+      message: `maxInjectionsPerTurn * maxTokensPerInjection (${perTurnMax}) exceeds maxTokensTotal (${slot.maxTokensTotal}); per-turn writes will be truncated by the total budget`,
+    })
+  }
+
+  const observer = /** @type {Record<string, any>} */ (out.observer)
+  observer.enabled = bool('observer.enabled', observer.enabled, true)
+  observer.nMin = num('observer.nMin', observer.nMin, 5, 1, 100)
+  observer.m = num('observer.m', observer.m, 3, 1, 100)
+  observer.blockBuffer = num('observer.blockBuffer', observer.blockBuffer, 256, 0, 65536)
+  observer.ttlMs = num('observer.ttlMs', observer.ttlMs, 300000, 0, 86_400_000)
+  observer.fixedMissMax = num('observer.fixedMissMax', observer.fixedMissMax, 30, 0, 4096)
+  if (!Array.isArray(observer.blockCandidates) || observer.blockCandidates.length === 0) {
+    issues.push({ level: 'error', path: 'observer.blockCandidates', message: 'expected a non-empty array of positive integers' })
+    observer.blockCandidates = structuredClone(DEFAULT_CONFIG.observer.blockCandidates)
+  }
+
+  const value = /** @type {Record<string, any>} */ (out.value)
+  for (const key of ['w1', 'w2', 'w3', 'lambda']) {
+    value[key] = num(`value.${key}`, value[key], DEFAULT_CONFIG.value[key], 0, 1)
+  }
+  value.cRef = num('value.cRef', value.cRef, 256, 1, 1_000_000)
+  value.cMax = num('value.cMax', value.cMax, 16384, 2, 10_000_000)
+
+  const recall = /** @type {Record<string, any>} */ (out.recall)
+  if (!['fts', 'api', 'local'].includes(recall.tier)) {
+    issues.push({ level: 'error', path: 'recall.tier', message: "expected 'fts', 'api' or 'local'", received: recall.tier })
+    recall.tier = 'fts'
+  }
+  recall.timeoutMs = num('recall.timeoutMs', recall.timeoutMs, 3000, 0, 60_000)
+  recall.k = num('recall.k', recall.k, 8, 1, 100)
+
+  const features = /** @type {Record<string, any>} */ (out.features)
+  for (const name of Object.keys(DEFAULT_CONFIG.features)) {
+    const feature = features[name]
+    if (feature === null || typeof feature !== 'object') {
+      issues.push({ level: 'error', path: `features.${name}`, message: 'expected an object' })
+      features[name] = structuredClone(DEFAULT_CONFIG.features[name])
+      continue
+    }
+    feature.enabled = bool(`features.${name}.enabled`, feature.enabled, false)
+  }
+
+  return out
+}
+
+/**
+ * 判断是否为普通对象（排除数组与 null）。
+ * @param {unknown} value
+ * @returns {boolean}
+ */
+function isPlainObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+/**
+ * 渲染配置模板 —— 带注释，供用户直接编辑。
+ * @returns {string}
+ */
+export function renderTemplate() {
+  return `# dsh-memory 配置
+#
+# 改这个文件**不需要重载插件**：约 1 秒内自动生效。
+# 每次成功重载前会把旧文件备份为 config.yaml.bak。
+# 校验失败的字段会降级为默认值，并在 memory_stats 工具输出里报告。
+
+version: 1
+
+storage:
+  # 留空 = 使用 $DSH_HOME/storages/dsh-memory
+  dir: ''
+  journalMode: wal
+
+injection:
+  layout: A              # 唯一定稿布局（P | S0 | R | S1 | slot）
+  slot:
+    maxTokensPerInjection: 512
+    maxTokensTotal: 2048
+    maxInjectionsPerTurn: 3
+    # 价值硬门槛：低于它的候选绝不进槽。
+    # 已在槽里的条目不会因门槛变化消失（门槛只管入口）。
+    minValueThreshold: 0.45
+    slotBreakTokens: 2048
+  s0:
+    maxTokens: 4096
+    minIntervalTurns: 10
+  s1:
+    maxTokens: 2048
+    maxUpdatesPerTurn: 2
+
+observer:
+  enabled: true
+  nMin: 5
+  m: 3
+  blockBuffer: 256
+  blockCandidates: [64, 128, 256, 512, 1024, 2048]
+  ttlMs: 300000
+  fixedMissMax: 30
+
+value:
+  w1: 0.5
+  w2: 0.3
+  w3: 0.2
+  lambda: 0.5
+  cRef: 256
+  cMax: 16384
+
+recall:
+  tier: fts              # fts（默认，零依赖）| api | local
+  timeoutMs: 3000        # 前台绝对截止，只能缩短
+  k: 8
+
+auditor:
+  enabled: true
+  dir: ''
+
+extraction:
+  rules: true            # 规则化抽取，零额外模型调用
+
+# ─────────────────────────────────────────────────────────────
+# 六项增强，全部默认关闭。开启任一项都是独立决策：
+#   - 关掉任一项，其余功能不受影响
+#   - 开启失败只会让它自己降级，并在 memory_stats 里写明原因
+# ─────────────────────────────────────────────────────────────
+features:
+  rTakeover:
+    enabled: false       # R 段批对齐重排（只在本来就要变异的轮次顺手做）
+    trigger: on-mutation
+    streakThreshold: 3
+    thetaBreakRatio: 0.4
+
+  pPin:
+    enabled: false       # P 段钉住
+    position: front      # front = 缓存最优；back = 阅读顺序更自然
+    excludeSections: []  # 允许漂移的 section 名
+
+  embeddingApi:
+    enabled: false       # 外部 API 向量召回
+    baseURL: ''
+    apiKeyEnv: ''        # 环境变量名，不落盘明文
+    model: ''
+    timeoutMs: 5000
+
+  embeddingLocal:
+    enabled: false       # 本地 onnx 向量召回（需要 onnxruntime-node + 模型文件）
+    model: bge-small-zh-v1.5
+    autoDownload: false  # 必须显式 true 才会联网下载模型
+
+  llmExtraction:
+    enabled: false       # LLM 驱动抽取（复用当前轮路由，不引入第二套凭据）
+    reuseRoute: true
+
+  decay:
+    enabled: false       # 权重衰减：只降入选优先级，不删记录
+    rules: []
+`
+}

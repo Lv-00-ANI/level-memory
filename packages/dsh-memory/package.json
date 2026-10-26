@@ -1,0 +1,63 @@
+{
+  "name": "@level0000x/dsh-memory",
+  "version": "0.1.0",
+  "description": "Cache-aware memory injection for DeepSeek-Harness: local-first, zero-dependency by default, with independently switchable enhancements.",
+  "icon": "./icon.svg",
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/level0000x/dsh-memory.git"
+  },
+  "keywords": [
+    "deepseek-harness",
+    "dsh",
+    "dsh-plugin",
+    "memory",
+    "prompt-cache",
+    "kv-cache",
+    "context-engineering"
+  ],
+  "type": "module",
+  "main": "lib/index.js",
+  "exports": {
+    ".": "./lib/index.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "lib/**/*.js",
+    "src/**/*.js",
+    "cordis.patch.yml",
+    "icon.svg",
+    "README.md",
+    "README.zh.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "~4.0.5"
+  },
+  "peerDependenciesMeta": {
+    "@deepseek-ai/cordis": {
+      "optional": true
+    }
+  },
+  "scripts": {
+    "test": "node --test test/",
+    "test:contracts": "node --test test/contracts/",
+    "test:core": "node --test test/core/",
+    "test:backend": "node --test test/backend/",
+    "test:architecture": "node --test test/architecture.spec.js",
+    "check": "node scripts/check.js"
+  },
+  "license": "MIT"
+}

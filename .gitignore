@@ -1,0 +1,42 @@
+# ── OS / 编辑器 ──
+.DS_Store
+Thumbs.db
+*.swp
+.idea/
+.vscode/
+*.iml
+
+# ── Node ──
+node_modules/
+npm-debug.log*
+pnpm-debug.log*
+yarn-error.log*
+*.tsbuildinfo
+
+# ── 构建产物（lib/ 是产物，但本项目的安装包需要它，见 README「发布」一节）──
+dist/
+coverage/
+.nyc_output/
+
+# ── 运行时数据（绝不入库）──
+*.db
+*.db-wal
+*.db-shm
+audit/
+models/
+config.yaml.bak
+*.local.yaml
+
+# ── 凭据（绝不入库）──
+.env
+.env.*
+*secret*
+*credential*
+
+# ── 研究参考：解包的 DSH 源码，只读参考，体积巨大，不入库 ──
+_research/
+
+# ── 临时 ──
+*.tmp
+*.log
+_tmp/
