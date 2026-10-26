@@ -1,6 +1,6 @@
-{
+﻿{
   "name": "@level0000x/dsh-level-memory",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Cache-aware memory injection for DeepSeek-Harness: local-first, zero-dependency by default, with independently switchable enhancements.",
   "icon": "./icon.svg",
   "publishConfig": {
