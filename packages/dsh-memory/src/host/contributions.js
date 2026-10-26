@@ -1,4 +1,4 @@
-﻿/**
+/**
  * Prompt 贡献 —— v6.0 的 P/S0/S1/slot 四段在 DSH 上的落点。
  *
  * ## 物理映射（这是整个插件的地基）
@@ -54,22 +54,67 @@ export const CONTRIBUTION_NAMES = /** @type {const} */ ({
 })
 
 /**
+ * 我们注册的全部贡献名（顺序稳定）。
+ *
+ * 用于两处：`collectTranscript` 判断"这份运行时快照是不是我们自己注入的"，
+ * 以及不变式检查里的贡献序列快照。
+ */
+export const OWN_CONTRIBUTION_NAMES = Object.freeze([
+  CONTRIBUTION_NAMES.PREAMBLE,
+  CONTRIBUTION_NAMES.DIGEST,
+  CONTRIBUTION_NAMES.STATE,
+  CONTRIBUTION_NAMES.SLOT,
+])
+
+/**
+ * 会被拼进**运行时快照**的贡献名。
+ *
+ * `PREAMBLE` 不在里面：它走 `section()`（系统提示），不进运行时快照。
+ * 只有 `context()` 注册的贡献才会被 `joinContextSections` 拼成一条
+ * `user/message`。
+ */
+export const CONTEXT_CONTRIBUTION_NAMES = Object.freeze([
+  CONTRIBUTION_NAMES.DIGEST,
+  CONTRIBUTION_NAMES.STATE,
+  CONTRIBUTION_NAMES.SLOT,
+])
+
+/**
  * 贡献的排序 —— 决定它们在 prompt 里的相对位置。
  *
- * 数值选取：
- *   - `PREAMBLE` 用**很大的负数**：它属于 P 段，应当尽量靠前。DSH 的
- *     `systemPrompt.section()` 允许外部插件使用任意有限 order，因此这里取
- *     `-900`——比 harness 身份（`-1000`）靠后一点，比第一方指引（`0`）靠前。
- *     选 `-900` 而不是更小的值，是为了**不抢在 harness 身份之前**：身份句是
- *     模型自我认知的锚点，把它挤到后面会让模型对自身角色的理解变弱。
- *   - `S0` / `S1` / `SLOT` 用递增的大数：context 的相对顺序决定阅读顺序，
- *     而 v6.0 要求的顺序是「摘要 → 历史 → 状态 → 注入」。
+ * ## 数值选取有一张必须避开的表
+ *
+ * DSH 自己的 context 段占用了 `100–210`（`dsh-system-prompt/lib/index.js`
+ * 的 `CONTEXT_ORDERS`）：
+ *
+ * ```
+ * WORKING_DIRECTORY 100 · SANDBOX_POLICY 110 · APPROVAL_POLICY 115
+ * SUBAGENT_DELEGATION 120 · TEAM_IDENTITY 125 · HARNESS_SOURCE 200 · WEB_SURFACE 210
+ * ```
+ *
+ * **同 order 时顺序由注册顺序决定**，也就是取决于插件加载顺序。早期版本
+ * 我们用 `100 / 200 / 300`——前两个正好撞上 `WORKING_DIRECTORY` 与
+ * `HARNESS_SOURCE`。后果是：
+ *
+ *   - 我们的记忆块会插进 harness 运行上下文中间，看起来像是框架写的；
+ *   - 位置随加载顺序变化，**跨重启不一致**——直接违反我们自己的 I1 承诺。
+ *
+ * 所以 context 段取 `600` 起：在官方最大 order（210）之后，远离所有工具段
+ * （工具段是 `section` 的 order，与 context 不共享命名空间，但留出足够间隔
+ * 便于以后官方新增 context 段）。
+ *
+ * ## PREAMBLE 用负数是另一回事
+ *
+ * 它走 `section()`，与 `DEPLOYMENT_PERSONA_PREFIX = 0`、`HARNESS_IDENTITY
+ * = -1000` 同一命名空间。取 `-900` 让它在身份句之后、人格与指引之前。
+ * 选 `-900` 而不是更小的值，是为了**不抢在 harness 身份之前**：身份句是
+ * 模型自我认知的锚点，把它挤到后面会让模型对自身角色的理解变弱。
  */
 export const CONTRIBUTION_ORDERS = /** @type {const} */ ({
   PREAMBLE: -900,
-  DIGEST: 100,
-  STATE: 200,
-  SLOT: 300,
+  DIGEST: 600,
+  STATE: 610,
+  SLOT: 620,
 })
 
 /**

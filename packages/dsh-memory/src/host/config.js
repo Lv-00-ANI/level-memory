@@ -113,7 +113,7 @@ export const DEFAULT_CONFIG = Object.freeze({
       slotBreakTokens: 2048,
     },
     s0: { maxTokens: 4096, minIntervalTurns: 10 },
-    s1: { maxTokens: 2048, maxUpdatesPerTurn: 2 },
+    s1: { maxTokens: 2048, maxUpdatesPerTurn: 2, includeCurrentRequest: false },
     /**
      * R 段的预算与 Z4 溢出转移。
      *
@@ -1037,6 +1037,12 @@ injection:
   s1:
     maxTokens: 2048
     maxUpdatesPerTurn: 2
+    # 是否把「本轮请求」放进 S1。默认 false。
+    #
+    # 为什么默认关：DSH 把运行时快照作为 user/message **追加**在用户消息
+    # 之后，且只在正文逐字节变化时才追加。放「本轮请求」= 每轮都变 = 每轮
+    # 永久多一条快照；而那句话在紧随其后的用户消息里原样就在。
+    includeCurrentRequest: false
   r:
     # R 段（会话历史）自己的预算。0 = 不设预算，交给宿主的 compaction 策略。
     # 设正数则 Z4 会按"R 段的成本"判断，通常比宿主更早动手——

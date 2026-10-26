@@ -381,8 +381,11 @@ describe('S0 / S1：真的会渲染出内容', () => {
     assert.equal(facade.overflow.lastHostCompactionTurn, facade.turn)
   })
 
-  test('S1 渲染出本轮请求与进行中的任务', async () => {
+  test('S1 渲染出本轮请求与进行中的任务（需显式开启）', async () => {
     facade = await makeFacade()
+    // 「本轮请求」默认**不**进 S1：快照是按 append 语义追加的，每轮变化会
+    // 造成永久累积，而那句话在紧随其后的用户消息里已经有了。
+    facade.config.current.injection.s1.includeCurrentRequest = true
     facade.stateHolder.currentRequest = '修一下构建'
     facade.memory.store_memory({ body: '正在迁移到 pnpm', kind: 'task_state', scope: 'session', scopeKey: 'session-A' })
     facade.refreshState()
@@ -392,6 +395,7 @@ describe('S0 / S1：真的会渲染出内容', () => {
 
   test('S1 内容不变时不重复计为变化', async () => {
     facade = await makeFacade()
+    facade.config.current.injection.s1.includeCurrentRequest = true
     facade.stateHolder.currentRequest = '同一个请求'
     assert.equal(facade.refreshState(), true)
     assert.equal(facade.refreshState(), false, 'identical content must not count as a change')
@@ -407,22 +411,34 @@ describe('S0 / S1：真的会渲染出内容', () => {
   })
 })
 
-describe('S1：本轮请求的来源（真实缺口回归）', () => {
-  test('没有显式设置 currentRequest 时用 transcript 的最近用户消息', async () => {
+describe('S1：本轮请求的来源', () => {
+  test('默认**不**把本轮请求放进 S1（避免每轮快照累积）', async () => {
+    dataDir = mkdtempSync(join(tmpdir(), 'dsh-s1c-'))
+    facade = new MemoryFacade({ dataDir, log: () => {}, env: () => undefined })
+    facade.start()
+    facade.sessionKey = 's'
+    await new Promise((resolve) => setTimeout(resolve, 200))
+
+    facade.transcript.addUser('修一下构建脚本')
+    facade.refreshState()
+    assert.equal(
+      facade.stateText.includes('修一下构建脚本'),
+      false,
+      'the current request must not be duplicated into S1: the runtime-context snapshot is appended, so any per-turn change accumulates forever',
+    )
+  })
+
+  test('开启 includeCurrentRequest 后用 transcript 的最近用户消息', async () => {
     dataDir = mkdtempSync(join(tmpdir(), 'dsh-s1-'))
     facade = new MemoryFacade({ dataDir, log: () => {}, env: () => undefined })
     facade.start()
     facade.sessionKey = 's'
     await new Promise((resolve) => setTimeout(resolve, 200))
 
-    // 只把用户消息喂进 transcript，**不**手动设置 stateHolder.currentRequest。
+    facade.config.current.injection.s1.includeCurrentRequest = true
     facade.transcript.addUser('修一下构建脚本')
     facade.refreshState()
-    assert.match(
-      facade.stateText,
-      /修一下构建脚本/,
-      'S1 must derive the current request from the transcript, or its first line is always empty',
-    )
+    assert.match(facade.stateText, /修一下构建脚本/)
   })
 
   test('显式设置的值优先于 transcript', async () => {
@@ -431,6 +447,7 @@ describe('S1：本轮请求的来源（真实缺口回归）', () => {
     facade.start()
     facade.sessionKey = 's'
     await new Promise((resolve) => setTimeout(resolve, 200))
+    facade.config.current.injection.s1.includeCurrentRequest = true
     facade.transcript.addUser('transcript 里的内容')
     facade.stateHolder.currentRequest = '显式设置的内容'
     facade.refreshState()

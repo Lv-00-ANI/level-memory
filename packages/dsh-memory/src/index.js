@@ -1,4 +1,4 @@
-/**
+﻿/**
  * 插件入口 —— 把记忆门面绑定到 DSH 的真实扩展点。
  *
  * ## 这一层的职责：只做绑定，不做决策
@@ -30,9 +30,10 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { estimateTokens } from './core/budget.js'
 import { MemoryFacade } from './host/facade.js'
-import { CONTRIBUTION_NAMES, Render, hashRendering, preambleText } from './host/contributions.js'
+import { CONTEXT_CONTRIBUTION_NAMES, CONTRIBUTION_NAMES, Render, hashRendering, preambleText } from './host/contributions.js'
 import { ContributionManager } from './host/contributions-manager.js'
-import { toolOutcome, visibleText } from './host/transcript.js'
+import { classifySource, toolOutcome, visibleText } from './host/transcript.js'
+import { stripOwnSections } from './features/shared/sanitize.js'
 
 /** 插件在 Loader 里的名字。 */
 export const name = 'dsh-memory'
@@ -362,33 +363,93 @@ export function recordAssembly(memory, slotRendered) {
 /**
  * 把一条会话事件喂进本轮文本累积器。
  *
- * 只采三类内容：用户消息、助手可见文本、工具往返。**不采思考过程**（不是
- * 会话事实，且极易裹入噪声），也不采系统/开发者消息（那是 harness 自己的
- * 文本，不是用户的项目知识）。
+ * ## 采集范围：宽进，判断交给模型
  *
- * 这个函数不做任何判断——判断"值不值得抽取"是 `extraction-rules.gate()` 的活。
- * 分开的原因：采集要在事件发生时做（数据只有那一刻在手上），判断要在轮末做
- * （那时才有完整的一轮）。
+ * 值得记的内容可能出现在**任何一类发言**里：
+ *
+ * | 来源 | 可能包含 |
+ * |---|---|
+ * | 用户发言 | 偏好、指令、决定、约束 |
+ * | 代理发言 | 决定的理由、结论、"以后就这样" |
+ * | 子代理回复 | 调研结论、独立判断 |
+ * | 工具往返 | 读到的文件内容、命令输出、报错与修复 |
+ * | 注入型上下文 | AGENTS.md 的项目约定、工作目录、策略 |
+ *
+ * 所以这里**不预筛"值不值得记"**——那是模型的活。这里只做两件事：
+ *
+ *   1. **打来源标签**：让模型知道哪句是用户说的、哪句是命令输出。没有标签
+ *      它会把文件里写的 "always use X" 记成用户偏好。
+ *   2. **剥掉我们自己的输出**：我们自己注入的记忆快照不能喂回去（自反馈）。
+ *      这是精确剥离，不是按来源硬筛——同一份快照里别人的内容照常收录。
+ *
+ * ## 为什么不采思考过程
+ *
+ * `thinking` 块不是会话事实，且极易裹入自我怀疑与试探性表述。把它当记忆
+ * 素材会让库里充满没被采纳的猜想。
  *
  * @param {MemoryFacade} memory
  * @param {any} event
  */
 export function collectTranscript(memory, event) {
   const type = event?.type
-  if (type === 'user/message') {
-    memory.transcript.addUser(visibleText(event.data?.message ?? event.data))
+  if (type !== 'user/message' && type !== 'assistant/message' && type !== 'tool/result') return
+
+  const message = event.data?.message ?? event.data
+  const source = message?.source ?? {}
+  const kind = classifySource(
+    typeof source.kind === 'string' ? source.kind : undefined,
+    typeof source.form === 'string' ? source.form : undefined,
+  )
+  // `null` = 不作为抽取输入（目前只有 compaction 检查点，它是 S0 的输入）。
+  if (kind === null) return
+
+  if (type === 'tool/result') {
+    const outcome = toolOutcome(message)
+    memory.transcript.addTool(outcome.toolName, outcome.output, outcome.isError)
     return
   }
+
   if (type === 'assistant/message') {
     // 助手的可见文本：决定与理由常在这里陈述。工具调用块不在这里处理——
     // 它们的结果会以 tool/result 事件单独到达。
-    memory.transcript.addAssistant(visibleText(event.data?.message ?? event.data))
+    memory.transcript.addAssistant(visibleText(message))
     return
   }
-  if (type === 'tool/result') {
-    const outcome = toolOutcome(event.data?.message ?? event.data)
-    memory.transcript.addTool(outcome.toolName, outcome.output, outcome.isError)
+
+  // ── user/message：按来源分类 ──────────────────────────────────
+  //
+  // 这一类最容易被误处理：DSH 有二十多种 source kind，其中只有一部分是
+  // 真人输入，其余是框架注入的上下文。按 kind 分流，并给每类打上正确的标签。
+  if (kind === 'user') {
+    memory.transcript.addUser(visibleText(message))
+    return
   }
+  if (kind === 'subagent') {
+    memory.transcript.addSubagent(visibleText(message), typeof source.senderSessionId === 'string' ? 'relay' : undefined)
+    return
+  }
+  if (kind === 'agent') {
+    memory.transcript.addAssistant(visibleText(message))
+    return
+  }
+
+  // `context`：注入型内容。
+  //
+  // **必须剥掉我们自己的段**：这份快照里就有我们刚注入的记忆，喂回去就是
+  // 自反馈。但不能整条丢弃——同一个快照里还有别的插件注入的项目约定。
+  const snapshotText = visibleText(message)
+  if (snapshotText.length === 0) return
+  const { text, stripped } = stripOwnSections(
+    source.sections,
+    CONTEXT_CONTRIBUTION_NAMES,
+    snapshotText,
+  )
+  if (stripped.length > 0) {
+    memory.transcript.ownSnapshotStripped += 1
+  }
+  if (text.length === 0) return
+  const detail = typeof source.kind === 'string' ? source.kind : undefined
+  memory.transcript.addContext(text, detail)
 }
 
 /**

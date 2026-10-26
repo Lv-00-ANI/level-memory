@@ -242,7 +242,9 @@ describe('会话文本累积', () => {
     assert.equal(transcript.entries.length, 3)
     const rendered = transcript.render()
     assert.match(rendered, /\[user\]/)
-    assert.match(rendered, /\[assistant\]/)
+    // 代理发言的标签是 [agent]：它同时可能是子代理或别的代理，用中性的
+    // "agent" 比 "assistant" 更准确。
+    assert.match(rendered, /\[agent\]/)
     assert.match(rendered, /\[tool\]/)
     assert.match(rendered, /\[error\] shell/)
   })

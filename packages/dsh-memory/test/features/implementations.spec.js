@@ -1018,3 +1018,27 @@ describe('rTakeover：状态与激活', () => {
     await rTakeover.deactivate()
   })
 })
+
+// ══════════════════════════════════════════════════════════════════
+// 抽取提示词：标签词汇表
+// ══════════════════════════════════════════════════════════════════
+
+describe('抽取提示词：必须教会模型读来源标签', () => {
+  test('提示词列出全部来源标签', () => {
+    const prompt = llmExtraction.buildExtractionPrompt()
+    for (const label of ['[user]', '[agent]', '[subagent', '[tool]', '[injected-context']) {
+      assert.ok(prompt.includes(label), `the prompt must explain the ${label} label`)
+    }
+  })
+
+  test('提示词区分"用户偏好"与"文件里的祈使句"', () => {
+    const prompt = llmExtraction.buildExtractionPrompt()
+    // 这是最容易犯的抽取错误：把文件内容里的 "always use X" 记成用户偏好。
+    assert.match(prompt, /不是用户的偏好|不是用户说的|不代表用户/)
+  })
+
+  test('提示词要求 preference 只能来自 user', () => {
+    const prompt = llmExtraction.buildExtractionPrompt()
+    assert.match(prompt, /preference.*只能来自/)
+  })
+})

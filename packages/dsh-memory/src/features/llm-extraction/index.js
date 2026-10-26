@@ -1,4 +1,4 @@
-/**
+﻿/**
  * `llmExtraction` —— 用**当前会话正在用的模型**从对话里抽取记忆。
  *
  * ## 设计前提（用户裁定）
@@ -49,6 +49,7 @@ import { unavailableFromError } from '../../contracts/index.js'
 import { reasonOf, withDeadline } from '../shared/math.js'
 import { MAX_BODY_CHARS, MAX_ITEMS, buildExtractionPrompt, buildPromptSuffix, clipConversation, parseExtractionResult } from './prompt.js'
 import { ruleExtract, toStoreEntries } from './rules.js'
+import { isPureCredential, redactSecrets } from '../shared/sanitize.js'
 
 /** @type {import('../../contracts/index.js').FeatureName} */
 export const name = 'llmExtraction'
@@ -128,6 +129,10 @@ export class Extractor {
     this.stored = 0
     /** @type {string | null} */
     this.lastError = null
+    /** @type {number} 被脱敏处理过的条数（纯凭据整条跳过 + 夹带替换）。 */
+    this.redacted = 0
+    /** @type {Record<string, number>} 各类凭据的命中次数。 */
+    this.redactedKinds = {}
   }
 
   /**
@@ -218,9 +223,27 @@ export class Extractor {
     const scope = typeof this.scopeProvider === 'function' ? this.scopeProvider() : undefined
     let written = 0
     for (const entry of entries) {
+      // ── 脱敏：写入前的最后一道 ──────────────────────────────
+      //
+      // 记忆会被注入 prompt、落进 sqlite、进审计日志、可能被导出。一旦里面
+      // 有一条 API key，它就沿着这条链散开了。而"会话里出现过 key"是常态：
+      // 用户贴配置、命令输出里有 `Bearer ...`、`.env` 被读出来。
+      //
+      // 判定分两级：纯凭据整条跳过（它除了密钥没有信息量），夹带的就地替换。
+      if (isPureCredential(entry.body)) {
+        this.redacted += 1
+        continue
+      }
+      const redaction = redactSecrets(entry.body.slice(0, MAX_BODY_CHARS))
+      if (redaction.hits.length > 0) {
+        this.redacted += 1
+        for (const hit of redaction.hits) {
+          this.redactedKinds[hit] = (this.redactedKinds[hit] ?? 0) + 1
+        }
+      }
       try {
         const result = this.memory.store_memory({
-          body: entry.body.slice(0, MAX_BODY_CHARS),
+          body: redaction.text,
           kind: /** @type {any} */ (entry.kind),
           source: entry.source,
           turn: entry.turn,
@@ -245,6 +268,8 @@ export class Extractor {
       ruleCalls: this.ruleCalls,
       failures: this.failures,
       stored: this.stored,
+      redacted: this.redacted,
+      redactedKinds: { ...this.redactedKinds },
       ...(this.lastError === null ? {} : { lastError: this.lastError }),
       note: 'extraction reuses the session route; only turns that pass the free signal gate cost a model call',
     }

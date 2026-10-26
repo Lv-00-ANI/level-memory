@@ -826,6 +826,7 @@ export class MemoryFacade {
    */
   refreshState() {
     const s1 = /** @type {any} */ (this.config.current.injection)?.s1 ?? {}
+    const includeRequest = s1.includeCurrentRequest === true
     // 进行中的任务取自 `task_state` 记忆。取最近 5 条（`listDecayCandidates`
     // 按 rev 倒序，最新的在前）。
     /** @type {{ body: string, addr: string }[]} */
@@ -847,13 +848,18 @@ export class MemoryFacade {
     }
 
     const rendered = renderState({
-      // 当前请求优先用显式设置的值；否则用 transcript 里最近一条用户消息。
+      // ## 默认**不**把「本轮请求」放进 S1
       //
-      // 早期版本只读 `stateHolder.currentRequest`，而从来没有任何代码给它
-      // 赋值——于是 S1 的"本轮请求"那一行永远是空的，S1 整段也就渲染不出
-      // 内容。这类"字段建好了但没人写"的缺口和"函数写好了但没人调"是同一个
-      // 病，只是更难发现：输出是空串而不是报错。
-      currentRequest: this.stateHolder.currentRequest || this.transcript.latestUserText,
+      // DSH 把运行时快照作为 `user/message` **追加**在用户消息之后
+      // （`dsh-agent-loop` 的 `messages: [...claimed, context]`），并且只在
+      // 快照正文**逐字节变化**时才追加。所以：
+      //
+      //   - 快照里放「本轮请求」= 每轮都变 = 每轮永久多一条 ~N token 的快照；
+      //   - 而那句话在紧随其后的用户消息里**原样就在**，纯冗余。
+      //
+      // 同轮内容重复一次、还要付出线性累积的代价，是明确的负收益。
+      // 需要这行的用户可以把 `injection.s1.includeCurrentRequest` 打开。
+      currentRequest: includeRequest ? (this.stateHolder.currentRequest || this.transcript.latestUserText) : '',
       taskStates,
       todos: this.todos,
       maxTokens: typeof s1.maxTokens === 'number' ? s1.maxTokens : 2048,
