@@ -1,4 +1,4 @@
-# dsh-memory
+﻿# dsh-memory
 
 > 给 [DeepSeek-Harness](https://github.com/deepseek-ai/deepseek-harness) 的**缓存感知记忆插件**。
 >
@@ -27,8 +27,17 @@
 本插件的立场是：**接受位置损失，换缓存稳定**。它不是又一个 RAG 封装——它
 要做的是证明"记忆注入可以不把缓存打烂"。
 
-为什么这么设计 → [PHILOSOPHY.md](PHILOSOPHY.md)
-完整设计规格 → [00-设计/DSH记忆插件-设计-v0.2.md](00-设计/DSH记忆插件-设计-v0.2.md)
+### 文档索引
+
+| 文档 | 读它做什么 |
+|---|---|
+| [PHILOSOPHY.md](PHILOSOPHY.md) | **为什么这样设计**——五条核心判断与它们的取舍 |
+| [00-设计/DSH记忆插件-设计-v0.2.md](00-设计/DSH记忆插件-设计-v0.2.md) | 完整设计规格 |
+| [docs/配置参考.md](docs/配置参考.md) | 每一个配置字段：控制什么、默认值为什么是这个 |
+| [docs/本地向量召回配置指南.md](docs/本地向量召回配置指南.md) | 语义召回怎么配（模型由你提供） |
+| [docs/排障手册.md](docs/排障手册.md) | 症状 → 原因 → 动作 |
+| [docs/API参考.md](docs/API参考.md) | 面向改代码的人：模块契约与可复用纯函数 |
+| [packages/dsh-memory/docs/缺陷记录.md](packages/dsh-memory/docs/缺陷记录.md) | 20 个已修缺陷的形态与教训 |
 
 ---
 
@@ -292,12 +301,9 @@ node --test test/features-isolation.spec.js    # 增强隔离
   要语义召回就开 `embeddingApi` 或 `embeddingLocal`。
 - **向量精排是两阶段的**：先用 FTS 粗筛，再用向量重排。所以**零词形重叠的
   记忆搜不到**——向量只能改善已召回候选的排序，不能扩大召回面。
-- **`embeddingLocal` 的模型目录里 sha256 仍是占位值**。在补上真实哈希之前，
-  这一档会明确拒绝加载（`unverifiable`），这是刻意的——用未校验的模型算出的
-  向量看起来合理但实际错误，比直接报错危险得多。
-- **`embeddingLocal` 还需要一个 BPE 分词器**。`onnxruntime-node` 只负责推理，
-  不影响分词。DSH 目前不向插件暴露分词器，所以这一档在标准部署里会报
-  `unavailable` 并说明"只差分词器"。
+- **`embeddingLocal` 的模型由你自己提供**，插件不下载也不内置。配置步骤见
+  [本地向量召回配置指南](docs/本地向量召回配置指南.md)。分词器从模型自带的
+  `tokenizer.json` 读取，不依赖 DSH 暴露分词能力。
 - **P 段不能真正"钉住"**（除非开 `pPin`）。系统提示由多个插件的 section
   拼接，我们冻结不了别人的。
 - **R 段的批边界不由我们控制。** DSH 逐条 append 历史，我们只能观测违规，

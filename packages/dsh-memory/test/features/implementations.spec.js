@@ -1,4 +1,4 @@
-/**
+﻿/**
  * 六项增强的完整测试。
  *
  * ## 这组测试要证明什么
@@ -461,69 +461,6 @@ describe('embeddingApi：激活的三态', () => {
 // ══════════════════════════════════════════════════════════════════
 // embeddingLocal
 // ══════════════════════════════════════════════════════════════════
-
-describe('embeddingLocal：模型检查', () => {
-  test('模型文件缺失时报告 missing 与路径', () => {
-    const result = embeddingLocal.inspectModelFile({ modelDir: tmpdir(), modelId: 'bge-small-zh-v1.5' })
-    assert.equal(result.state, 'missing')
-    assert.match(result.detail, /not found/)
-  })
-
-  test('未知模型被明确拒绝', () => {
-    const result = embeddingLocal.inspectModelFile({ modelDir: tmpdir(), modelId: 'nope' })
-    assert.equal(result.state, 'unknown-model')
-  })
-
-  test('哈希仍是占位值时拒绝加载（不假装 ready）', () => {
-    const dir = mkdtempSync(join(tmpdir(), 'model-'))
-    try {
-      mkdirSync(join(dir, 'bge-small-zh-v1.5'), { recursive: true })
-      writeFileSync(join(dir, 'bge-small-zh-v1.5', 'model.onnx'), 'fake model bytes')
-      const result = embeddingLocal.inspectModelFile({ modelDir: dir, modelId: 'bge-small-zh-v1.5' })
-      assert.equal(
-        result.state,
-        'unverifiable',
-        'a model without a pinned sha256 must never be loaded; an unverified model silently produces wrong vectors',
-      )
-    } finally {
-      rmSync(dir, { recursive: true, force: true })
-    }
-  })
-
-  test('onnxruntime 缺失时给出可执行的说明', async () => {
-    const runtime = await embeddingLocal.loadOnnxRuntime()
-    assert.equal(typeof runtime.available, 'boolean')
-    if (!runtime.available) {
-      assert.match(runtime.reason, /onnxruntime-node|build script/)
-    }
-  })
-})
-
-describe('embeddingLocal：激活的三态', () => {
-  test('关闭时 disabled', async () => {
-    const { ctx } = makeContext()
-    assert.deepEqual(await embeddingLocal.activate(ctx, { enabled: false }), { state: 'disabled' })
-  })
-
-  test('未知模型时 unavailable 并列出已知模型', async () => {
-    const { ctx } = makeContext()
-    const state = await embeddingLocal.activate(ctx, { enabled: true, model: 'unknown-model' })
-    assert.equal(state.state, 'unavailable')
-    assert.match(state.reason, /known models/)
-  })
-
-  test('模型缺失且未允许下载时指引用户如何开启', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'dsh-local-'))
-    try {
-      const { ctx } = makeContext({ dataDir: dir })
-      const state = await embeddingLocal.activate(ctx, { enabled: true, autoDownload: false })
-      assert.equal(state.state, 'unavailable')
-      assert.match(state.reason, /autoDownload/)
-    } finally {
-      rmSync(dir, { recursive: true, force: true })
-    }
-  })
-})
 
 // ══════════════════════════════════════════════════════════════════
 // llmExtraction

@@ -1,4 +1,4 @@
-﻿/**
+/**
  * 配置加载 —— 从独立 YAML 读取，热生效，失败保留旧值。
  *
  * ## 为什么配置不在 Cordis config 里
@@ -118,8 +118,8 @@ export const DEFAULT_CONFIG = Object.freeze({
     // 六项增强，全部默认关闭。
     rTakeover: { enabled: false, trigger: 'on-mutation', streakThreshold: 3, thetaBreakRatio: 0.4 },
     pPin: { enabled: false, position: 'front', excludeSections: [] },
-    embeddingApi: { enabled: false, baseURL: '', apiKeyEnv: '', model: '', timeoutMs: 5000 },
-    embeddingLocal: { enabled: false, model: 'bge-small-zh-v1.5', autoDownload: false },
+    embeddingApi: { enabled: false, baseURL: '', apiKeyEnv: '', model: '', timeoutMs: 5000, vectorWeight: 0.7 },
+    embeddingLocal: { enabled: false, model: 'bge-small-zh-v1.5', dim: 0, sha256: '', vectorWeight: 0.7 },
     llmExtraction: { enabled: false, reuseRoute: true },
     decay: { enabled: false, rules: [] },
   },
@@ -223,6 +223,17 @@ export class ConfigManager {
     }
 
     const merged = mergeWithDefaults(DEFAULT_CONFIG, parsed.value, issues)
+
+    // 配置升级提示：模板新增的字段在用户的旧文件里不存在。
+    //
+    // 缺字段是**合法**的（自动用默认值），所以这不是错误。但用户**看不到**
+    // 新字段的存在，也就不知道原来可以填 `sha256`。不提示的话，升级插件后
+    // 用户永远停在旧能力上，而界面上没有任何迹象。
+    //
+    // 这里只报告"模板里有、你的文件里没有"的**叶子键**，且只报一次（由
+    // `templateGeneration` 记录已提示过的版本）。
+    detectMissingTemplateKeys(parsed.value, issues)
+
     const validated = validate(merged, issues)
 
     // 未识别的键只是 warning：用户多写一行注释性配置不该让系统降级。
@@ -692,7 +703,121 @@ export function validate(config, issues) {
     feature.enabled = bool(`features.${name}.enabled`, feature.enabled, false)
   }
 
+  // 向量档的字段单独校验：它们的类型错误会直接导致"配置看起来对、运行才炸"。
+  //
+  // **顺序很重要**：先补齐默认值，再校验类型。反过来会把"用户没写这个字段"
+  // 报成"类型错误"——而缺字段是**合法的**（用默认值），类型错误才是问题。
+  //
+  // 这个顺序在真实测试里暴露过：配置模板只写了部分字段，浅合并后 `features`
+  // 会整体替换掉默认值，于是 `vectorWeight` 缺失被误报成错误。`validate`
+  // 被当作"可独立调用的校验器"使用时，必须自己负责补齐默认值。
+  const apiDefaults = /** @type {Record<string, any>} */ (DEFAULT_CONFIG.features.embeddingApi)
+  const api = /** @type {Record<string, any>} */ (features.embeddingApi ?? {})
+  for (const key of ['baseURL', 'apiKeyEnv', 'model']) {
+    if (api[key] === undefined || api[key] === null) api[key] = apiDefaults[key]
+  }
+  for (const key of ['baseURL', 'apiKeyEnv', 'model']) {
+    if (typeof api[key] !== 'string') {
+      issues.push({ level: 'error', path: `features.embeddingApi.${key}`, message: 'expected a string', received: api[key] })
+      api[key] = apiDefaults[key]
+    }
+  }
+  api.timeoutMs = num('features.embeddingApi.timeoutMs', api.timeoutMs, apiDefaults.timeoutMs, 100, 120_000)
+  api.vectorWeight = num('features.embeddingApi.vectorWeight', api.vectorWeight, apiDefaults.vectorWeight, 0, 1)
+
+  const localDefaults = /** @type {Record<string, any>} */ (DEFAULT_CONFIG.features.embeddingLocal)
+  const local = /** @type {Record<string, any>} */ (features.embeddingLocal ?? {})
+  if (local.sha256 === undefined || local.sha256 === null) local.sha256 = localDefaults.sha256
+  if (typeof local.model !== 'string' || local.model.length === 0) {
+    if (local.model !== undefined) {
+      issues.push({ level: 'error', path: 'features.embeddingLocal.model', message: 'expected a non-empty model id' })
+    }
+    local.model = localDefaults.model
+  }
+  local.dim = num('features.embeddingLocal.dim', local.dim, localDefaults.dim, 0, 8192)
+  local.vectorWeight = num('features.embeddingLocal.vectorWeight', local.vectorWeight, localDefaults.vectorWeight, 0, 1)
+  if (typeof local.sha256 !== 'string') {
+    issues.push({
+      level: 'error',
+      path: 'features.embeddingLocal.sha256',
+      message: 'expected a hex string',
+      received: local.sha256,
+    })
+    local.sha256 = ''
+  } else if (local.sha256.length > 0 && !/^[0-9a-fA-F]{64}$/u.test(local.sha256)) {
+    // 长度不对的哈希不拒绝启动，但必须警告：一个"看起来像哈希却不匹配
+    // 任何东西"的值，会让用户以为校验生效了。模型侧会把它判为 corrupt
+    // 并拒绝加载，这里提前说出来更好查。
+    issues.push({
+      level: 'warning',
+      path: 'features.embeddingLocal.sha256',
+      message: 'expected a 64-character hex sha256; a local model will be rejected as corrupt',
+    })
+  }
+
   return out
+}
+
+/**
+ * 检测用户的配置文件里缺少哪些模板字段。
+ *
+ * ## 为什么需要这个
+ *
+ * 插件升级后模板可能新增字段（例如 `embeddingLocal.sha256`）。用户已有的
+ * `config.yaml` 不会自动更新——它会被正常解析、缺的字段用默认值。**功能上
+ * 一切正常**，所以不会有任何错误。
+ *
+ * 后果是用户**不知道新能力存在**。想填 sha256 却不知道有这个键，等于这个
+ * 功能对老用户不存在。
+ *
+ * ## 只报叶子键、只报一次
+ *
+ * - 只报叶子键：报 `features.embeddingLocal.sha256` 而不是整个
+ *   `features.embeddingLocal`，否则一个新增字段会让整棵子树被报一遍。
+ * - 级别是 `info` 而不是 `warning`：缺字段**不是问题**，只是"你可能想知道"。
+ *
+ * @param {Record<string, unknown>} provided 用户文件里实际写了的键。
+ * @param {ConfigIssue[]} issues
+ */
+function detectMissingTemplateKeys(provided, issues) {
+  /** @type {string[]} */
+  const missing = []
+
+  /**
+   * @param {Record<string, unknown>} template
+   * @param {Record<string, unknown>} actual
+   * @param {string} prefix
+   */
+  const walk = (template, actual, prefix) => {
+    for (const [key, value] of Object.entries(template)) {
+      const path = prefix.length === 0 ? key : `${prefix}.${key}`
+      const hasKey = key in actual
+      const child = actual[key]
+      if (isPlainObject(value) && isPlainObject(child)) {
+        walk(
+          /** @type {Record<string, unknown>} */ (value),
+          /** @type {Record<string, unknown>} */ (child),
+          path,
+        )
+        continue
+      }
+      if (!hasKey) missing.push(path)
+    }
+  }
+
+  walk(DEFAULT_CONFIG, provided, '')
+
+  // 只在"确实缺了东西"时加一条汇总信息，避免每个键一条噪音。
+  if (missing.length > 0) {
+    issues.push({
+      level: 'info',
+      path: '<template>',
+      message:
+        `${missing.length} key(s) from the current config template are absent in your file and will use defaults: ` +
+        `${missing.slice(0, 12).join(', ')}${missing.length > 12 ? `, ... (+${missing.length - 12} more)` : ''}. ` +
+        'Delete config.yaml (after backing it up) to regenerate the fully commented template.',
+    })
+  }
 }
 
 /**
@@ -787,15 +912,22 @@ features:
 
   embeddingApi:
     enabled: false       # 外部 API 向量召回
-    baseURL: ''
-    apiKeyEnv: ''        # 环境变量名，不落盘明文
-    model: ''
+    baseURL: ''          # OpenAI 兼容端点，如 https://api.openai.com/v1
+    apiKeyEnv: ''        # 环境变量名，不落盘明文；如 OPENAI_API_KEY
+    model: ''            # 如 text-embedding-3-small
     timeoutMs: 5000
+    vectorWeight: 0.7    # 向量分在混合精排里的权重（其余给关键词分）
 
   embeddingLocal:
-    enabled: false       # 本地 onnx 向量召回（需要 onnxruntime-node + 模型文件）
-    model: bge-small-zh-v1.5
-    autoDownload: false  # 必须显式 true 才会联网下载模型
+    # 本地 onnx 向量召回。**模型由你自己提供，本插件不下载也不内置。**
+    # 把 model.onnx 与 tokenizer.json 放进：
+    #   $DSH_HOME/storages/dsh-memory/models/<model>/
+    # 还需要一个 onnx 运行时：onnxruntime-node（原生，快）或 onnxruntime-web（纯 WASM，无需编译）
+    enabled: false
+    model: bge-small-zh-v1.5   # 可选：bge-small-zh-v1.5 | bge-small-en-v1.5 | all-MiniLM-L6-v2
+    dim: 0                     # 0 = 用该模型在目录里的默认维度
+    sha256: ''                 # 强烈建议填写：model.onnx 的 sha256；留空会报 degraded
+    vectorWeight: 0.7          # 向量分在混合精排里的权重
 
   llmExtraction:
     enabled: false       # LLM 驱动抽取（复用当前轮路由，不引入第二套凭据）

@@ -90,8 +90,10 @@ describe('配置：热更新与降级', () => {
     instance.config.reload()
     // 本次 reload 有 error，因此保留旧配置；但 issues 必须可见。
     const described = instance.config.describe()
-    assert.ok(described.issues.length > 0, 'the invalid field must be reported')
-    assert.equal(described.issues[0].path, 'injection.slot.maxTokensTotal')
+    // 只看 error/warning：`info` 级是"模板新增字段提示"，与本次断言无关。
+    const actionable = described.issues.filter((issue) => issue.level !== 'info')
+    assert.ok(actionable.length > 0, 'the invalid field must be reported')
+    assert.equal(actionable[0].path, 'injection.slot.maxTokensTotal')
   })
 
   test('语法错误不会让插件崩溃', () => {
@@ -112,7 +114,8 @@ describe('配置：热更新与降级', () => {
     writeFileSync(configPath, ['version: 1', 'unknownTopLevel: 1'].join('\n'), 'utf8')
     const next = instance.config.reload()
     assert.ok(next !== undefined)
-    const issues = instance.config.describe().issues
+    // 过滤掉 info（模板新增字段提示），只验证"未识别键"这一条。
+    const issues = instance.config.describe().issues.filter((issue) => issue.level !== 'info')
     assert.equal(issues.length, 1)
     assert.equal(issues[0].level, 'warning')
     assert.equal(issues[0].path, 'unknownTopLevel')
@@ -216,5 +219,51 @@ describe('YAML 解析器', () => {
     )
     assert.deepEqual(issues, [])
     assert.ok(merged !== undefined)
+  })
+})
+
+describe('配置：升级提示', () => {
+  test('旧配置文件缺模板新字段时给出一条 info（不报错）', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'dsh-upgrade-'))
+    try {
+      // 模拟旧模板：embeddingLocal 只有 enabled 与 model，缺 dim/sha256/vectorWeight。
+      writeFileSync(
+        join(dir, 'config.yaml'),
+        ['version: 1', 'features:', '  embeddingLocal:', '    enabled: false', '    model: bge-small-zh-v1.5'].join('\n'),
+        'utf8',
+      )
+      const instance = new MemoryFacade({ dataDir: dir })
+      instance.start()
+      try {
+        const issues = instance.config.describe().issues
+        const info = issues.filter((issue) => issue.level === 'info')
+        assert.equal(info.length, 1, 'a missing-key hint must be reported exactly once')
+        assert.match(info[0].message, /absent in your file/)
+        // **关键**：缺字段不是错误——功能必须正常，且用默认值补齐。
+        assert.equal(issues.filter((issue) => issue.level === 'error').length, 0)
+        const local = /** @type {any} */ (instance.config.current.features).embeddingLocal
+        assert.equal(local.sha256, '')
+        assert.equal(local.vectorWeight, 0.7)
+      } finally {
+        instance.stop()
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test('配置完整时不给升级提示', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'dsh-upgrade2-'))
+    try {
+      // 首次启动写出完整模板，然后重新 load 应当没有 info。
+      const instance = new MemoryFacade({ dataDir: dir })
+      instance.start()
+      instance.config.reload()
+      const info = instance.config.describe().issues.filter((issue) => issue.level === 'info')
+      assert.equal(info.length, 0, 'a freshly generated template must not trigger the upgrade hint')
+      instance.stop()
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 })
