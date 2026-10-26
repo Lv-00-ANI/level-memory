@@ -1,0 +1,17 @@
+# dsh-level-memory 的 Cordis 补丁层。
+#
+# 这个文件是 DSH 发现本插件的唯一入口（package.json 的 `dsh.bundle.patch`
+# 指向它）。它只声明"装哪些行、装在树的哪一层"，**不含任何运行期配置**——
+# 本插件的全部配置在 $DSH_HOME/storages/dsh-level-memory/config.yaml（见 README）。
+#
+# 设计取舍：为什么 Cordis config 只留一项？
+#   Cordis 的 config 在装载时解析一次并校验一次；改它需要重载插件，而重载会
+#   丢掉 Z2（缓存点观测）的跨轮累积状态——那份状态是缓存估计的全部依据，
+#   丢掉它等于每次改配置都要重新冷启动学 5 轮。因此运行期可变的配置全部
+#   移出 Cordis config，只保留"去哪里找配置文件"这一个启动期参数。
+- insert:
+    - id: dsh-level-memory
+      name: '@level0000x/dsh-level-memory'
+      config:
+        configPath: ''          # 空 = 用默认 $DSH_HOME/storages/dsh-level-memory/config.yaml
+        failOpen: true          # 插件内部任何错误都退化为"不注入"，绝不阻断宿主

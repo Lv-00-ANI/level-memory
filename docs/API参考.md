@@ -1,4 +1,4 @@
-# API 参考
+﻿# API 参考
 
 > 面向**改这个插件的人**：每个模块导出了什么、它们之间的契约是什么、
 > 可复用的纯函数在哪。
@@ -677,10 +677,57 @@ if (trigger === 'on-mutation' && !mutationHappening) return { proceed: false }
 
 ---
 
+## `core/write-gate.js` —— 写入闸门
+
+```js
+import { WriteDecision, evaluateWrite, forgettingRecord } from './core/index.js'
+
+evaluateWrite({ body, kind, confidence, exists, sightings, bypass })
+// → { decision: 'ACCEPT'|'MERGE'|'DEFER'|'DROP', reason, confidence }
+```
+
+四态各自有确定去处：`ACCEPT` 建行、`MERGE` 强化既有行、`DEFER` 进观察期、
+`DROP` 只留审计。
+
+**判定顺序是有讲究的**：`MERGE` 必须排在长度/套话判定**之前**。否则一条
+已经在库里的短记忆再提一次会被判 `DROP`——"强化"变成"丢弃"，而"多提几次
+更重要"的信号就丢了。
+
+**零模型调用**：全是长度、字符构成、固定套话、置信度的组合判断。所以它可以
+放在每一条写入上而不必考虑成本。
+
+## `host/seam.js` —— `ctx.memory` 服务缝
+
+```js
+import { createSeam, provideSeam, SEAM_PROTOCOL, SEAM_PROVIDER } from './host/seam.js'
+
+const seam = createSeam(facade)   // 纯对象，可直接测
+await provideSeam(ctx, facade, log)  // 注册成 ctx.memory
+```
+
+**只读**：`recall` / `query` / `budgets` / `stats` / `onChange`。不暴露写入——
+写入路径对模型无感，再开一个编程入口就等于绕过写入闸门。
+
+**用 `ctx.provide()` 而不是 `import { Service }`**：后者需要
+`@deepseek-ai/cordis` 可解析，而用 `link:` 安装时 peer 依赖不会进 profile，
+服务缝会永远注册不上（而失败原因是环境细节，用户很难自查）。`ctx.provide`
+是 Context 的公开方法，等价且不需要引用框架包。
+
+## `host/sanitize.js`（在 `features/shared/`）
+
+```js
+import { redactSecrets, isPureCredential, stripOwnSections } from './features/shared/sanitize.js'
+```
+
+两件事：**脱敏**（凭据不进记忆库）与**剥掉我们自己的输出**（防自反馈）。
+
+`stripOwnSections` 是精确剥离而不是整条丢弃：一份运行时快照里同时有我们的
+`memory-*` 与别的插件注入的工作目录，只把自己那几段正文减掉。
+
 ## `index.js`
 
 ```js
-export const name = 'dsh-memory'
+export const name = 'dsh-level-memory'
 export const inject = ['systemPrompt', 'tools']
 export function apply(ctx, config)
 export function resolveConfig(value) -> { configPath, failOpen }
