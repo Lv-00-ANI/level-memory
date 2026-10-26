@@ -32,11 +32,12 @@
     "cordis.patch.yml",
     "icon.svg",
     "README.md",
-    "README.zh.md",
+    "docs/**/*.md",
     "LICENSE"
   ],
   "engines": {
-    "node": ">=24.0.0"
+    "node": ">=24.0.0",
+    "dsh": ">=0.2.0-rc.1 <0.3.0"
   },
   "dsh": {
     "bundle": {
@@ -52,12 +53,12 @@
     }
   },
   "scripts": {
-    "test": "node --test test/",
-    "test:contracts": "node --test test/contracts/",
-    "test:core": "node --test test/core/",
-    "test:backend": "node --test test/backend/",
-    "test:architecture": "node --test test/architecture.spec.js",
-    "check": "node scripts/check.js"
+    "test": "node --test \"test/**/*.spec.js\"",
+    "smoke:host": "node scripts/smoke-host.mjs",
+    "test:core": "node --test \"test/core/**/*.spec.js\"",
+    "test:host": "node --test \"test/host/**/*.spec.js\"",
+    "test:backend": "node --test \"test/backend/**/*.spec.js\"",
+    "test:features": "node --test \"test/features/**/*.spec.js\""
   },
   "license": "MIT"
 }

@@ -155,6 +155,14 @@ export class MemoryFacade {
      * @type {Record<string, unknown> | null}
      */
     this.lastStoredExtraction = null
+    /**
+     * 连续多少轮抽取没有落库。
+     *
+     * 单看 `lastExtraction` 只能知道"这一轮为什么没写成"，看不出"已经很多轮
+     * 没在记东西了"。这个计数让后一种情况一眼可见。
+     * @type {number}
+     */
+    this.turnsSinceWrite = 0
     /** @type {number} 累计注入条数。 */
     this.injectedTotal = 0
     /** @type {number} 上一轮观测到的 prompt 总量（Z4 估 R 窗口用）。 */
@@ -1456,8 +1464,13 @@ export class MemoryFacade {
     if (extractor === null) {
       // 抽取能力未激活（用户关掉了，或模型服务不可用）。**不静默假装成功**：
       // 把这个事实记进 lastExtraction，memory_stats 会显示。
-      this.lastExtraction = { turn: this.turn, path: 'none', stored: 0, reason: 'extractor-not-active' }
-      return this.lastExtraction
+      return this.noteExtraction({
+        turn: this.turn,
+        path: 'none',
+        stored: 0,
+        code: 'extractor-inactive',
+        reason: 'the extractor is not active: llmExtraction is disabled, or no routed model is available',
+      })
     }
 
     // 默认只看**自上次处理以来**新增的内容（实时提取已经消费过前面的段落）。
@@ -1465,8 +1478,13 @@ export class MemoryFacade {
       ? overrideText
       : this.transcript.renderDelta()
     if (text.trim().length === 0) {
-      this.lastExtraction = { turn: this.turn, path: 'none', stored: 0, reason: 'no-new-content' }
-      return this.lastExtraction
+      return this.noteExtraction({
+        turn: this.turn,
+        path: 'none',
+        stored: 0,
+        code: 'no-new-content',
+        reason: 'nothing new has arrived since the last extraction pass',
+      })
     }
 
     const verdict = gate(text)
@@ -1475,8 +1493,15 @@ export class MemoryFacade {
       //
       // **不推进游标**：这段内容单独看没有信号，但与后面到达的助手回答
       // 合起来可能有。留着让轮末的兜底再判一次，成本只是免费的模式匹配。
-      this.lastExtraction = { turn: this.turn, path: 'none', stored: 0, reason: verdict.reason, gated: true }
-      return this.lastExtraction
+      return this.noteExtraction({
+        turn: this.turn,
+        path: 'none',
+        stored: 0,
+        code: 'no-signal',
+        gated: true,
+        reason: verdict.reason,
+        hint: 'the free signal gate found no instruction, decision, pitfall, fact or task-state pattern; this is the normal case for chat that carries no durable content',
+      })
     }
 
     try {
@@ -1485,18 +1510,21 @@ export class MemoryFacade {
       // 关键在于"跑过"而不是"抽到"：模型说"没有值得记的"也是一个结论，
       // 不该因为结论是空的就再问一遍。
       if (typeof overrideText !== 'string') this.transcript.markExtracted()
-      this.lastExtraction = {
+      const wrote = result.stored > 0
+      const record = this.noteExtraction({
         turn: this.turn,
         path: result.path,
         stored: result.stored,
         signals: verdict.kinds,
+        // 三种"跑了但没写成"要能分辨：模型认为没有可记的 / 被写入闸门拒了 / 正常写入。
+        code: wrote ? 'written' : (result.path === 'none' ? 'gate-rejected' : 'model-found-nothing'),
         ...(result.reason === undefined ? {} : { reason: result.reason }),
-      }
-      if (result.stored > 0) {
+      })
+      if (wrote) {
         // 单独记一份"最近一次真的写入了记忆"的结果。
         //
         // 为什么需要：实时提取成功后，轮末那次往往只看到助手回答而被闸门
-        // 拦下，于是 `last` 会显示 "gated"——用户刚看到记忆被写入，转头
+        // 拦下，于是 `last` 会显示 "no-signal"——用户刚看到记忆被写入，转头
         // 在 memory_stats 里却看到"没有信号"，会以为没工作。
         this.lastStoredExtraction = {
           turn: this.turn,
@@ -1511,13 +1539,53 @@ export class MemoryFacade {
           signals: verdict.kinds,
         })
       }
-      return this.lastExtraction
+      return record
     } catch (error) {
       // extractor.extract 自己承诺不抛错，这里是最后一道防线。
-      this.lastExtraction = { turn: this.turn, path: 'none', stored: 0, reason: String(error) }
       this.log('warn', 'dsh-level-memory extraction threw unexpectedly', error)
-      return this.lastExtraction
+      return this.noteExtraction({
+        turn: this.turn,
+        path: 'none',
+        stored: 0,
+        code: 'error',
+        reason: error instanceof Error ? error.message : String(error),
+      })
     }
+  }
+
+  /**
+   * 记录一次抽取尝试，并维护"连续多少轮没写成"的计数。
+   *
+   * ## 为什么需要这个计数
+   *
+   * 实测报告里的困惑很典型：跑了 5 轮、库里 0 条，而 `memory_stats` 只显示
+   * `gated: true`——用户无法分辨是哪一种"没写成"。
+   *
+   * 所以每条记录都带一个**稳定的 `code`**（机器可读）与一个
+   * `turnsSinceWrite`（连续多少轮没落库）。前者让人写判断，后者让"一直没
+   * 在记东西"这件事一眼可见。
+   *
+   * `code` 的取值：
+   *
+   * | code | 含义 |
+   * |---|---|
+   * | `written` | 真的写入了 |
+   * | `model-found-nothing` | 模型跑过，认为没有值得记的 |
+   * | `gate-rejected` | 模型给出了条目，但全被写入闸门拒/延后 |
+   * | `no-signal` | 免费闸门判定本轮没有可记信号（常态） |
+   * | `no-new-content` | 自上次抽取以来没有新内容 |
+   * | `extractor-inactive` | 抽取能力未激活（关掉了 / 无可用模型） |
+   * | `error` | 抽取过程抛错 |
+   *
+   * @param {Record<string, unknown>} record
+   * @returns {Record<string, unknown>}
+   */
+  noteExtraction(record) {
+    const wrote = record.stored > 0
+    if (wrote) this.turnsSinceWrite = 0
+    else this.turnsSinceWrite += 1
+    this.lastExtraction = { ...record, wrote, turnsSinceWrite: this.turnsSinceWrite }
+    return this.lastExtraction
   }
 
   /**

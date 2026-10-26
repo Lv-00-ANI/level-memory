@@ -222,7 +222,8 @@ describe('实时提取', () => {
     // 再跑一次：没有新内容，不该再调模型。
     const beforeIdle = calls
     const idle = await facade.extractFromTurn()
-    assert.equal(idle.reason, 'no-new-content')
+    // 断言机器可读的 `code` 而不是人读的 `reason`：后者随时可能改措辞。
+    assert.equal(idle.code, 'no-new-content')
     assert.equal(calls, beforeIdle, 'an idle sweep must not call the model again')
   })
 

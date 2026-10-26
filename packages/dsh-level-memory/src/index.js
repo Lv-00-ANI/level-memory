@@ -26,13 +26,14 @@
  * @module
  */
 
-import { existsSync } from 'node:fs'
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { estimateTokens } from './core/budget.js'
 import { MemoryFacade } from './host/facade.js'
 import { CONTEXT_CONTRIBUTION_NAMES, CONTRIBUTION_NAMES, Render, hashRendering, preambleText } from './host/contributions.js'
 import { ContributionManager } from './host/contributions-manager.js'
+import { prepareToolDefinition } from './host/tool-schema.js'
 import { provideSeam } from './host/seam.js'
 import { classifySource, toolOutcome, visibleText } from './host/transcript.js'
 import { stripOwnSections } from './features/shared/sanitize.js'
@@ -104,6 +105,72 @@ export function defaultDataDir() {
 }
 
 /**
+ * 报告一次致命的启动失败 —— 走三条**都不依赖插件自身状态**的通道。
+ *
+ * ## 为什么需要这个
+ *
+ * `failOpen: true` 的意图是"记忆坏了不要拖累宿主"，但它的副作用是
+ * **失败也告诉不了任何人**：
+ *
+ *   - `ctx.logger` 在 headless 宿主下没有任何输出
+ *   - 工具没注册时 `memory_stats` 也调不到，等于没有出口
+ *
+ * 实测报告里"装上等于没装"就是这个组合：插件抛了异常、被 catch 吞掉、
+ * 一切看起来正常，而数据目录、工具、注入全都没有。
+ *
+ * ## 三条通道
+ *
+ * 1. **stderr**（`console.error`）：进程级，任何宿主都一定有；
+ * 2. **`last-error.json`**：落到数据目录，用户排查时有东西可看。刻意用
+ *    JSON 而不是日志行——它要能被脚本读；
+ * 3. **logger**：正常宿主里进日志系统，不额外制造噪音。
+ *
+ * 通道之间互不依赖：任何一条成功就够用户发现"它没起来"。
+ *
+ * @param {string} dataDir 数据目录（可能还不存在）。
+ * @param {string} phase 失败阶段（如 `facade-start`、`tool-register`）。
+ * @param {unknown} error
+ * @param {(level: string, message: string, detail?: unknown) => void} log
+ */
+export function reportStartupFailure(dataDir, phase, error, log) {
+  const message = error instanceof Error ? error.message : String(error)
+  const stack = error instanceof Error ? error.stack : undefined
+  const record = {
+    at: new Date().toISOString(),
+    plugin: name,
+    phase,
+    message,
+    ...(stack === undefined ? {} : { stack }),
+    hint:
+      'memory features are disabled for this run. This file exists so the failure stays visible: ' +
+      'with failOpen: true the host keeps running, so nothing else would report it.',
+  }
+
+  // 通道 1：stderr。不依赖任何宿主 API。
+  try {
+    console.error(`[${name}] startup failed during ${phase}: ${message}`)
+    if (stack !== undefined) console.error(stack)
+  } catch {
+    // 连 stderr 都写不了就只能放弃这一条。
+  }
+
+  // 通道 2：落盘。目录不存在时尝试创建——"第一次启动就失败"正是这种场景。
+  try {
+    mkdirSync(dataDir, { recursive: true })
+    writeFileSync(join(dataDir, 'last-error.json'), JSON.stringify(record, null, 2), 'utf8')
+  } catch {
+    // 盘也写不了：stderr 已经承担了告知义务。
+  }
+
+  // 通道 3：宿主日志。
+  try {
+    log('error', `${name} startup failed during ${phase}; memory features are disabled`, error)
+  } catch {
+    // ignore
+  }
+}
+
+/**
  * 插件主体。
  *
  * @param {any} ctx Cordis 上下文。
@@ -148,7 +215,12 @@ export function apply(ctx, config) {
     capabilities.surfaceNodes = () => {
       try {
         // 当前会话的 surface 节点；拿不到时返回空数组（feature 会报 degraded）。
-        const agent = typeof ctx.agent === 'function' ? ctx.agent() : undefined
+        //
+        // **必须用 `ctx.get`**：`agent` 不是本插件声明的服务，直接读
+        // `ctx.agent` 会被 Cordis 的上下文 Proxy 判为
+        // `cannot get property "agent" without inject` 而抛错——实测里这个
+        // 异常会让整个 `apply()` 提前返回，插件静默不工作。
+        const agent = ctx.get('agent')
         const session = agent?.session ?? agent
         const nodes = session?.surface?.nodes
         if (!Array.isArray(nodes)) return []
@@ -181,13 +253,21 @@ export function apply(ctx, config) {
     })
     // 能力必须在 start() 之前注入，理由见上面。
     facade.setHostCapabilities(capabilities)
-    if (typeof ctx.tokenizer === 'function') {
-      facade.tokenizer = ctx.tokenizer
+    // **`ctx.get('tokenizer')`，不是 `ctx.tokenizer`。**
+    //
+    // `tokenizer` 不是本插件声明的服务，也没有任何插件 provide 它。直接读
+    // `ctx.tokenizer` 会被 Cordis 的上下文 Proxy 判为
+    // `cannot get property "tokenizer" without inject` 而抛错——而那个异常
+    // 会被下面的 catch 接住，插件静默不启动、一个工具都不注册、数据目录也
+    // 不建。实测报告里"装上等于没装"就是这个。
+    const tokenizer = ctx.get('tokenizer')
+    if (typeof tokenizer === 'function') {
+      facade.tokenizer = tokenizer
     }
     facade.start()
   } catch (error) {
     // 门面起不来：不注册任何东西，但也不抛出——宿主继续运行。
-    log('error', 'dsh-level-memory failed to start; memory features are disabled', error)
+    reportStartupFailure(facade?.dataDir ?? defaultDataDir(), 'facade-start', error, log)
     if (resolved.failOpen === false) throw error
     return
   }
@@ -316,8 +396,11 @@ export function apply(ctx, config) {
   // 插件挂载后才知道（例如 pPin 需要的重注册入口由 ContributionManager
   // 提供）。这里把它们补进门面，并**重新激活**一次已就绪的 feature——
   // 否则它们会永远停在激活时看到的状态。
-  if (typeof ctx.tokenizer === 'function' && memory.tokenizer === undefined) {
-    memory.tokenizer = ctx.tokenizer
+  //
+  // 同样是 `ctx.get`：见上面 tokenizer 那段注释。
+  const lateTokenizer = ctx.get('tokenizer')
+  if (typeof lateTokenizer === 'function' && memory.tokenizer === undefined) {
+    memory.tokenizer = lateTokenizer
   }
   // ── 3. 注册工具 ────────────────────────────────────────────────
   try {
@@ -654,9 +737,40 @@ export function refreshTodos(memory, ctx, session) {
  * @param {(level: string, message: string, detail?: unknown) => void} log
  */
 function registerTools(ctx, memory, log) {
-  const agent = () => (typeof ctx.agent === 'function' ? ctx.agent : undefined)
+  /**
+   * 注册一个工具，**schema 不合格就跳过它**。
+   *
+   * ## 为什么必须在这里兜住
+   *
+   * 工具 schema 写错的代价不是"这个工具不可用"，而是**该会话的每一次模型
+   * 请求都被宿主拒绝**（`INVALID_REQUEST`）——连普通对话都发不出去。实测
+   * 报告里的第三道阻断就是这个。
+   *
+   * 所以注册前先本地编译 + 校验（`prepareToolDefinition`），不合格就跳过并
+   * 记一条 startupWarning（`memory_stats` 里可见）。宁可少一个工具，也不能
+   * 让整个会话失联。
+   *
+   * @param {object} definition
+   * @returns {boolean} 是否注册成功。
+   */
+  const register = (definition) => {
+    const name = typeof definition.name === 'string' ? definition.name : '(unnamed)'
+    try {
+      ctx.tools.register(prepareToolDefinition(definition))
+      return true
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error)
+      log('error', `dsh-level-memory skipped tool "${name}": ${reason}`, error)
+      memory.startupWarnings.push({
+        name: `tool:${name}`,
+        state: 'unavailable',
+        reason: `its schema is not accepted by this host, so the tool was not registered: ${reason}`,
+      })
+      return false
+    }
+  }
 
-  ctx.tools.register({
+  register({
     name: 'memory_search',
     description:
       'Search previously stored memories for this workspace or session. Use it when you need a decision, fact, preference, or pitfall that may have been recorded earlier but is not currently in context.',
@@ -726,7 +840,7 @@ function registerTools(ctx, memory, log) {
     },
   })
 
-  ctx.tools.register({
+  register({
     name: 'memory_get',
     description: 'Read one memory verbatim by its `mem://` address (returned by memory_search).',
     parameters: {
@@ -757,7 +871,7 @@ function registerTools(ctx, memory, log) {
     },
   })
 
-  ctx.tools.register({
+  register({
     name: 'memory_stats',
     description:
       'Report the cache health of this memory plugin: prompt-cache hit estimation, injection slot usage, recall tier, audit chain state, and whether each optional feature is actually working. Use it to diagnose why memory injection may not be helping.',

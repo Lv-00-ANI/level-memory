@@ -1,4 +1,4 @@
-﻿# dsh-level-memory
+# dsh-level-memory
 
 > 给 \[DeepSeek-Harness](https://github.com/deepseek-ai/deepseek-harness) 的\*\*缓存感知记忆插件\*\*。
 >
@@ -48,8 +48,13 @@
 
 ### 前提
 
-* DeepSeek-Harness `0.2.1-rc.3` 或更高
+* DeepSeek-Harness `>= 0.2.0-rc.1 < 0.3.0`（`package.json` 的 `engines.dsh`）
 * Node `>= 24`（用到内置的 `node:sqlite`）
+
+> **兼容性怎么保证的**：工具 schema 会在**注册前**按宿主的 JSON Schema 子集
+> 本地校验（`src/host/tool-schema.js`），不合格的工具会被跳过并记一条
+> `startupWarning`，而不是把整个会话的请求搞成 `INVALID_REQUEST`。
+> 换句话说：宿主契约变了，最坏情况是"少一个工具"，不是"会话发不出话"。
 
 ### 安装
 
@@ -279,17 +284,37 @@ index.js    宿主绑定（唯一接触 @deepseek-ai/\* 的文件）
 ```bash
 cd packages/dsh-level-memory
 
-# 全部测试（259 项，约 1 秒）
-node --test "test/\*\*/\*.spec.js"
+# 全部测试（549 项）
+npm test                       # 等价于 node --test "test/**/*.spec.js"
+```
 
+> **不要写 `node --test test/`**：Node 在 Windows 上会把 `test/` 当模块路径解析，
+> 直接 `MODULE_NOT_FOUND`；而且 `--test` 默认的匹配规则不覆盖 `*.spec.js`。
+> 这是实测报告里第 3 个问题，已在 `package.json` 里改死。
+
+```bash
 # 分组
-node --test "test/core/\*.spec.js"              # 内核算法
-node --test "test/backend/\*.spec.js"           # 存储与接口
-node --test "test/host/\*.spec.js"              # 装配与配置
-node --test "test/features/\*.spec.js"          # 六项增强的实现
+npm run test:core        # 内核算法（含写入闸门）
+npm run test:host        # 装配、配置、入口契约、服务缝
+npm run test:backend     # 存储与接口
+npm run test:features    # 六项增强的实现
 node --test test/architecture.spec.js          # 依赖方向
 node --test test/features-isolation.spec.js    # 增强隔离
 ```
+
+### 真宿主冒烟（**必须能跑就跑一次**）
+
+```bash
+npm run smoke:host        # 需要 DSH_BIN 或 PATH 上有 dsh；找不到则明确跳过
+```
+
+它在一个**临时 DSH_HOME + 临时 profile** 里装本包、跑一轮、断言"数据目录真的
+生成了、`memory_stats` 真的调得到、没有 `last-error.json`"。
+
+**为什么需要它**：单测用 mock 上下文，而 mock 不会像真宿主那样对"未声明的
+服务访问"抛错。曾经有 536 条测试全绿、插件在真宿主里却完全起不来的情况。
+`test/host/entry-contract.spec.js` 已经把那条规则搬进了单测（忠实的 Proxy），
+这个脚本补的是再下一层：真实的 Loader + 真实的 CLI。
 
 **没有构建步骤**：源码直接是 ESM，`main` 指向 `lib/index.js`，而 `lib/`
 是一个重导出到 `src/` 的薄文件。这样改代码不需要编译。
