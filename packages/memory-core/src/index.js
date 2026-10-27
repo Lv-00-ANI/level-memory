@@ -102,7 +102,10 @@ export {
 } from './inject/compiler.js'
 
 // ── 派生索引 ──
-export { INDEX_SCHEMA_VERSION, MemoryIndex, buildMatchExpression, tokenize } from './index/sqlite.js'
+export { INDEX_SCHEMA_VERSION, MemoryIndex, buildMatchExpression, candidateIdFor, tokenize } from './index/sqlite.js'
 
 // ── 事件日志 ──
 export { LOG_EVENT_TYPES, SessionLog, SessionLogManager, decodeEvent, encodeEvent } from './log/git-log.js'
+
+// ── 服务层（两个前端唯一的入口）──
+export { MemoryService, hashContent, memoryIdFromContent } from './service.js'

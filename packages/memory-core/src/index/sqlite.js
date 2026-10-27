@@ -547,7 +547,7 @@ export class MemoryIndex {
   upsertCandidate(candidate) {
     const db = this.#handle()
     // 候选的 id 由内容派生：同样的内容再次出现要落到同一行，才能累计 sightings。
-    const memoryId = `mem_cand_${hashCandidate(candidate.body, candidate.kind)}`
+    const memoryId = candidateIdFor(candidate.body, candidate.kind)
     const existing = db.prepare('SELECT sightings FROM memory_candidate WHERE memory_id = ?').get(memoryId)
     const sightings = existing === undefined ? 1 : Number(existing.sightings) + 1
 
@@ -665,16 +665,24 @@ export class MemoryIndex {
  * 只用于候选行的主键，不需要抗碰撞（碰撞的后果是同一条候选被强化，
  * 而不是数据损坏）。
  *
+ * ## 为什么导出
+ *
+ * 服务层在写入前要**先查观察期里有没有这条候选**（以决定要不要转正）。
+ * 如果服务层自己算一遍 id，就会和 `upsertCandidate` 内部的算法不一致——
+ * 那样 DEFER 永远查不到、永远转不了正，观察期变成只进不出的漏斗。
+ * 这类"两处各自派生同一个键"的 bug 不会报错，只会让功能静默失效，
+ * 所以派生只留这一份实现。
+ *
  * @param {string} body
  * @param {string} kind
- * @returns {string}
+ * @returns {string} 完整的候选 id（含 `mem_cand_` 前缀）。
  */
-function hashCandidate(body, kind) {
+export function candidateIdFor(body, kind) {
   let hash = 2166136261
   const text = `${kind}\u0000${body.trim()}`
   for (let i = 0; i < text.length; i += 1) {
     hash ^= text.charCodeAt(i)
     hash = Math.imul(hash, 16777619)
   }
-  return (hash >>> 0).toString(16).padStart(8, '0')
+  return `mem_cand_${(hash >>> 0).toString(16).padStart(8, '0')}`
 }
