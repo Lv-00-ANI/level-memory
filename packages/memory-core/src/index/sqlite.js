@@ -1,4 +1,4 @@
-﻿/**
+/**
  * 派生索引 —— `node:sqlite` + FTS5，**可丢弃、可重建**。
  *
  * ## 这一层的定位
@@ -248,13 +248,36 @@ export class MemoryIndex {
         updated_at TEXT NOT NULL,
         length_tier TEXT NOT NULL DEFAULT 'short',
         structure_tier TEXT NOT NULL DEFAULT 'unformatted',
-        body_tokens INTEGER NOT NULL DEFAULT 0
+        body_tokens INTEGER NOT NULL DEFAULT 0,
+        -- 时间维度（U-P2-08）：事实何时为真 与 系统何时知道 是两件事。
+        -- 两者都是 ISO 日期串或 NULL；NULL 表示"未声明"，不是"未知"的委婉说法。
+        valid_from TEXT,
+        valid_until TEXT,
+        believed_at TEXT
       )
     `)
     db.exec('CREATE INDEX IF NOT EXISTS memory_scope ON memory(scope, scope_key)')
     db.exec('CREATE INDEX IF NOT EXISTS memory_concept ON memory(concept_id)')
     db.exec('CREATE INDEX IF NOT EXISTS memory_turn ON memory(created_turn)')
     db.exec('CREATE INDEX IF NOT EXISTS memory_shape ON memory(length_tier, structure_tier)')
+    db.exec('CREATE INDEX IF NOT EXISTS memory_validity ON memory(valid_from, valid_until)')
+
+    // ── 加列迁移（U-P2-08）──
+    //
+    // CREATE TABLE IF NOT EXISTS 不会给**已存在**的表加列，所以老库升级
+    // 后那三列不存在，任何引用它们的语句都会报 "no such column"。
+    //
+    // 这里做一次幂等的"确保列存在"：读 PRAGMA table_info 再按需
+    // ALTER TABLE ADD COLUMN。加列是纯增量操作，不需要重写数据，
+    // 也不需要事务。
+    //
+    // believed_at 的回填值取 updated_at（老数据里它就是"我们最后一次
+    // 确认这条事实"的时刻）。**不能**取当前时间——那会让所有老记忆看起来
+    // 都是今天才学会的。
+    ensureColumn(db, 'memory', 'valid_from', 'TEXT')
+    ensureColumn(db, 'memory', 'valid_until', 'TEXT')
+    ensureColumn(db, 'memory', 'believed_at', 'TEXT')
+    db.exec('UPDATE memory SET believed_at = updated_at WHERE believed_at IS NULL')
 
     // 属性表：facets 展开成行，供 FCA 概念查询与"按属性过滤"。
     db.exec(`
@@ -381,8 +404,9 @@ export class MemoryIndex {
       `INSERT INTO memory(
          memory_id, version, kind, status, content_hash, concept_id, scope, scope_key,
          weight, reinforce_count, pin, sensitive, tokens, created_turn, updated_at,
-         length_tier, structure_tier, body_tokens
-       ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+         length_tier, structure_tier, body_tokens,
+         valid_from, valid_until, believed_at
+       ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
        ON CONFLICT(memory_id) DO UPDATE SET
          version = excluded.version,
          kind = excluded.kind,
@@ -400,7 +424,12 @@ export class MemoryIndex {
          updated_at = excluded.updated_at,
          length_tier = excluded.length_tier,
          structure_tier = excluded.structure_tier,
-         body_tokens = excluded.body_tokens`,
+         body_tokens = excluded.body_tokens,
+         valid_from = excluded.valid_from,
+         valid_until = excluded.valid_until,
+         -- believed_at 不跟着更新：它记的是"我们第一次确信这条"，
+         -- 不是"最后一次改它"。改一次就刷新会让它退化成 updated_at。
+         believed_at = COALESCE(memory.believed_at, excluded.believed_at)`,
     ).run(
       memoryId,
       Number(record.version ?? 1),
@@ -420,6 +449,9 @@ export class MemoryIndex {
       shape.length,
       shape.structure,
       shape.tokens,
+      nullableText(record.valid_from),
+      nullableText(record.valid_until),
+      nullableText(record.believed_at) ?? String(record.updated_at ?? new Date().toISOString()),
     )
 
     // 属性：先删后插（facets 是整体替换语义，不是增量）。
@@ -784,4 +816,42 @@ export function candidateIdFor(body, kind) {
     hash = Math.imul(hash, 16777619)
   }
   return `mem_cand_${(hash >>> 0).toString(16).padStart(8, '0')}`
+}
+
+/**
+ * 幂等地确保某张表有某一列（U-P2-08）。
+ *
+ * SQLite 没有 "ADD COLUMN IF NOT EXISTS"，所以要先读 `PRAGMA table_info`。
+ * 这件小事值得一个函数，因为**每一步都要做对**：
+ *
+ * - 先查再加，不是"catch 掉 ALTER 的错误"——吞掉错误就分不清
+ *   "列已存在"与"数据库只读"
+ * - 加列是纯增量操作，不需要事务，也不会重写已有行
+ *
+ * @param {import('node:sqlite').DatabaseSync} db
+ * @param {string} table
+ * @param {string} column
+ * @param {string} type
+ * @returns {boolean} 是否真的加了（false = 本来就有）
+ */
+function ensureColumn(db, table, column, type) {
+  const columns = db.prepare(`PRAGMA table_info(${table})`).all()
+  if (columns.some((row) => String(row.name) === column)) return false
+  db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`)
+  return true
+}
+
+/**
+ * 把"可能是 undefined / 空串 / 非字符串"的值规范化成 `string | null`。
+ *
+ * 时间字段的语义是"未声明就是 null"，而不是空串——空串会在比较里
+ * 变成"比任何日期都小"，那会让 `valid_from <= asOf` 永远为真。
+ *
+ * @param {unknown} value
+ * @returns {string | null}
+ */
+function nullableText(value) {
+  if (typeof value !== 'string') return null
+  const trimmed = value.trim()
+  return trimmed.length === 0 ? null : trimmed
 }

@@ -1436,13 +1436,29 @@ export class MemoryService {
     this.open()
     const loaded = this.store.read(memoryId)
     if (loaded === undefined) return undefined
+    const front = loaded.frontmatter
     return {
-      memory_id: String(loaded.frontmatter.memory_id),
-      version: Number(loaded.frontmatter.version),
+      memory_id: String(front.memory_id),
+      version: Number(front.version),
       body: loaded.body,
-      kind: String(loaded.frontmatter.kind),
-      status: String(loaded.frontmatter.status),
-      facets: /** @type {string[]} */ (loaded.frontmatter.facets ?? []),
+      kind: String(front.kind),
+      status: String(front.status),
+      facets: /** @type {string[]} */ (front.facets ?? []),
+      /**
+       * 时间维度（U-P2-08）。三者语义不同，**不可互相替代**：
+       *
+       * | 字段 | 回答 | 缺省 |
+       * |---|---|---|
+       * | `valid_from` | 这条事实从什么时候开始为真 | 缺字段 = 未声明 |
+       * | `valid_until` | 到什么时候不再为真 | 缺字段 = 未声明（不是"永久有效"） |
+       * | `believed_at` | **我们**什么时候知道它 | 写入时刻 |
+       *
+       * 「未声明」与「永久有效」是两件事：前者是我们不知道，后者是事实本身
+       * 没有终点。所以缺省用**字段不存在**表示，不用 `null` 混过去。
+       */
+      ...(front.valid_from === undefined ? {} : { valid_from: String(front.valid_from) }),
+      ...(front.valid_until === undefined ? {} : { valid_until: String(front.valid_until) }),
+      ...(front.believed_at === undefined ? {} : { believed_at: String(front.believed_at) }),
     }
   }
 
@@ -1585,11 +1601,21 @@ export class MemoryService {
       created_turn: turn,
       created_at: this.now(),
       updated_at: this.now(),
+      // 时间维度（U-P2-08）：`believed_at` 是**系统**的记账 —— 我们什么时候
+      // 第一次确信这条事实。它写进 frontmatter（不只进索引列），因为 markdown
+      // 是存储真相：只放索引的话，重建索引就丢了。
+      believed_at: this.now(),
       body: request.body,
       // 形态档：调用方给了就用给的（LLM 修正后的档位），否则确定性初判。
       ...shapeOf(request),
       // 来源位点：指向文档层的某一段。缺省时这两个字段不出现（独立记忆）。
       ...sourceOf(request),
+      // 时间维度（U-P2-08）：事实有效期由调用方声明，缺省就是不声明。
+      // `believed_at` 不在这里给 —— 它由写入时刻决定（索引层在缺省时
+      // 用 `updated_at` 填），因为「我们何时知道」是系统的事实，不是调用方
+      // 可以自称的。
+      ...(request.valid_from === undefined ? {} : { valid_from: request.valid_from }),
+      ...(request.valid_until === undefined ? {} : { valid_until: request.valid_until }),
       // 指向这份文档的记忆（记忆是文档的索引卡片）。由 linkDocument 维护。
       indexes_doc: undefined,
     }

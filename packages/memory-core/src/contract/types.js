@@ -415,14 +415,44 @@ export function normalizeWriteRequest(request) {
       ? undefined
       : clamp01(request.confidence, 'write request.confidence')
 
+  // ── 时间维度（U-P2-08）──
+  //
+  // 三件事必须分开，「事实何时为真」与「系统何时知道」是不同的问题：
+  //
+  // | 字段 | 回答 | 例 |
+  // |---|---|---|
+  // | `valid_from` | 这条事实从什么时候开始为真 | 2026-01 起构建改用 pnpm |
+  // | `valid_until` | 到什么时候不再为真（`null` = 仍然有效） | 2026-09 又改回 npm |
+  // | `believed_at` | **我们**什么时候知道它 | 2026-10-27 记下来的 |
+  //
+  // 混在一起的代价：一条 2020 年的事实今天才记下来，用 `created_at` 当
+  // "有效期起点"会说"它 2026 年才成立"——那是错的。
+  const validFrom = normalizeIsoDate(request.valid_from, 'valid_from')
+  const validUntil = normalizeIsoDate(request.valid_until, 'valid_until')
+  if (validFrom !== undefined && validUntil !== undefined && validUntil < validFrom) {
+    throw new TypeError(
+      `write request.valid_until (${validUntil}) must not be earlier than valid_from (${validFrom})`
+    )
+  }
+
+  // 先把两个时间字段从原请求里**摘掉**，再按规范化结果放回。
+  //
+  // 为什么不能直接 `...request` 了事：那会把 `valid_from: ''` 这种"看似声明
+  // 实则未声明"的原值带出去，于是记录里出现空串 —— 而空串在日期比较里
+  // 比任何日期都小，`valid_from <= asOf` 会永远为真。
+  // 这类"清不掉的原值"是最难查的一类 bug：字段在、值看着无害、语义全错。
+  const { valid_from: _rawFrom, valid_until: _rawUntil, ...rest } = /** @type {any} */ (request)
+
   return {
-    ...request,
+    ...rest,
     body,
     kind: request.kind,
     facets,
     scope,
     scope_key: scopeKey,
     ...(confidence === undefined ? {} : { confidence }),
+    ...(validFrom === undefined ? {} : { valid_from: validFrom }),
+    ...(validUntil === undefined ? {} : { valid_until: validUntil }),
     tags: normalizeFacets(request.tags),
   }
 }
@@ -449,4 +479,30 @@ export function clamp01(value, label = 'value') {
   if (n < 0) return 0
   if (n > 1) return 1
   return n
+}
+
+/**
+ * 规范化一个 ISO 日期（U-P2-08）。
+ *
+ * 接受 `YYYY-MM-DD` 与完整 ISO 时间戳两种写法，统一成**原样字符串**
+ * （不做时区换算——那会把"某天"变成"某时刻"，语义变强了）。
+ *
+ * @param {unknown} value
+ * @param {string} field 字段名（进错误信息）。
+ * @returns {string | undefined}
+ */
+export function normalizeIsoDate(value, field) {
+  if (value === undefined || value === null) return undefined
+  if (typeof value !== 'string') {
+    throw new TypeError(`write request.${field} must be an ISO date string or undefined; got ${typeof value}`)
+  }
+  const trimmed = value.trim()
+  if (trimmed.length === 0) return undefined
+  // 只做形状校验，不做语义校验（闰秒、月末这些留给调用方）。
+  if (!/^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?$/.test(trimmed)) {
+    throw new TypeError(
+      `write request.${field} must look like YYYY-MM-DD or an ISO timestamp; got ${JSON.stringify(trimmed)}`
+    )
+  }
+  return trimmed
 }

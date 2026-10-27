@@ -229,6 +229,14 @@ export function buildTools(service, options) {
           tags: STRING_ARRAY('Free-form tags (not used for classification)'),
           pin: BOOLEAN('Always include this memory in the stable segment'),
           sensitive: BOOLEAN('Never auto-inject; explicit read only'),
+          valid_from: STRING(
+            'When the FACT became true (YYYY-MM-DD or an ISO timestamp). This is about the world, not about ' +
+              'when we learned it: a 2020 fact recorded today should say valid_from: 2020-01-01.',
+          ),
+          valid_until: STRING(
+            'When the FACT stopped being true (same formats). Omit while it is still true — an omitted ' +
+              'valid_until means "not declared", not "forever".',
+          ),
           session: SESSION,
         },
         required: ['content', 'kind'],
@@ -245,6 +253,11 @@ export function buildTools(service, options) {
             ...(optionalStringArray(args, 'tags') === undefined ? {} : { tags: optionalStringArray(args, 'tags') }),
             ...(optionalBoolean(args, 'pin') === undefined ? {} : { pin: optionalBoolean(args, 'pin') }),
             ...(optionalBoolean(args, 'sensitive') === undefined ? {} : { sensitive: optionalBoolean(args, 'sensitive') }),
+            // 时间维度（U-P2-08）：传下去由 core 校验与持久化。
+            // 这里**不做**格式检查 —— 单一权威在 `normalizeWriteRequest`，
+            // 两处各验一遍只会让两边慢慢分叉。
+            ...(optionalString(args, 'valid_from') === undefined ? {} : { valid_from: optionalString(args, 'valid_from') }),
+            ...(optionalString(args, 'valid_until') === undefined ? {} : { valid_until: optionalString(args, 'valid_until') }),
             scope: session === undefined ? 'global' : 'session',
             ...(session === undefined ? { scope_key: '' } : { scope_key: session }),
           },
