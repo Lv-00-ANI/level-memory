@@ -167,12 +167,17 @@ dsh plugin remove @level0000x/dsh-level-memory
 ```yaml
 injection:
   slot:
-    maxTokensTotal: 2048        # 注入槽总预算
+    maxTokensTotal: 2048        # 注入槽总预算（与宿主同密度：约 4 字符/token）
+                                # 注意：v0.2.0 起口径变过，中文场景同等数字
+                                # 如今装进的内容约是改前的 2.6 倍。见 docs/配置参考.md
     maxInjectionsPerTurn: 3     # 每轮最多注入几条
     minValueThreshold: 0.45     # 价值硬门槛：低于它的候选绝不进槽
 
 recall:
-  timeoutMs: 3000               # 前台召回硬截止（只能缩短）
+  timeoutMs: 3000               # 前台召回的等待截止（**建议性**：见下）
+                                # 它只能让"等待方"放弃，拦不住已经在跑的
+                                # 同步 sqlite 查询。真的越界了 memory_stats
+                                # 会报 degraded —— 不谎称硬截止
   k: 8                          # 单次召回条数
 
 observer:
