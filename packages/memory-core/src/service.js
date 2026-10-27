@@ -1,4 +1,4 @@
-/**
+﻿/**
  * 服务层 —— 唯一编排点。
  *
  * ## 为什么要有这一层
@@ -31,7 +31,7 @@
 
 import { createHash } from 'node:crypto'
 
-import { ERR, EXTRACTION_CODES, MemoryError } from './contract/errors.js'
+import { ERR, EXTRACTION_CODES, GATE_CODES, MemoryError } from './contract/errors.js'
 import { normalizeFacets, normalizeWriteRequest } from './contract/types.js'
 import { MemoryStore } from './content/store.js'
 import { evaluateWrite, gateAuditRecord } from './gate/write.js'
@@ -168,6 +168,32 @@ ull = 构建失败（已降级）。
 
     // ── ② 判重（供闸门决定 MERGE）与观察期查询 ──
     const contentHash = hashContent(normalized)
+
+    // ── ②b 显式更新：调用方指定了 id，就走"同一 id 的新版本" ──
+    //
+    // 内容寻址让"同样内容"自然落到同一行；但**更新**会改变内容，
+    // 按内容派生会得到新 id，于是"改一条记忆"变成"多一条记忆"。
+    // 显式指定 id 时绕开派生，版本 +1，旧版本文件保留。
+    if (typeof request.memory_id === 'string' && request.memory_id.length > 0) {
+      const target = this.#findById(request.memory_id)
+      if (target === undefined) {
+        throw new MemoryError(ERR.NOT_FOUND, `no memory with id ${request.memory_id}`, { memory_id: request.memory_id })
+      }
+      const next = this.#nextVersion(target, normalized, contentHash, context.turn ?? 0)
+      this.#persist(next, {
+        turn: context.turn ?? 0,
+        session: context.session,
+        eventType: 'memory.update',
+      })
+      this.classifier = undefined
+      return {
+        decision: { action: 'accept', reason: 'explicit update of an existing memory', code: GATE_CODES.ACCEPTED },
+        memory_id: String(next.memory_id),
+        version: Number(next.version),
+        record: next,
+      }
+    }
+
     const existing = this.#findByContentHash(contentHash, normalized)
     // 观察期查询用的 id 必须与 `upsertCandidate` 内部**同一个派生函数**，
     // 否则 DEFER 永远查不到、永远转不了正（观察期变成只进不出的漏斗）。
@@ -392,10 +418,23 @@ ull = 构建失败（已降级）。
   }
 
   /**
+   * 公开的分类引擎入口（`memory_lattice` 工具与 doctor 需要）。
+   *
+   * 为什么要是公开的：概念格是**用户可见的能力**（"有哪些概念、某概念下
+   * 有哪些记忆"）。把它藏在私有方法里，前端就只能自己重建一遍格，
+   * 那是同一语义的第二个实现——迟早分叉。
+   *
+   * @returns {import('./classify/engine.js').ClassificationEngine | null}
+   */
+  classifierEngine() {
+    this.open()
+    return this.#classifier()
+  }
+
+  /**
    * 取分类引擎（惰性构建，索引变更后失效）。
    *
    * @returns {import('./classify/engine.js').ClassificationEngine | null}
-   * @private
    */
   #classifier() {
     if (this.classifier !== undefined) return this.classifier
@@ -534,6 +573,23 @@ ull = 构建失败（已降级）。
   // ══════════════════════════════════════════════════════════════
 
   /**
+   * 按 id 找既有记录（显式更新用）。
+   *
+   * 与 `#findByContentHash` 的区别：后者是"按内容判重"，前者是
+   * "调用方明确说要改哪一条"。更新必须走后者，否则改内容就丢了 id。
+   *
+   * @param {string} memoryId
+   * @returns {Record<string, unknown> | undefined}
+   */
+  #findById(memoryId) {
+    const row = this.index.get(memoryId)
+    if (row === undefined) return undefined
+    const loaded = this.store.read(memoryId)
+    if (loaded === undefined) return undefined
+    return { ...loaded.frontmatter, body: loaded.body, ...row }
+  }
+
+  /**
    * 按内容哈希找既有记录。
    *
    * 只在**同一作用域**内比较：不同会话里的同样内容应当各记各的。
@@ -565,7 +621,13 @@ ull = 构建失败（已降级）。
   #newRecord(request, contentHash, turn) {
     const facets = normalizeFacets(request.facets)
     return {
-      memory_id: memoryIdFromContent(contentHash),
+      // 更新场景下复用调用方指定的 id；否则按内容派生。
+      //
+      // 为什么需要这个：内容寻址让"同样的内容"自然落到同一行，但**更新**
+      // 会改变内容，于是按内容派生就会得到一个**新 id**——那会把"修改一条
+      // 记忆"变成"新增一条记忆"，旧的那条还留着，两条并存。
+      // 显式指定 id 时，更新走 `#nextVersion`（同一 id、版本 +1）。
+      memory_id: request.memory_id ?? memoryIdFromContent(contentHash),
       version: 1,
       content_hash: contentHash,
       kind: request.kind,
