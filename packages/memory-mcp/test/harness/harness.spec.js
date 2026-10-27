@@ -385,11 +385,14 @@ describe('runDoctor：七项检查，skip 与 fail 必须分开', () => {
   /** 造一个已安装的目标文件。 */
   function installedTarget() {
     const target = join(dir, 'cordis.patch.yml')
+    // 入口必须指向**真实存在**的文件：doctor 的 entry-file 检查会验证它。
+    const entry = join(dir, 'server.js')
+    writeFileSync(entry, '// entry\n', 'utf8')
     install({
       targetPath: target,
       patchContent: emitCordisPatch({
         profile: DSH_PROFILE,
-        serverEntry: 'server.js',
+        serverEntry: entry,
         nodeBinary: 'node.exe',
         home: 'data',
       }).content,
@@ -483,11 +486,11 @@ describe('runDoctor：七项检查，skip 与 fail 必须分开', () => {
     assert.equal(result.checks.find((item) => item.name === 'dump-config')?.status, 'skip')
   })
 
-  test('七项检查都在', async () => {
+  test('八项检查都在', async () => {
     const target = installedTarget()
     const result = await runDoctor({ profile: DSH_PROFILE, targetPath: target })
     const names = result.checks.map((item) => item.name).sort()
-    assert.deepEqual(names, ['degraded', 'dump-config', 'file-parse', 'manifest', 'mcp-handshake', 'profile', 'target'])
+    assert.deepEqual(names, ['degraded', 'dump-config', 'entry-file', 'file-parse', 'manifest', 'mcp-handshake', 'profile', 'target'])
   })
 })
 
@@ -507,5 +510,52 @@ describe('进程内握手与真实 server 组合', () => {
     const result = await inProcessHandshake(server)
     assert.deepEqual(result.tools, ['memory_search'])
     assert.ok(typeof result.protocolVersion === 'string')
+  })
+})
+
+describe('entry-file：装了一个指向不存在文件的服务，必须被发现', () => {
+  test('入口不存在时 fail', async () => {
+    const target = join(dir, 'cordis.patch.yml')
+    install({
+      targetPath: target,
+      patchContent: emitCordisPatch({
+        profile: DSH_PROFILE,
+        serverEntry: join(dir, 'does-not-exist.js'),
+        nodeBinary: 'node.exe',
+        home: 'data',
+      }).content,
+    })
+    const result = await runDoctor({ profile: DSH_PROFILE, targetPath: target })
+    const entry = result.checks.find((item) => item.name === 'entry-file')
+    assert.equal(entry?.status, 'fail')
+    assert.equal(result.ok, false)
+  })
+
+  test('入口存在时 pass', async () => {
+    const target = join(dir, 'cordis.patch.yml')
+    const entry = join(dir, 'real.js')
+    writeFileSync(entry, '// x\n', 'utf8')
+    install({
+      targetPath: target,
+      patchContent: emitCordisPatch({
+        profile: DSH_PROFILE,
+        serverEntry: entry,
+        nodeBinary: 'node.exe',
+        home: 'data',
+      }).content,
+    })
+    const result = await runDoctor({ profile: DSH_PROFILE, targetPath: target })
+    assert.equal(result.checks.find((item) => item.name === 'entry-file')?.status, 'pass')
+  })
+
+  test('extractServerEntry 解析带单引号的路径', async () => {
+    const { extractServerEntry } = await import('../../src/harness/doctor.js')
+    const text = ['config:', '  args:', "    - 'C:\\a b\\server.js'", '    env:'].join('\n')
+    assert.equal(extractServerEntry(text), 'C:\\a b\\server.js')
+  })
+
+  test('extractServerEntry 对没有 args 的文本返回 undefined（不抛错）', async () => {
+    const { extractServerEntry } = await import('../../src/harness/doctor.js')
+    assert.equal(extractServerEntry('config:\n  other: 1\n'), undefined)
   })
 })

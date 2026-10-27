@@ -693,6 +693,83 @@ P1 的验收判据是"召回不低于 75%"。**没有可复跑的基线，这个
 
 ---
 
+## 13.6 P2 实施登记（2026-10-27）
+
+P2 完成：MCP 前端可独立分发、可装进 DSH、可自检。
+
+### 13.6.1 交付物
+
+| 模块 | 文件 | 职责 |
+|---|---|---|
+| `server/jsonrpc.js` | 协议层 | JSON-RPC 2.0 / stdio 分帧 / 版本协商 / 错误边界 |
+| `server/tools.js` | 工具表 | 10 个模型可见工具（冻结） |
+| `server/instructions.js` | P 段 | `initialize.instructions` + 3 个只读资源 |
+| `server/index.js` | 装配 | core + 工具 + 协议 → 服务 |
+| `harness/profile.js` | 声明 | DSH 的发现/传输/通道/命名规则 |
+| `harness/emit.js` | 编译 | profile → `cordis.patch.yml` + manifest |
+| `harness/install.js` | 安装 | 合并/幂等/可回滚 |
+| `harness/doctor.js` | 自检 | 七项检查，skip 与 fail 分离 |
+| `bin/server.js` | 入口 | stdio MCP 服务 |
+| `bin/cli.js` | 维护 | adapt / doctor / uninstall / info |
+
+### 13.6.2 三条协议约束（都有测试钉住）
+
+1. **stdout 只走协议消息**，诊断一律 stderr。stdout 上多一行非 JSON，
+   客户端解析失败、整个连接报废——这是 MCP 服务最常见的翻车点。
+2. **业务错误是 `isError: true` 的工具结果**，不是 JSON-RPC 错误。
+   前者模型能读（"记忆不存在"是有用信息），后者只能让客户端报错。
+3. **工具表构造时冻结**（ADR-04）。动态增删会让 prompt 前缀从第一个变化的
+   schema token 起失效。
+
+### 13.6.3 安装的三条安全约束
+
+| 约束 | 实现 | 验证 |
+|---|---|---|
+| 合并而非覆盖 | 只追加带标记的托管块 | 用户条目在安装/卸载后均保留 |
+| 幂等 | 先剥离旧块再追加 | 装 3 次仍只有 1 个块（实测） |
+| 可回滚 | 只移除托管块 | 目标是纯托管内容时整个删除 |
+
+### 13.6.4 端到端验证（临时 DSH home）
+
+| 步骤 | 结果 |
+|---|---|
+| `adapt`（dry-run） | 不写任何文件 ✅ |
+| `adapt --apply` | 产物正确：入口 `bin/server.js`、`MEMORY_HOME`、超时 ✅ |
+| 重复 apply ×3 | 托管块数量 = 1 ✅ |
+| `doctor` | **pass 6 / fail 0 / skip 2** ✅ |
+| `mcp-handshake` | 真的拿到 10 个工具 ✅ |
+| `uninstall --apply` | 文件被清理 ✅ |
+
+两个 skip 是**诚实的**：
+- `file-parse`：零依赖构建没有 YAML 解析器，不引依赖就测不了；
+- `dump-config`：需要外部 `dsh` 可执行文件，本机没有。
+
+### 13.6.5 本轮修掉的四个缺陷
+
+1. **入口路径少一层目录**。`adapt` 生成的 `args[0]` 指向
+   `packages/memory-mcp/server.js`（不存在），正确是 `bin/server.js`。
+   注意 doctor 的 `target` 项**照样 pass**（它只查块在不在）——
+   这个盲区促成了第 4 条。
+2. **注释行按前缀过滤会漏行**。产物注释含长破折号 `—`，不同终端编码处理
+   不同。改成"跳过开头连续的注释行"，不依赖具体字符。
+3. **doctor 不认自己的 manifest**。adapt 写了 manifest，doctor 却报
+   "no manifest recorded"（CLI 没传路径），会误导用户以为安装不完整。
+4. **doctor 缺"入口文件存在性"检查**（新增 `entry-file`，第 8 项）。
+   这是缺陷 1 直接暴露的盲区：**装了一个指向不存在文件的服务，
+   doctor 说没问题**。补上后，测试夹具里一个不存在的 `server.js`
+   立刻被判 fail —— 那正好证明检查有效。
+
+### 13.6.6 P2/P3 遗留
+
+| 项 | 状态 | 说明 |
+|---|---|---|
+| hook 通道（`UserPromptSubmit`） | ⏳ | profile 里声明了 `hookContext: true`，但尚未生成 hook 产物 |
+| `streamable-http` | ⏳ | profile 声明支持，只实现了 stdio |
+| 多 harness profile | ⏳ | 只有 dsh；结构已按多 harness 设计 |
+| 向量通道（`vector`） | ⏳ | 语义召回的最终方案，别名表只是缓解 |
+
+---
+
 ## 14. 待你拍板
 
 | # | 问题 | 我的建议 | 若你不同意的代价 |

@@ -1,4 +1,4 @@
-/**
+﻿/**
  * doctor —— 安装后的自检：逐项验证"装上去是不是真的能用"。
  *
  * ## 为什么需要 doctor
@@ -85,6 +85,31 @@ export async function runDoctor(options) {
         ? check('target', 'pass', `managed block present in ${options.targetPath} (${fingerprint.bytes} bytes)`)
         : check('target', 'fail', `target file exists but has no managed block: ${options.targetPath}`),
     )
+  }
+
+  // ── 2b. entry-file ──
+  //
+  // 从目标文件里解析出 `args[0]`，验证它**真实存在**。
+  //
+  // 这一项是补上的：早期 adapt 生成的入口路径少了一层目录
+  // （`packages/memory-mcp/server.js` 而不是 `bin/server.js`），
+  // 而 `target` 项只查"托管块在不在"、照样 pass —— 于是
+  // **装了一个指向不存在文件的服务，doctor 说没问题**。
+  // 这正是本项目要防范的失败模式，必须有一条检查专门盯它。
+  if (fingerprint.exists) {
+    const text = readFileSync(options.targetPath, 'utf8')
+    const entryPath = extractServerEntry(text)
+    if (entryPath === undefined) {
+      checks.push(check('entry-file', 'fail', 'cannot find the server entry path in the generated block'))
+    } else {
+      checks.push(
+        existsSync(entryPath)
+          ? check('entry-file', 'pass', `server entry exists: ${entryPath}`)
+          : check('entry-file', 'fail', `the configured server entry does not exist: ${entryPath}`),
+      )
+    }
+  } else {
+    checks.push(check('entry-file', 'skip', 'nothing to check: the target file does not exist'))
   }
 
   // ── 3. manifest ──
@@ -220,4 +245,35 @@ export function checkToolNames(profile, toolNames) {
     }
   }
   return { ok: problems.length === 0, problems }
+}
+
+/**
+ * 从生成的 patch 文本里取出服务入口脚本路径（`args:` 列表的第一项）。
+ *
+ * 不解析完整 YAML：只要找 `args:` 之后第一个以 `- ` 开头的行，
+ * 去掉可能的单引号即可。**容错**：形状不对时返回 `undefined`，
+ * 由调用方记为 fail（而不是抛错——doctor 永远不该因为自己解析不出来就崩）。
+ *
+ * @param {string} text
+ * @returns {string | undefined}
+ */
+export function extractServerEntry(text) {
+  const lines = text.split('\n')
+  const argsAt = lines.findIndex((line) => /^\s*args:\s*$/.test(line))
+  if (argsAt < 0) return undefined
+  for (let i = argsAt + 1; i < lines.length; i += 1) {
+    const line = lines[i]
+    const item = /^\s*-\s+(.*)$/.exec(line)
+    if (item === null) {
+      // 列表结束。
+      return undefined
+    }
+    let value = item[1].trim()
+    // 去掉单引号（YAML 单引号串用 '' 表示一个引号）。
+    if (value.startsWith("'") && value.endsWith("'")) {
+      value = value.slice(1, -1).replace(/''/g, "'")
+    }
+    return value.length > 0 ? value : undefined
+  }
+  return undefined
 }
