@@ -1877,6 +1877,10 @@ export class MemoryFacade {
         windowBudget: /** @type {any} */ (this.config.current.injection ?? {}).s1?.maxTokens ?? 2048,
         estimatedRemainingTurns: 10,
         tokenPerNode: 200,
+        // 同轮哨兵（P1-5 / U-FIX-02）：一个 turn 只尝试一次重排。
+        // 同一轮里重试的输入完全相同（surface、预算、余量都没变），
+        // 结论必然一样 —— 重试只会再写一串 detail 把真实原因埋掉。
+        turn: this.turn,
       })
       if (result.proceeded) {
         this.auditor?.append('surface-rebalance', { turn: this.turn, reason: result.reason })

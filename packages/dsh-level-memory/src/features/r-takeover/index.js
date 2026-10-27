@@ -85,22 +85,36 @@ export const MAX_SCAN_NODES = 400
 /**
  * 按工具往返把节点切成 span。
  *
- * @unimplemented(U-FIX-01) 批切分从 node 0 起算（`startIndex = 0`），
- * 于是首个 span 的 `startSeq` 就是 node 0，会触发宿主
- * `assertSystemHeadRewrite` 抛错。该 feature **默认关闭**故未触发，
- * 一启用即中招。修法：显式跳过 node 0，或断言 `startSeq !== nodes[0].seq`。
+ * ## 绝不让批从 system head 起算
  *
- * @unimplemented(U-FIX-02) 无同轮触发哨兵：同一 turn 内会反复尝试
- * 必然失败的操作，写一堆 detail 把真实原因埋掉。修法：加 turn 号哨兵，
- * 同一 turn 只尝试一次。
+ * 宿主对 surface 的头部有硬性保护：任何覆盖到 system message 的重写都会被
+ * `assertSystemHeadRewrite` 拒绝（它会抛错，而我们的 `performRebalance` 会把
+ * 它收成一次失败尝试）。
  *
- * 两条都记在 docs/未完成清单.md §六。
+ * 早先这里从 `startIndex = 0` 起算，于是当 surface 短于 `MAX_SCAN_NODES` 时
+ * 首个 span 的 `startSeq` 就是 head —— 一启用就必然失败，且失败原因被写进
+ * 一串 detail 里，看不出是"我们自己的切法非法"。
+ *
+ * 修法：起步时跳过**开头的** system message。尾部的 system message（运行时
+ * 上下文等）仍可作边界，因为宿主只保护头部那一条。
  */
 export function splitByToolRoundTrip(nodes) {
   /** @type {BatchSpan[]} */
   const spans = []
   let pending = 0
+  // 跳过开头的 system message —— 那是 surface head，宿主禁止重写它。
+  // 只在**开头**跳过：中途出现的 system message（运行时上下文注入）
+  // 是合法边界，宿主只保护头部那一条。
   let startIndex = 0
+  while (startIndex < nodes.length && nodes[startIndex].type === 'system/message') startIndex += 1
+  /**
+   * 第一个**可用**的下标（跳过开头 system message 之后）。
+   *
+   * 为什么需要它：下面的 user/message | system/message | developer/message`n   * 分支会把 startIndex 重置到 index。当 index 是开头的 system message 时，
+   * 那个重置会把游标**推回头部**，抵消掉上面的跳过 —— 第一版就是这么漏的，
+   * 是末尾的断言把它抓出来的。
+   */
+  const firstUsableIndex = startIndex
 
   for (let index = 0; index < nodes.length; index += 1) {
     const node = nodes[index]
@@ -140,7 +154,8 @@ export function splitByToolRoundTrip(nodes) {
             endIndex: index - 1,
           })
         }
-        startIndex = index
+        // 不要退回到开头的 system message（见 firstUsableIndex 的说明）。
+        startIndex = Math.max(index, firstUsableIndex)
       }
     }
   }
@@ -158,6 +173,21 @@ export function splitByToolRoundTrip(nodes) {
       endIndex: nodes.length - 1,
     })
   }
+  // 最后一道防线：任何以 head 为起点的 span 都是非法的。
+  //
+  // 与其把它交给 `compactRegion` 让宿主抛错（错误信息与我们这里的因果
+  // 关系很远，排查时代价高），不如在这里直接把"我们算错了"喊出来。
+  const head = nodes[0]
+  if (head !== undefined && head.type === 'system/message') {
+    const illegal = spans.find((span) => span.startSeq === head.seq)
+    if (illegal !== undefined) {
+      throw new Error(
+        `rTakeover computed a batch starting at the system head (seq ${String(head.seq)}); ` +
+          "the host would reject this rewrite — this is a bug in splitByToolRoundTrip, not a host problem",
+      )
+    }
+  }
+
   return spans
 }
 
@@ -312,6 +342,18 @@ export class TakeoverState {
 let active = null
 
 /**
+ * 上一次尝试重排的轮号（同轮哨兵，U-FIX-02）。
+ *
+ * 为什么需要：同一 turn 内一次重排失败后，调用方可能在同一个 step 里
+ * 再问一次。此时 surface 没变、预算没变、结论必然相同 —— 重试只会再写
+ * 一串 detail，把真正的原因埋掉，并让 `unprofitableStreak` 虚增。
+ *
+ * 所以一个 turn 只尝试一次。`null` 表示还没试过（或刚重置）。
+ */
+/** @type {number | null} */
+let lastAttemptTurn = null
+
+/**
  * 取当前激活的 takeover 状态。
  * @returns {TakeoverState | null}
  */
@@ -385,6 +427,7 @@ export async function activate(ctx, cfg) {
 /** 释放（幂等）。 */
 export async function deactivate() {
   active = null
+  lastAttemptTurn = null
 }
 
 /**
@@ -398,11 +441,25 @@ export async function deactivate() {
  * @param {number} input.windowBudget R 窗口预算（token）。
  * @param {number} input.estimatedRemainingTurns
  * @param {number} input.tokenPerNode 每个节点的平均 token 估计。
+ * @param {number} [input.turn] 当前轮号。给了就启用同轮哨兵（一个 turn 只试一次）。
  * @returns {Promise<{ proceeded: boolean, reason: string }>}
  */
 export async function tryRebalance(input) {
   const state = active
   if (state === null || state.unconsumable === true) return { proceeded: false, reason: 'rTakeover is not active' }
+
+  // 同轮哨兵（U-FIX-02）：一个 turn 只尝试一次。
+  //
+  // 输入里没有 turn 时不做限制（测试与手工调用仍可反复试），
+  // 但真实调用链一定会带 turn —— 那是唯一能判断"这是不是同一轮"的依据。
+  const turn = typeof input.turn === 'number' ? input.turn : null
+  if (turn !== null && lastAttemptTurn === turn) {
+    return {
+      proceeded: false,
+      reason: `already attempted a rebalance this turn (turn ${turn}); the surface and budget cannot have changed since then`,
+    }
+  }
+  if (turn !== null) lastAttemptTurn = turn
   if (state.unprofitableStreak >= 3) {
     return { proceeded: false, reason: 'stopped after 3 unprofitable attempts; see the audit log' }
   }

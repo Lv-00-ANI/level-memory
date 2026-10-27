@@ -930,12 +930,59 @@ P3 之后用户追加了一轮结构性改动，独立成篇：
 | P1-2 | 超时诚实（报 `degraded`，不谎称硬截止） | ✅ **已实施**（见 §15.7） |
 | P1-3 | 并发写校验（`VERSION_CONFLICT`） | ✅ **已实施**（见 §15.8） |
 | P1-4 | `memory_get` 体积上限（4KB + `truncated` + `offset`） | ✅ **已实施**（见 §15.9） |
-| P1-5 | `rTakeover` 两个缺陷 | 待实施（feature 默认关闭，潜伏） |
+| P1-5 | `rTakeover` 两个缺陷 | ✅ **已实施**（见 §15.10） |
 | P1-6 | `scope_key` HMAC 别名 | 待实施 |
 | P1-7 | `interpolate: false` 封口测试 | 待实施 |
 | P2 | 见 `U-P2-01` ~ `U-P2-10` | 待实施 |
 
 逐项明细与触发条件见 [docs/未完成清单.md](../docs/未完成清单.md)。
+
+### 15.10 P1-5 实施登记：rTakeover 的两个潜伏缺陷
+
+这个 feature **默认关闭**，所以两个缺陷从未被触发过。但"没坏"不等于"没缺陷"——
+它们只是还没被人打开。
+
+**缺陷一：批从 system head 起算**
+
+宿主对 surface 头部有硬保护：任何覆盖 system message 的重写都会被
+`assertSystemHeadRewrite` 拒绝。而 `splitByToolRoundTrip` 从 `startIndex = 0`
+起算，于是当 surface 短于 `MAX_SCAN_NODES` 时首个 span 的 `startSeq` 就是 head
+—— **一启用就必然失败**，且失败原因被写进一串 detail 里，看不出是"我们自己的
+切法非法"。
+
+修法有两层：
+
+1. 起步时跳过**开头的** system message
+2. 加 `firstUsableIndex` 防止 `startIndex` 被重置回头部
+
+第 2 层是**测试逼出来的**：第一版只做了第 1 层，结果 `user/message |
+system/message | developer/message` 那个分支会把 `startIndex` 重置到 `index`，
+而 index 可能就是开头的 system message —— 跳过被抵销了。末尾的断言当场
+把它抓了出来。
+
+3. 最后一道防线：末尾检查是否有 span 以 head 起算，有就**我们自己抛错**。
+   与其交给宿主抛（错误信息与我们的因果链很远），不如在这里直接喊
+   "这是 `splitByToolRoundTrip` 的 bug，不是宿主的问题"。
+
+中途出现的 system message（运行时上下文注入）仍是**合法边界**——
+宿主只保护头部那一条。
+
+**缺陷二：同轮无哨兵**
+
+同一 turn 内一次重排失败后，调用方可能在同一个 step 里再问一次。此时
+surface 没变、预算没变、结论必然相同 —— 重试只会再写一串 detail 把真实原因
+埋掉，并让 `unprofitableStreak` 虚增（那会让断路器提前打开）。
+
+修法：`tryRebalance` 收 `turn`，同轮第二次直接返回
+`already attempted a rebalance this turn`。`deactivate()` 重置哨兵。
+
+三个边角：
+
+- 不给 `turn` 时不启用哨兵（测试与手工调用仍可反复试）
+- 哨兵在"激活检查"**之后**：未激活时仍报"未激活"，不谎称"已尝试"
+- façade 的调用点已补传 `turn: this.turn`
+
+**测试**：`test/features/takeover-fixes.spec.js`（11 项）。
 
 ### 15.9 P1-4 实施登记：读一条记忆的体积上限
 
