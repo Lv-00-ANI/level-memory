@@ -1,4 +1,4 @@
-﻿/**
+/**
  * 核心算法层聚合导出。
  *
  * 本层**只依赖 `contracts/` 与 Node 内置模块**，不 import 任何
@@ -30,7 +30,17 @@ export {
   VALUE_EVIDENCE,
   DEFAULT_VALUE_CONFIG,
 } from './value.js'
-export { resolveBudget, candidateComparator, estimateTokens, truncateToTokens } from './budget.js'
+export { resolveBudget, candidateComparator, estimateTokens, estimateTokensUpperBound, truncateToTokens } from './budget.js'
+export {
+  TOKEN_ESTIMATE_MODES,
+  HOST_CHARS_PER_TOKEN,
+  createTokenEstimator,
+  estimateConservative,
+  estimateHostContent,
+  estimateWithMeter,
+  getTokenEstimator,
+  setTokenEstimator,
+} from './token-meter.js'
 export {
   WriteDecision,
   MIN_BODY_CHARS,

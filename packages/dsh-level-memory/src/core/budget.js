@@ -37,6 +37,10 @@
 
 import { InjectionDecision } from './slot.js'
 import { byNumberFieldDesc, byStringField, lexicographic, stableSort } from './order.js'
+import {
+  estimateConservative,
+  estimateTokens as estimateTokensCurrent,
+} from './token-meter.js'
 
 /**
  * 一条注入候选。
@@ -104,35 +108,54 @@ export function candidateComparator() {
 }
 
 /**
- * 用 UTF-8 字节数做**保守** token 估计。
+ * Token 估计 —— **委托给 `core/token-meter.js` 的三档口径**。
  *
- * 为什么不精确分词：本插件默认零依赖，不引入 tokenizer。而**低估 token 数
- * 会导致超出上下文**，这是硬失败；**高估只会浪费一点预算**，是可接受的。
- * 因此取保守上界：
- *   - 纯 ASCII：约 4 字符/token，取 `ceil(bytes/4)` 会低估，故用 `ceil(bytes/3)`
- *   - CJK：约 1–1.5 字符/token，UTF-8 下每字符 3 字节，`bytes/3` 恰好≈字数
+ * ## 这里原来是什么（以及为什么改了）
  *
- * 综合取 `ceil(bytes / 3)` 并对结果至少为 1。这是**上界估计**，会略微高估
- * ASCII 文本，但绝不低估。
+ * 原来是硬编码的 `ceil(UTF-8 字节 / 3)`，理由写得很清楚：「上界估计，
+ * 绝不低估，避免超窗；高估只会浪费一点预算」。
  *
- * 当 DSH 的 `ctx.tokenMeter` 可用时，调用方应传入实测值覆盖本函数。
+ * 但那句话的**后半段是错的**：高估不是"浪费一点"，而是**浪费 2.6 倍**。
+ * 实测中文场景下本口径是宿主的 2.60×，于是 `maxTokensTotal: 2048`
+ * 实际只用了设计意图的 38%（名义"占 32k 上下文的 6%"，真实 2.3%）。
  *
- * @unimplemented(U-PROM-01) 这句是**承诺但没兑现**：全仓库搜 `tokenMeter`
- * 只命中这一行注释，从未真正接过。见 `docs/未完成清单.md`。
+ * 根因是把两件事混成一件：
  *
- * 另注：本函数的密度（`ceil(字节/3)`）与宿主 `dsh-token-meter`（`ceil(字符/4)`）
- * 是**不同口径**。实测中文偏差 **2.60×**——2048 名义预算在中文场景只相当于
- * 宿主 785 token（38%）。裁决是**分三档**：有 tokenMeter 就用它；超窗检查
- * 保留保守口径（低估会超窗，是硬失败）；分配预算可对齐宿主（这里一致比
- * 绝对准确重要）。详见 `docs/未完成清单.md` §四。
+ * | 用途 | 高估的后果 | 该用什么 |
+ * |---|---|---|
+ * | 超窗检查 | **安全**（保守是对的） | 上界 |
+ * | 分配注入预算 | **浪费**（少注入 2.6 倍） | 与宿主同密度 |
+ *
+ * 本项目的 token 数几乎全部用于**分配预算**（超窗由宿主在拼 prompt 时自己算），
+ * 所以默认走宿主密度。
+ *
+ * ## 三档在哪
+ *
+ * `createTokenEstimator()` 决定当前档位：
+ * - 宿主 `ctx.tokenMeter` 可用 → 用它（唯一权威）
+ * - 不可用 → 默认 `host` 密度（`ceil(字符/4)`，与宿主数字可比）
+ * - 需要上界时显式用 `estimateTokensUpperBound()`
+ *
+ * `facade.js` 在装配时调用 `setTokenEstimator()`，所以这里的函数会自动
+ * 跟着当前档位走——调用点不用改。
  *
  * @param {string} text
  * @returns {number}
  */
 export function estimateTokens(text) {
-  if (typeof text !== 'string' || text.length === 0) return 1
-  const bytes = Buffer.byteLength(text, 'utf8')
-  return Math.max(1, Math.ceil(bytes / 3))
+  return estimateTokensCurrent(text)
+}
+
+/**
+ * **上界**估计：不管当前档位，一律用保守密度。
+ *
+ * 只在"低估会导致硬失败"的地方用。普通预算分配用 `estimateTokens()`。
+ *
+ * @param {string} text
+ * @returns {number}
+ */
+export function estimateTokensUpperBound(text) {
+  return estimateConservative(text)
 }
 
 /**

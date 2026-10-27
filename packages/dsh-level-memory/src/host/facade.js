@@ -1,4 +1,4 @@
-﻿/**
+/**
  * 记忆服务门面 —— 把 config / backend / 观测 / 审计串成一个可用的对象。
  *
  * 本文件**不接触任何 `@deepseek-ai/*` 运行时包**，只是一层组合。真正的宿主
@@ -24,6 +24,7 @@ import * as llmFeature from '../features/llm-extraction/index.js'
 import * as pinFeature from '../features/p-pin/index.js'
 import * as takeoverFeature from '../features/r-takeover/index.js'
 import { DEFAULT_DEFER_TTL_TURNS } from '../core/write-gate.js'
+import { createTokenEstimator, getTokenEstimator, setTokenEstimator } from '../core/token-meter.js'
 import { runInjection, slotSummary } from './injection.js'
 import { BackfillScheduler } from './backfill.js'
 import {
@@ -69,6 +70,19 @@ export class MemoryFacade {
     this.env = options.env ?? ((name) => process.env[name])
     /** @type {ConfigManager} */
     this.config = new ConfigManager({ dataDir: options.dataDir, configPath: options.configPath })
+    /**
+     * Token 计量档位（P1-1）。
+     *
+     * 默认取**当前生效**的估计器（没有宿主 meter 时就是同密度 `host` 档）。
+     * `apply()` 会调 `attachTokenMeter()` 覆盖它。
+     *
+     * 这里必须初始化：`describe()` 无条件读它，而测试会直接 `new Facade()`
+     * 而不经过 `apply()` —— 不初始化会让 `describe()` 崩在 `undefined.describe()`。
+     */
+    this.tokenEstimator = getTokenEstimator()
+    /** 收回上一个估计器的函数（热重载用）；`undefined` 表示没装过。 */
+    /** @type {(() => void) | undefined} */
+    this.detachTokenMeter = undefined
     /** @type {SqliteStore | null} */
     this.store = null
     /** @type {MemoryService | null} */
@@ -950,6 +964,48 @@ export class MemoryFacade {
    */
   setHostCapabilities(capabilities) {
     this.hostCapabilities = { ...this.hostCapabilities, ...capabilities }
+  }
+
+  /**
+   * 接上宿主的 `tokenMeter`（P1-1）。
+   *
+   * ## 为什么这件事重要
+   *
+   * 本项目的 token 估计原来是 `ceil(UTF-8 字节/3)`，而宿主用 `ceil(字符/4)`。
+   * 中文字符串上差 **2.60 倍**——于是 `maxTokensTotal: 2048` 实际只用了
+   * 设计意图的 38%（注释写"占 32k 上下文的 6%"，真实 2.3%）。
+   * 而 `budget.js` 的注释早就承诺"当 `ctx.tokenMeter` 可用时用实测值"，
+   * 却从未兑现。
+   *
+   * ## 装配后发生什么
+   *
+   * 调用 `setTokenEstimator()` 换掉全局估计器，于是**所有**用
+   * `estimateTokens()` 的地方自动切到宿主口径——包括 `state.js` 的 S1 拟合
+   * 与 `index.js` 的贡献大小上报。调用点一行都不用改。
+   *
+   * ## 拿不到时
+   *
+   * 退回 `host` 密度（`ceil(字符/4)`）——与宿主**同密度**，数字可比。
+   * 不用保守口径：本项目的 token 数几乎全用于分配预算，而超窗由宿主负责。
+   *
+   * @param {{ estimateMessage?: (message: any) => number } | undefined} meter
+   * @returns {void}
+   */
+  attachTokenMeter(meter) {
+    const usable = meter !== undefined && meter !== null && typeof meter.estimateMessage === 'function'
+    // 收回上一个估计器（热重载 / 重复注入时不留悬挂状态）。
+    if (this.detachTokenMeter !== undefined) {
+      this.detachTokenMeter()
+      this.detachTokenMeter = undefined
+    }
+    const estimator = createTokenEstimator({
+      ...(usable ? { meter } : {}),
+      fallback: 'host',
+      source: usable ? 'ctx.tokenMeter' : 'fallback',
+    })
+    this.tokenEstimator = estimator
+    this.detachTokenMeter = setTokenEstimator(estimator)
+    this.log('info', `token estimate mode: ${estimator.mode} (${estimator.source})`)
   }
 
   /**
@@ -1859,6 +1915,20 @@ export class MemoryFacade {
       },
       observer: this.observer.snapshot(),
       slot: slotSummary(this.slot),
+      /**
+       * Token 计量的档位（P1-1）。
+       *
+       * **这个字段存在的理由是「读数不许含糊」**：`slot.tokens` 这类数字
+       * 到底是实测、宿主同密度估算、还是保守上界估算，必须一眼看得出来。
+       * 三态纪律的延伸——不是"有没有值"，而是"这个值是什么口径"。
+       *
+       * | mode | 含义 |
+       * |---|---|
+       * | `meter` | 用了宿主 `ctx.tokenMeter`，与宿主逐 token 一致 |
+       * | `host` | 宿主 meter 不可用，用同密度 `ceil(字符/4)` 估算 |
+       * | `conservative` | 上界估算 `ceil(UTF-8 字节/3)`（只在超窗检查用） |
+       */
+      tokenEstimate: this.tokenEstimator.describe(),
       // 注入与抽取是"这个插件到底在做什么"的两个核心行为，必须可见。
       injection: {
         last: this.lastInjection,

@@ -264,6 +264,29 @@ export function apply(ctx, config) {
     if (typeof tokenizer === 'function') {
       facade.tokenizer = tokenizer
     }
+
+    // ── 接宿主的 token 计量（P1-1）──
+    //
+    // **同样必须用 `ctx.get('tokenMeter')`**，理由与上面 tokenizer 完全一样：
+    // `tokenMeter` 不是本插件声明的服务，直接读 `ctx.tokenMeter` 会被 Cordis
+    // 的上下文 Proxy 判为 "cannot get property without inject" 而抛错，
+    // 那个异常会被外层 catch 接住 → 插件静默不启动。
+    //
+    // 这正是"注释承诺了但从未兑现"的那一处：`budget.js` 从第一天就写着
+    // "当 ctx.tokenMeter 可用时用实测值"，而从没接过。接上之后 token 估计
+    // 从 `ceil(字节/3)` 切到宿主口径——中文场景下的预算利用率从 38% 到接近 100%。
+    //
+    // 拿不到也不影响启动：`attachTokenMeter(undefined)` 会装一个
+    // 与宿主同密度的回落估计器，并在 `memory_stats` 里如实标注档位。
+    let tokenMeter
+    try {
+      tokenMeter = ctx.get('tokenMeter')
+    } catch {
+      // 某些宿主版本没有这个服务，`ctx.get` 可能抛也可能返回 undefined。
+      tokenMeter = undefined
+    }
+    facade.attachTokenMeter(/** @type {any} */ (tokenMeter))
+
     facade.start()
 
     // ── 双轨：按需挂载统一后端 ──

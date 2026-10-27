@@ -1,4 +1,4 @@
-# 后端统一与 MCP 双前端设计 v1.0
+﻿# 后端统一与 MCP 双前端设计 v1.0
 
 > 状态：**待审**（2026-10-27）。这份文档要先被批准，再动代码。
 >
@@ -924,9 +924,9 @@ P3 之后用户追加了一轮结构性改动，独立成篇：
 
 | 级别 | 项 | 状态 |
 |---|---|---|
-| P0-1 | 声明-使用对账（`test/declaration-usage.spec.js`） | 待实施 |
-| P0-3 | `cordis.patch.yml` 入口测试 | 待实施 |
-| P1-1 | 接 `tokenMeter` + 三档回落口径 | 待实施 |
+| P0-1 | 声明-使用对账（`test/declaration-usage.spec.js`） | ✅ **已实施**（8 项，抓出 4 个真问题） |
+| P0-3 | `cordis.patch.yml` 入口测试 | ✅ **已实施**（10 项，含 6 条反向验证） |
+| P1-1 | 接 `tokenMeter` + 三档回落口径 | ✅ **已实施**（见 §15.6） |
 | P1-2 | 超时诚实（报 `degraded`，不谎称硬截止） | 待实施 |
 | P1-3 | 并发写校验（`VERSION_CONFLICT`） | 待实施 |
 | P1-4 | `memory_get` 体积上限（4KB + `_truncated` + `offset`） | 待实施 |
@@ -936,6 +936,56 @@ P3 之后用户追加了一轮结构性改动，独立成篇：
 | P2 | 见 `U-P2-01` ~ `U-P2-10` | 待实施 |
 
 逐项明细与触发条件见 [docs/未完成清单.md](../docs/未完成清单.md)。
+
+### 15.6 P1-1 实施登记：Token 计量三档
+
+**问题**：`budget.js` 从第一天就写着「当 `ctx.tokenMeter` 可用时，调用方应传入
+实测值覆盖本函数」，而**全仓库搜 `tokenMeter` 只命中那一行注释**。
+
+**实测偏差**（本项目 `ceil(UTF-8 字节/3)` vs 宿主 `ceil(字符/4)`）：
+
+| 样本 | 本项目 | 宿主 | 倍率 |
+|---|---|---|---|
+| ASCII | 9 | 7 | 1.29× |
+| **中文** | **13** | **5** | **2.60×** |
+| 混合 | 10 | 5 | 2.00× |
+
+后果：`maxTokensTotal: 2048` 在中文场景实际只相当于宿主 **785 token（38%）**。
+配置注释写着"占 32k 上下文的 6%"，真实只用了 2.3%。
+
+**根因不是算错，是口径混用**：
+
+| 用途 | 高估的后果 | 该用什么 |
+|---|---|---|
+| 超窗检查 | **安全**（保守是对的） | 上界 |
+| 分配注入预算 | **浪费**（少注入 2.6 倍） | 与宿主同密度 |
+
+本项目的 token 数几乎全用于**分配预算**（超窗由宿主拼 prompt 时自己算），
+所以原口径的保守假设用错了地方。
+
+**实现**：`core/token-meter.js` 三档
+
+| 模式 | 公式 | 用在哪 |
+|---|---|---|
+| `meter` | 宿主 `estimateMessage` 减去框架开销 | `ctx.tokenMeter` 可用时（唯一权威） |
+| `host` | `ceil(码点/4)` | 无 meter + 分配预算（**默认**） |
+| `conservative` | `ceil(UTF-8 字节/3)` | 无 meter + 超窗检查 |
+
+装配点是 `facade.attachTokenMeter(meter)`：它调 `setTokenEstimator()` 换掉
+全局估计器，于是**所有** `estimateTokens()` 调用点自动跟随，一行不用改。
+
+**顺带修掉两个读数含糊**：
+
+1. `memory_stats.tokenEstimate` 新增，如实报当前档位（`meter` / `host` /
+   `conservative`）——三态纪律的延伸：不是"有没有值"，而是"这个值是什么口径"。
+2. `estimateTokensUpperBound()` 单独导出，给超窗检查用，不受当前档位影响。
+
+**探测方式**：必须用 `ctx.get('tokenMeter')` 而不是 `ctx.tokenMeter`。
+后者会被 Cordis 的上下文 Proxy 判为 "cannot get property without inject" 而抛错，
+那个异常会被 `apply()` 外层 catch 接住 → **插件静默不启动**（缺陷 42/44 的形态）。
+
+**测试**：`test/core/token-meter.spec.js`（24 项）+ `test/host/token-meter-wiring.spec.js`（10 项）。
+其中一条专门钉住「中文场景预算利用率从 38% 到接近 100%」——那是修它的全部理由。
 
 ---
 ## 附录：与两份源设计的映射
