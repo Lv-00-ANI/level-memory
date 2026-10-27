@@ -28,3 +28,27 @@ export {
   runStdioServer,
 } from './server/jsonrpc.js'
 export { SERVER_INSTRUCTIONS, STATIC_RESOURCES, instructionsHash, readResource } from './server/instructions.js'
+
+// ── harness 前端（profile → 产物 → 安装 → doctor）──
+export {
+  DISCOVERY_KINDS,
+  DSH_PROFILE,
+  INSTRUCTION_CHANNELS,
+  LIFECYCLE_KINDS,
+  TIERS,
+  TRANSPORT_KINDS,
+  VERIFY_KINDS,
+  capacityOf,
+  loadProfile,
+  renderToolName,
+  validateProfile,
+} from './harness/profile.js'
+export { compileArtifacts, emitCordisPatch, emitManifest, sha256, yamlScalar } from './harness/emit.js'
+export {
+  fileFingerprint,
+  install,
+  stripManagedBlock,
+  uninstall,
+  wrapManagedBlock,
+} from './harness/install.js'
+export { CHECK_STATUS, checkToolNames, inProcessHandshake, runDoctor } from './harness/doctor.js'

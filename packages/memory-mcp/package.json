@@ -1,4 +1,4 @@
-{
+﻿{
   "name": "@level0000x/memory-mcp",
   "version": "0.1.0",
   "description": "Standalone MCP server for the level-memory stack: exposes the unified memory backend over JSON-RPC/stdio so any MCP client (DSH, Claude Code, Cursor, ...) can use the same memories the native plugin uses.",
@@ -9,7 +9,8 @@
     "./package.json": "./package.json"
   },
   "bin": {
-    "level-memory-mcp": "./bin/server.js"
+    "level-memory-mcp": "./bin/server.js",
+    "level-memory-mcp-cli": "./bin/cli.js"
   },
   "files": [
     "src/**/*.js",
@@ -23,7 +24,9 @@
   },
   "scripts": {
     "test": "node --test \"test/**/*.spec.js\"",
-    "start": "node bin/server.js"
+    "start": "node bin/server.js",
+    "cli": "node bin/cli.js",
+    "smoke": "node scripts/smoke.mjs"
   },
   "keywords": [
     "deepseek-harness",
