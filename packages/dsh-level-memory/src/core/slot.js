@@ -1,4 +1,4 @@
-﻿/**
+/**
  * 注入槽 —— 一个**只追加、只从尾部淘汰**的有序序列。
  *
  * 这是 v6.0 不变式 I5 的实现，也是整个「缓存感知」设计的承重结构。
@@ -148,6 +148,50 @@ export class InjectionSlot {
   /** 剩余预算。 */
   get remaining() {
     return Math.max(0, this.budget.maxTokensTotal - this.tokens)
+  }
+
+  /**
+   * 剩余预算的**精确值**（可以为负）。
+   *
+   * ## 为什么需要两个数（U-P2-03）
+   *
+   * `remaining` 把负数夹成 0，于是「刚好用满」与「超了被截断」看起来一样。
+   * 这两个语义完全不同：
+   *
+   * | 情形 | `remaining` | `remainingExact` | 含义 |
+   * |---|---|---|---|
+   * | 刚好用满 | 0 | 0 | 每一分预算都用上了 |
+   * | 超了 | 0 | -137 | **有内容被挤掉了** |
+   *
+   * 排障时后者才是真问题：它说明门槛或预算配得不对，而不是"用得很满"。
+   */
+  get remainingExact() {
+    return this.budget.maxTokensTotal - this.tokens
+  }
+
+  /**
+   * 预算状态的三值 —— 回答"装得下吗"，不允许含糊。
+   *
+   * | 值 | 条件 | 含义 |
+   * |---|---|---|
+   * | `'under'` | `remainingExact > 0` | 还有余量 |
+   * | `'exact'` | `remainingExact === 0` | 刚好用满 |
+   * | `'over'` | `remainingExact < 0` | 超了，有内容被挤掉 |
+   * | `'unknown'` | 有条目的 token 数不是有限数 | **算不出来**——不能当成"装得下" |
+   *
+   * 为什么单独给 `'unknown'`：三态纪律要求不允许把"不知道"说成"没问题"。
+   * token 估计缺失（NaN / undefined）时，任何"在预算内"的断言都是猜的。
+   *
+   * @returns {'under' | 'exact' | 'over' | 'unknown'}
+   */
+  get budgetState() {
+    for (const item of this.items) {
+      if (!Number.isFinite(item.tokens)) return 'unknown'
+    }
+    const exact = this.remainingExact
+    if (exact > 0) return 'under'
+    if (exact === 0) return 'exact'
+    return 'over'
   }
 
   /** 已标记 consumed 的条目所占 token（批断判定用）。 */

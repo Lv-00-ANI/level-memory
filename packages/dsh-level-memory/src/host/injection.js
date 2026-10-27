@@ -363,6 +363,17 @@ export function slotSummary(slot) {
     items: slot.items.length,
     tokens: slot.tokens,
     remaining: slot.remaining,
+    /**
+     * 剩余的精确值（可为负）与三值状态（U-P2-03）。
+     *
+     * `remaining` 已把负数夹成 0，于是「刚好用满」与「超了被截断」看起来
+     * 一样。排障时后者才是真问题 —— 它说明门槛或预算配得不对。
+     *
+     * `budgetState` 另外给出 `'unknown'`（token 数不可用）：
+     * 不允许把"不知道"说成"装得下"。
+     */
+    remainingExact: slot.remainingExact,
+    budgetState: slot.budgetState,
     consumedTokens: slot.consumedTokens,
     churnedTokens: slot.churnedTokens,
     kinds,
