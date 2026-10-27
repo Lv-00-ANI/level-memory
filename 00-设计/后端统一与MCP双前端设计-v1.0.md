@@ -929,13 +929,57 @@ P3 之后用户追加了一轮结构性改动，独立成篇：
 | P1-1 | 接 `tokenMeter` + 三档回落口径 | ✅ **已实施**（见 §15.6） |
 | P1-2 | 超时诚实（报 `degraded`，不谎称硬截止） | ✅ **已实施**（见 §15.7） |
 | P1-3 | 并发写校验（`VERSION_CONFLICT`） | ✅ **已实施**（见 §15.8） |
-| P1-4 | `memory_get` 体积上限（4KB + `_truncated` + `offset`） | 待实施 |
+| P1-4 | `memory_get` 体积上限（4KB + `truncated` + `offset`） | ✅ **已实施**（见 §15.9） |
 | P1-5 | `rTakeover` 两个缺陷 | 待实施（feature 默认关闭，潜伏） |
 | P1-6 | `scope_key` HMAC 别名 | 待实施 |
 | P1-7 | `interpolate: false` 封口测试 | 待实施 |
 | P2 | 见 `U-P2-01` ~ `U-P2-10` | 待实施 |
 
 逐项明细与触发条件见 [docs/未完成清单.md](../docs/未完成清单.md)。
+
+### 15.9 P1-4 实施登记：读一条记忆的体积上限
+
+**问题**：`memory_get` / `memory_read` 把整条记忆正文原样返回。一条 10 KB 的
+记忆会**吃满上下文**，而模型没有任何办法知道"还有多少没看到"。
+
+**两个必须避开的坑**：
+
+1. **UTF-8 截断会切碎多字节字符**。中文一字 3 字节，切在中间就得到 `�`，
+   模型读到的是垃圾。必须切在**字符边界**上。
+2. **静默截断比截断本身更糟**。截了就必须说清楚：原文多长、截到哪、怎么继续。
+   所以返回值带 `truncated` / `body_bytes` / `offset` / `next_offset`。
+
+**实现**：`contract/bytes.js`（core 权威）
+
+```js
+sliceUtf8(text, offset, maxBytes) → { text, offset, next_offset, truncated, total_bytes }
+```
+
+- 起点若落在半个字符里 → **往后对齐**（`alignForward`）
+- 终点若落在半个字符里 → **往后退**（`alignBackward`）
+- 返回的 `offset` 可能与传入的不同；调用方必须用**返回值**续读
+
+| 前端 | 上限 |
+|---|---|
+| 插件 `memory_get` | 默认 4096，硬上限 65536 |
+| MCP `memory_read` | 默认 4096，硬上限 65536，新增 `offset` / `max_bytes` 参数 |
+
+**关于镜像**：两个前端都**不能**静态 import core（core 对插件是可选的，
+对 MCP 是动态解析的），而这两个读工具都是同步的。所以各自有一份
+`bytes.js` 镜像。按本项目处理"同一语义两处实现"的既定方式：
+**允许复制，但必须有一条测试把两份钉在一起**——
+`dsh-level-memory/test/core/bytes-mirror.spec.js` 与
+`memory-mcp/test/bytes-mirror.spec.js` 各自与 core 逐输入比对输出。
+
+**一个结构上的改进**：插件的截断逻辑原本写在工具 `execute()` 闭包里，
+而宿主夹具没有写入路径 —— 那段代码会**永远没有直接测试**。
+抽成 `host/memory-get.js` 的纯函数 `memoryGetPayload()` 后可以逐字节断言。
+
+**测试**：
+- `memory-core/test/contract/bytes.spec.js`（18 项，含"逐窗口拼接等于原文"）
+- `dsh-level-memory/test/host/memory-get.spec.js`（11 项）
+- `memory-mcp/test/server/memory-read-limit.spec.js`（6 项）
+- 两条 mirror 守卫（5 + 5 项）
 
 ### 15.8 P1-3 实施登记：文档写入的并发校验
 

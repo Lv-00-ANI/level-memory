@@ -23,6 +23,20 @@
 
 import { createHash } from 'node:crypto'
 
+import { sliceUtf8 } from './bytes.js'
+
+/**
+ * `memory_read` 单次返回的字节上限（P1-4）。
+ *
+ * 为什么必须有上限：一条 10 KB 的记忆原样返回会**吃满上下文**，而模型
+ * 没有任何办法知道"还有多少没看到"。4 KB 约 1300 汉字，覆盖绝大多数
+ * 单条记忆；超出的部分按 offset 续读。
+ */
+const MEMORY_READ_MAX_BYTES = 4096
+
+/** 硬上限：再大就不是"读一条记忆"而是"导数据"了。 */
+const MEMORY_READ_HARD_MAX_BYTES = 65536
+
 /**
  * 本地错误码常量。
  *
@@ -257,13 +271,25 @@ export function buildTools(service, options) {
     },
     {
       name: 'memory_read',
-      // @unimplemented(U-FIX-03) 无体积上限：读一条 10KB 的记忆即吃满上下文。
-      // 应加硬上限（建议 4KB）+ 显式 `_truncated: true` + 原长度 + offset/length 续读。
-      // 见 docs/未完成清单.md §六。
-      description: 'Read one memory by id, including its body, kind, facets and status.',
+      description:
+        'Read one memory by id, including its body, kind, facets and status. ' +
+        'The body is capped at max_bytes (default 4096) so one long memory cannot eat the context; ' +
+        'when that happens the result carries truncated: true, body_bytes (the full size) and next_offset, ' +
+        'so call again with that offset instead of assuming you saw everything.',
       inputSchema: {
         type: 'object',
-        properties: { memory_id: STRING('Memory id'), session: SESSION },
+        properties: {
+          memory_id: STRING('Memory id'),
+          offset: {
+            type: 'integer',
+            description: 'Byte offset to start from (default 0). Pass next_offset from a truncated result to continue.',
+          },
+          max_bytes: {
+            type: 'integer',
+            description: `Maximum bytes of body to return (default ${MEMORY_READ_MAX_BYTES}, hard max ${MEMORY_READ_HARD_MAX_BYTES}).`,
+          },
+          session: SESSION,
+        },
         required: ['memory_id'],
         additionalProperties: false,
       },
@@ -271,7 +297,21 @@ export function buildTools(service, options) {
         const memoryId = requiredString(args, 'memory_id')
         const record = service.get(memoryId)
         if (record === undefined) throw notFound(`no memory with id ${memoryId}`)
-        return record
+        const requested = optionalNumber(args, 'max_bytes')
+        const limit =
+          requested === undefined
+            ? MEMORY_READ_MAX_BYTES
+            : Math.max(1, Math.min(Math.floor(requested), MEMORY_READ_HARD_MAX_BYTES))
+        const window = sliceUtf8(String(record.body ?? ''), optionalNumber(args, 'offset') ?? 0, limit)
+        return {
+          ...record,
+          body: window.text,
+          // **如实报告**：不能让模型以为看到的就是全部的（P1-4）。
+          truncated: window.truncated,
+          body_bytes: window.total_bytes,
+          offset: window.offset,
+          ...(window.next_offset === null ? {} : { next_offset: window.next_offset }),
+        }
       },
     },
     {

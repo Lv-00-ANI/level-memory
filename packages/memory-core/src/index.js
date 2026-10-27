@@ -62,6 +62,10 @@ export {
   checkNoSilentDegradation,
   checkAttribution,
   checkPlan,
+  byteLength,
+  describeWindow,
+  sliceUtf8,
+  truncateUtf8,
 } from './contract/index.js'
 
 // ── 内容层 ──

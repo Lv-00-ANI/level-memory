@@ -30,6 +30,7 @@ import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { estimateTokens } from './core/budget.js'
+import { memoryGetPayload, renderMemoryGet } from './host/memory-get.js'
 import { MemoryFacade } from './host/facade.js'
 import { CONTEXT_CONTRIBUTION_NAMES, CONTRIBUTION_NAMES, Render, hashRendering, preambleText } from './host/contributions.js'
 import { ContributionManager } from './host/contributions-manager.js'
@@ -37,6 +38,7 @@ import { prepareToolDefinition } from './host/tool-schema.js'
 import { provideSeam } from './host/seam.js'
 import { classifySource, toolOutcome, visibleText } from './host/transcript.js'
 import { stripOwnSections } from './features/shared/sanitize.js'
+
 
 /** 插件在 Loader 里的名字。 */
 export const name = 'dsh-level-memory'
@@ -888,9 +890,14 @@ function registerTools(ctx, memory, log) {
 
   register({
     name: 'memory_get',
-    description: 'Read one memory verbatim by its `mem://` address (returned by memory_search).',
+    description:
+      'Read one memory by its `mem://` address (returned by memory_search). ' +
+      'The body is capped at max_bytes (default 4096) so one long memory cannot eat the context; ' +
+      'when that happens the result says so and gives the next offset to continue from.',
     parameters: {
       addr: { type: 'string', required: true, description: 'A memory address such as mem://dsh-plugin/0123456789abcdef.' },
+      offset: { type: 'number', description: 'Byte offset to start from (default 0). Use the next_offset from a truncated result.' },
+      max_bytes: { type: 'number', description: 'Maximum bytes of body to return (default 4096, max 65536).' },
     },
     output: {
       schema: {
@@ -901,19 +908,21 @@ function registerTools(ctx, memory, log) {
           kind: { type: 'string' },
           body: { type: 'string' },
           status: { type: 'string' },
+          // 体积上限的如实报告（P1-4）。**不能让模型以为看到的就是全部的。**
+          truncated: { type: 'boolean' },
+          body_bytes: { type: 'number' },
+          offset: { type: 'number' },
+          next_offset: { type: 'number' },
         },
       },
-      render: (_args, value) =>
-        value.found
-          ? [{ type: 'text', text: `[${value.kind}] ${value.body}\n\n(status: ${value.status})` }]
-          : [{ type: 'text', text: 'No memory exists at that address.' }],
+      render: (_args, value) => [{ type: 'text', text: renderMemoryGet(value) }],
     },
     execute(args) {
       const service = memory.memory
       if (service === null) throw new Error('memory database is unavailable')
       const hit = service.get(String(args.addr ?? ''))
       if (hit === undefined) return { found: false }
-      return { found: true, kind: String(hit.kind), body: String(hit.body), status: String(hit.status) }
+      return memoryGetPayload(hit, args)
     },
   })
 

@@ -51,3 +51,5 @@ export {
   checkAttribution,
   checkPlan,
 } from './invariant.js'
+
+export { byteLength, describeWindow, sliceUtf8, truncateUtf8 } from './bytes.js'
