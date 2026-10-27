@@ -1,11 +1,30 @@
 // 端到端验证 MCP 的文档工具：起一个真实的 service，逐个调用 handler。
+//
+// ## 为什么用 `resolveCoreModule()` 而不是拼路径
+//
+// 这个脚本早先硬编码了开发机的绝对路径来跨包引 `memory-core`：
+//
+//   const root = 'file:///C:/Users/xingg/Desktop/%E8%AE%B0.../packages'
+//
+// 两个问题：
+// 1. 换机器就是 `ERR_MODULE_NOT_FOUND`；
+// 2. 它**重新实现了** `src/core-module.js` 已经有的解析逻辑
+//    （prod 走包名、dev 走相对路径），那是同一语义的第二份实现。
+//
+// `scripts/smoke.mjs` 一直用的是 `resolveCoreModule()`，这个脚本照它写。
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-const root = 'file:///C:/Users/xingg/Desktop/%E8%AE%B0%E5%BF%86%E6%8F%92%E4%BB%B6/packages'
-const CoreModule = await import(root + '/memory-core/src/index.js')
-const { createMcpService } = await import(root + '/memory-mcp/src/server/index.js')
+import { resolveCoreModule } from '../src/core-module.js'
+import { createMcpService } from '../src/server/index.js'
+
+const resolvedCore = await resolveCoreModule()
+if ('error' in resolvedCore) {
+  console.error('[smoke:docs] cannot resolve memory-core:', resolvedCore.error)
+  process.exit(1)
+}
+const CoreModule = resolvedCore.module
 
 const home = mkdtempSync(join(tmpdir(), 'mcp-docs-'))
 const app = createMcpService({ CoreModule, home })

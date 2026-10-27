@@ -1,10 +1,21 @@
 // 复现外部安全测试报告的攻击面，验证修复。
+//
+// ## 模块路径必须从 `import.meta.url` 推导
+//
+// 这个脚本早先硬编码了开发机的绝对路径：
+//
+//   const base = 'file:///C:/Users/xingg/Desktop/%E8%AE%B0.../packages/memory-core'
+//
+// 换一台机器就是 `ERR_MODULE_NOT_FOUND`。任何**能跑**的脚本都不该
+// 假设自己在一个特定的目录下——用 `new URL('..', import.meta.url)`
+// 永远是当前文件的上层目录。
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-const base = 'file:///C:/Users/xingg/Desktop/%E8%AE%B0%E5%BF%86%E6%8F%92%E4%BB%B6/packages/memory-core'
-const { MemoryService } = await import(base + '/src/service.js')
+// 本文件在 `<pkg>/scripts/` 下，`..` 即包根。
+const PACKAGE_ROOT = new URL('..', import.meta.url)
+const { MemoryService } = await import(new URL('src/service.js', PACKAGE_ROOT).href)
 
 const home = mkdtempSync(join(tmpdir(), 'sec-'))
 const service = new MemoryService({ home, now: () => '2026-10-27T00:00:00.000Z' })

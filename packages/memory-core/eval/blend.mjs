@@ -1,13 +1,18 @@
 // 方案 A 评测：对比「仅词表路由」与「词表 + 向量路由」。
 //
 // 目的：用读数决定向量辅助 FCA 到底有没有用，而不是凭直觉。
+//
+// 模块路径从 `import.meta.url` 推导（本文件在 `<pkg>/eval/` 下）。
+// 早先硬编码了开发机的绝对路径，换机器就 `ERR_MODULE_NOT_FOUND`。
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-const base = 'file:///C:/Users/xingg/Desktop/%E8%AE%B0%E5%BF%86%E6%8F%92%E4%BB%B6/packages/memory-core'
-const { MemoryService } = await import(base + '/src/service.js')
-const { EVAL_MEMORIES, EVAL_QUERIES } = await import(base + '/eval/corpus.js')
+/** 包根：本文件在 `eval/`，`..` 即包根。 */
+const PKG = new URL('..', import.meta.url)
+
+const { MemoryService } = await import(new URL('src/service.js', PKG).href)
+const { EVAL_MEMORIES, EVAL_QUERIES } = await import(new URL('eval/corpus.js', PKG).href)
 
 /**
  * 跑一种配置。

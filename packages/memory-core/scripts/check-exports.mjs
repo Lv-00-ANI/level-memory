@@ -1,6 +1,9 @@
 // 验证 memory-core 的公开导出：每个名字都必须真实存在且不是 undefined。
-const base = 'file:///C:/Users/xingg/Desktop/%E8%AE%B0%E5%BF%86%E6%8F%92%E4%BB%B6/packages/memory-core/src/index.js'
-const m = await import(base)
+//
+// 模块路径从 `import.meta.url` 推导（本文件在 `<pkg>/scripts/` 下）。
+// 早先硬编码了开发机的绝对路径，换机器就 `ERR_MODULE_NOT_FOUND`。
+const PKG = new URL('..', import.meta.url)
+const m = await import(new URL('src/index.js', PKG).href)
 const names = Object.keys(m).sort()
 console.log('导出总数:', names.length)
 

@@ -1,12 +1,17 @@
 // 诊断：向量路由到底匹配到了什么？
+//
+// 模块路径从 `import.meta.url` 推导（本文件在 `<pkg>/eval/` 下）。
+// 早先硬编码了开发机的绝对路径，换机器就 `ERR_MODULE_NOT_FOUND`。
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-const base = 'file:///C:/Users/xingg/Desktop/%E8%AE%B0%E5%BF%86%E6%8F%92%E4%BB%B6/packages/memory-core'
-const { MemoryService } = await import(base + '/src/service.js')
-const { EVAL_MEMORIES, EVAL_QUERIES } = await import(base + '/eval/corpus.js')
-const { HashEmbedder } = await import(base + '/src/retrieve/vector.js')
+/** 包根：本文件在 `eval/`，`..` 即包根。 */
+const PKG = new URL('..', import.meta.url)
+
+const { MemoryService } = await import(new URL('src/service.js', PKG).href)
+const { EVAL_MEMORIES, EVAL_QUERIES } = await import(new URL('eval/corpus.js', PKG).href)
+const { HashEmbedder } = await import(new URL('src/retrieve/vector.js', PKG).href)
 
 const dir = mkdtempSync(join(tmpdir(), 'diag-'))
 const s = new MemoryService({ home: dir })
