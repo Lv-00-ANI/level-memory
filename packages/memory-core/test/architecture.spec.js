@@ -207,7 +207,7 @@ describe('模块清单：文档声明的模块必须真实存在', () => {
   test('设计里声明的 P0 模块目录都在', () => {
     // 与 00-设计/后端统一与MCP双前端设计-v1.0.md §4 的 P0 范围对齐。
     // P1 的 classify / retrieve 与 P2 的 server / harness 尚未建，不在此列。
-    const expected = ['contract', 'content', 'gate']
+    const expected = ['contract', 'content', 'gate', 'inject', 'index', 'log']
     const actual = new Set(SOURCE_FILES.map(topModule))
     for (const name of expected) {
       assert.ok(actual.has(name), `module "${name}" must exist under src/`)

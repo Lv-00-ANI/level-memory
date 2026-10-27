@@ -100,3 +100,9 @@ export {
   renderCandidateLine,
   sortForInjection,
 } from './inject/compiler.js'
+
+// ── 派生索引 ──
+export { INDEX_SCHEMA_VERSION, MemoryIndex, buildMatchExpression, tokenize } from './index/sqlite.js'
+
+// ── 事件日志 ──
+export { LOG_EVENT_TYPES, SessionLog, SessionLogManager, decodeEvent, encodeEvent } from './log/git-log.js'

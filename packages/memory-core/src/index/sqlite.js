@@ -1,0 +1,680 @@
+/**
+ * 派生索引 —— `node:sqlite` + FTS5，**可丢弃、可重建**。
+ *
+ * ## 这一层的定位
+ *
+ * 索引里存的每一样东西都能从 markdown 重新算出来（K1）。所以它的所有
+ * 设计选择都应该围绕一个问题：**重建一次要多快？**
+ *
+ * 由此推出三条：
+ * 1. 表结构扁平，不做多表连接（重建时逐条插入最快）；
+ * 2. 中文检索用 **bigram** 而不是词典分词（不需要词表，能随索引一起重建）；
+ * 3. 任何索引异常都只降级、不阻断——内容已经落盘了，索引坏了重建就是。
+ *
+ * ## 中文为什么要 bigram
+ *
+ * SQLite 自带的 `unicode61` 分词器把中文按"一段连续汉字"当一个词，
+ * 于是"构建脚本"只能整词匹配，`"构建"` 搜不到它。而 `porter` 是英文词干，
+ * 对中文毫无作用（MCP 实验用的就是 `porter unicode61`，中文召回因此很差）。
+ *
+ * bigram 的做法：把中文切成相邻二字组合，"构建脚本" → `构建` `建脚` `脚本`。
+ * 查询时同样切，于是"构建"能命中。代价是索引变大、短查询可能过度匹配，
+ * 但它是**无需词典、可以纯算法重建**的方案，符合零依赖约束。
+ *
+ * @module index/sqlite
+ */
+
+import { DatabaseSync } from 'node:sqlite'
+
+import { ERR, MemoryError } from '../contract/errors.js'
+
+/** 索引结构版本。改了表结构就升，`ensureSchema` 会据此重建。 */
+export const INDEX_SCHEMA_VERSION = 1
+
+/**
+ * 中文/日文/韩文判断。
+ *
+ * @param {number} code 码位。
+ * @returns {boolean}
+ */
+function isCjk(code) {
+  return (
+    (code >= 0x4e00 && code <= 0x9fff) || // CJK 统一表意
+    (code >= 0x3400 && code <= 0x4dbf) || // 扩展 A
+    (code >= 0xf900 && code <= 0xfaff) || // 兼容表意
+    (code >= 0x3040 && code <= 0x30ff) || // 日文假名
+    (code >= 0xac00 && code <= 0xd7af) // 韩文音节
+  )
+}
+
+/**
+ * 把文本切成检索词元（token）。
+ *
+ * 规则：
+ * - **CJK 连续段**：切成相邻二字组合（单字段则保留单字）；
+ * - **其他部分**：按非字母数字切成小块，丢弃长度 < 2 的块（单字母噪声太大），
+ *   保留原文小写形式。
+ *
+ * 同一套规则用于**建索引**和**查询**，所以匹配是自洽的。
+ *
+ * @param {string} text
+ * @returns {string[]} 词元（可能重复；调用方按需去重）。
+ */
+export function tokenize(text) {
+  if (typeof text !== 'string' || text.length === 0) return []
+  /** @type {string[]} */
+  const tokens = []
+  let cjkRun = ''
+  let asciiRun = ''
+
+  /** 冲刷当前的 ASCII 段。 */
+  const flushAscii = () => {
+    if (asciiRun.length >= 2) tokens.push(asciiRun.toLowerCase())
+    asciiRun = ''
+  }
+  /** 冲刷当前的 CJK 段，切成 bigram。 */
+  const flushCjk = () => {
+    if (cjkRun.length === 0) return
+    if (cjkRun.length === 1) {
+      tokens.push(cjkRun)
+    } else {
+      for (let i = 0; i + 1 < cjkRun.length; i += 1) {
+        tokens.push(cjkRun.slice(i, i + 2))
+      }
+    }
+    cjkRun = ''
+  }
+
+  for (const ch of text) {
+    const code = ch.codePointAt(0) ?? 0
+    if (isCjk(code)) {
+      flushAscii()
+      cjkRun += ch
+      continue
+    }
+    flushCjk()
+    if (/[\p{L}\p{N}_]/u.test(ch)) {
+      asciiRun += ch
+    } else {
+      flushAscii()
+    }
+  }
+  flushCjk()
+  flushAscii()
+  return tokens
+}
+
+/**
+ * 把词元拼成 FTS5 的 `MATCH` 表达式。
+ *
+ * 用 `OR` 而不是 `AND`：记忆检索要的是"命中越多越相关"，不是"必须全中"。
+ * BM25 会把命中多条的排在前面，这正好是我们要的排序。
+ *
+ * 每个词元都加双引号，避免 `-` `:` `*` 等字符被 FTS5 当成语法。
+ *
+ * @param {string} query
+ * @returns {string | undefined} `undefined` 表示没有可用词元。
+ */
+export function buildMatchExpression(query) {
+  const tokens = [...new Set(tokenize(query))]
+  if (tokens.length === 0) return undefined
+  return tokens.map((token) => `"${token.replace(/"/g, '""')}"`).join(' OR ')
+}
+
+/**
+ * 派生索引。
+ */
+export class MemoryIndex {
+  /**
+   * @param {object} options
+   * @param {string} options.path sqlite 文件路径（`:memory:` 用于测试）。
+   */
+  constructor(options) {
+    /** @type {string} */
+    this.path = options.path
+    /** @type {DatabaseSync | undefined} */
+    this.db = undefined
+    /** @type {boolean} 是否已建表。 */
+    this.ready = false
+    /** @type {string[]} 建表/写入过程中收集的降级说明。 */
+    this.warnings = []
+  }
+
+  /**
+   * 打开数据库并确保表结构存在。
+   *
+   * 结构版本不符时**直接重建**——因为索引是可丢弃的，迁移它的价值低于重建。
+   *
+   * @returns {this}
+   */
+  open() {
+    if (this.db !== undefined) return this
+    const db = new DatabaseSync(this.path)
+    // WAL 让读写不互相阻塞；内容层与索引层可能来自不同进程（两个前端）。
+    try {
+      db.exec('PRAGMA journal_mode = WAL')
+      db.exec('PRAGMA synchronous = NORMAL')
+    } catch {
+      this.warnings.push('could not enable WAL; falling back to the default journal mode')
+    }
+    this.db = db
+    this.#ensureSchema()
+    this.ready = true
+    return this
+  }
+
+  /** 关闭数据库。 */
+  close() {
+    if (this.db === undefined) return
+    try {
+      this.db.close()
+    } catch {
+      // 关闭失败不该让调用方崩。
+    }
+    this.db = undefined
+    this.ready = false
+  }
+
+  /** 取数据库句柄，未打开则抛错。 */
+  #handle() {
+    if (this.db === undefined) {
+      throw new MemoryError(ERR.INDEX_CORRUPT, 'index is not open')
+    }
+    return this.db
+  }
+
+  /** 建表（幂等）。 */
+  #ensureSchema() {
+    const db = this.#handle()
+
+    // 元信息表：记录结构版本与策略版本。
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS meta (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+      )
+    `)
+
+    const stored = this.#readMeta('index_schema_version')
+    if (stored !== undefined && Number(stored) !== INDEX_SCHEMA_VERSION) {
+      // 索引是可丢弃的：版本不符就整个重建，比写迁移脚本划算。
+      this.warnings.push(`index schema ${stored} != ${INDEX_SCHEMA_VERSION}; rebuilding from scratch`)
+      this.#dropAll()
+    }
+
+    // 主表：一条记忆一行（只存派生的检索所需字段，正文不存——正文在 markdown）。
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS memory (
+        memory_id TEXT PRIMARY KEY,
+        version INTEGER NOT NULL,
+        kind TEXT NOT NULL,
+        status TEXT NOT NULL,
+        content_hash TEXT NOT NULL,
+        concept_id TEXT,
+        scope TEXT NOT NULL,
+        scope_key TEXT NOT NULL,
+        weight REAL NOT NULL DEFAULT 1,
+        reinforce_count INTEGER NOT NULL DEFAULT 0,
+        pin INTEGER NOT NULL DEFAULT 0,
+        sensitive INTEGER NOT NULL DEFAULT 0,
+        tokens INTEGER NOT NULL DEFAULT 0,
+        created_turn INTEGER NOT NULL DEFAULT 0,
+        updated_at TEXT NOT NULL
+      )
+    `)
+    db.exec('CREATE INDEX IF NOT EXISTS memory_scope ON memory(scope, scope_key)')
+    db.exec('CREATE INDEX IF NOT EXISTS memory_concept ON memory(concept_id)')
+    db.exec('CREATE INDEX IF NOT EXISTS memory_turn ON memory(created_turn)')
+
+    // 属性表：facets 展开成行，供 FCA 概念查询与"按属性过滤"。
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS memory_facet (
+        memory_id TEXT NOT NULL,
+        facet TEXT NOT NULL,
+        PRIMARY KEY (memory_id, facet)
+      )
+    `)
+    db.exec('CREATE INDEX IF NOT EXISTS memory_facet_by_facet ON memory_facet(facet)')
+
+    // 正文全文索引：单独一张 FTS5 表，行内容由 tokenize() 预先切好。
+    //
+    // 用 `content=''`（外部内容表不需要）会让 FTS 存一份词元副本，
+    // 这是我们要的：bigram 已经是我们自己的切法，不需要 FTS 再分词。
+    // 所以用 `tokenize='unicode61'` 但**喂进去的已经是 bigram 词元**。
+    db.exec(`
+      CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(
+        memory_id UNINDEXED,
+        tokens,
+        tokenize='unicode61'
+      )
+    `)
+
+    // 候选（观察期）：DEFER 的落点。
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS memory_candidate (
+        memory_id TEXT PRIMARY KEY,
+        body TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        confidence REAL NOT NULL,
+        sightings INTEGER NOT NULL DEFAULT 0,
+        first_turn INTEGER NOT NULL DEFAULT 0,
+        last_turn INTEGER NOT NULL DEFAULT 0,
+        expires_turn INTEGER NOT NULL DEFAULT 0
+      )
+    `)
+
+    // 审计指针：记录每轮注入了哪些 memory_id@version。
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS injection_log (
+        injection_id TEXT PRIMARY KEY,
+        at TEXT NOT NULL,
+        turn INTEGER NOT NULL,
+        session TEXT NOT NULL,
+        tokens INTEGER NOT NULL,
+        memory_refs TEXT NOT NULL
+      )
+    `)
+
+    this.#writeMeta('index_schema_version', String(INDEX_SCHEMA_VERSION))
+  }
+
+  /**
+   * 读元信息。
+   * @param {string} key
+   * @returns {string | undefined}
+   */
+  #readMeta(key) {
+    const db = this.#handle()
+    try {
+      const row = db.prepare('SELECT value FROM meta WHERE key = ?').get(key)
+      return row === undefined ? undefined : String(row.value)
+    } catch {
+      return undefined
+    }
+  }
+
+  /**
+   * 写元信息。
+   * @param {string} key
+   * @param {string} value
+   */
+  #writeMeta(key, value) {
+    const db = this.#handle()
+    db.prepare('INSERT INTO meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value').run(
+      key,
+      value,
+    )
+  }
+
+  /** 丢弃全部索引表（重建的前置）。 */
+  #dropAll() {
+    const db = this.#handle()
+    for (const name of ['memory_fts', 'memory_facet', 'memory', 'memory_candidate', 'injection_log', 'meta']) {
+      db.exec(`DROP TABLE IF EXISTS ${name}`)
+    }
+  }
+
+  /**
+   * 清空全部索引数据（保留表结构）。
+   *
+   * 供 `rebuild()` 用：先清空，再从内容层全量重灌。
+   */
+  clear() {
+    const db = this.#handle()
+    db.exec('DELETE FROM memory_fts')
+    db.exec('DELETE FROM memory_facet')
+    db.exec('DELETE FROM memory')
+    db.exec('DELETE FROM memory_candidate')
+    db.exec('DELETE FROM injection_log')
+  }
+
+  /**
+   * 插入或更新一条记忆。
+   *
+   * @param {Record<string, unknown>} record 必须含 `memory_id` / `version` / `kind` / `status` / `body`。
+   * @param {number} [tokens] 正文 token 估算（缺省现算）。
+   */
+  upsert(record, tokens) {
+    const db = this.#handle()
+    const memoryId = String(record.memory_id)
+    const body = String(record.body ?? '')
+
+    db.prepare(
+      `INSERT INTO memory(
+         memory_id, version, kind, status, content_hash, concept_id, scope, scope_key,
+         weight, reinforce_count, pin, sensitive, tokens, created_turn, updated_at
+       ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+       ON CONFLICT(memory_id) DO UPDATE SET
+         version = excluded.version,
+         kind = excluded.kind,
+         status = excluded.status,
+         content_hash = excluded.content_hash,
+         concept_id = excluded.concept_id,
+         scope = excluded.scope,
+         scope_key = excluded.scope_key,
+         weight = excluded.weight,
+         reinforce_count = excluded.reinforce_count,
+         pin = excluded.pin,
+         sensitive = excluded.sensitive,
+         tokens = excluded.tokens,
+         created_turn = excluded.created_turn,
+         updated_at = excluded.updated_at`,
+    ).run(
+      memoryId,
+      Number(record.version ?? 1),
+      String(record.kind ?? 'fact'),
+      String(record.status ?? 'active'),
+      String(record.content_hash ?? ''),
+      record.concept_id === undefined ? null : String(record.concept_id),
+      String(record.scope ?? 'session'),
+      String(record.scope_key ?? ''),
+      Number(record.weight ?? 1),
+      Number(record.reinforce_count ?? 0),
+      record.pin === true ? 1 : 0,
+      record.sensitive === true ? 1 : 0,
+      typeof tokens === 'number' ? tokens : 0,
+      Number(record.created_turn ?? 0),
+      String(record.updated_at ?? new Date().toISOString()),
+    )
+
+    // 属性：先删后插（facets 是整体替换语义，不是增量）。
+    db.prepare('DELETE FROM memory_facet WHERE memory_id = ?').run(memoryId)
+    const facets = Array.isArray(record.facets) ? record.facets : []
+    const insertFacet = db.prepare('INSERT OR IGNORE INTO memory_facet(memory_id, facet) VALUES(?, ?)')
+    for (const facet of facets) insertFacet.run(memoryId, String(facet))
+
+    // 全文：同样先删后插。喂进 tokenize() 切好的 bigram。
+    db.prepare('DELETE FROM memory_fts WHERE memory_id = ?').run(memoryId)
+    db.prepare('INSERT INTO memory_fts(memory_id, tokens) VALUES(?, ?)').run(memoryId, tokenize(body).join(' '))
+  }
+
+  /**
+   * 删除一条记忆的索引行（用于墓碑化后的可见性控制，不删 markdown）。
+   * @param {string} memoryId
+   */
+  remove(memoryId) {
+    const db = this.#handle()
+    db.prepare('DELETE FROM memory_fts WHERE memory_id = ?').run(memoryId)
+    db.prepare('DELETE FROM memory_facet WHERE memory_id = ?').run(memoryId)
+    db.prepare('DELETE FROM memory WHERE memory_id = ?').run(memoryId)
+  }
+
+  /**
+   * 关键词检索（`lexical` 通道）。
+   *
+   * @param {string} query
+   * @param {object} [options]
+   * @param {number} [options.limit] 最多返回几条，默认 20。
+   * @param {{ scope: string, scope_key: string }[]} [options.scopes] 作用域过滤。
+   * @param {boolean} [options.includeSensitive] 是否包含敏感项（默认否）。
+   * @returns {{ memory_id: string, rank: number, bm25: number }[]}
+   */
+  searchLexical(query, options = {}) {
+    const db = this.#handle()
+    const match = buildMatchExpression(query)
+    if (match === undefined) return []
+
+    const limit = Math.max(1, Math.min(200, options.limit ?? 20))
+    const includeSensitive = options.includeSensitive === true
+
+    // 作用域过滤在 SQL 层做（用 EXISTS 比 JOIN 去重便宜）。
+    const scopeClause =
+      Array.isArray(options.scopes) && options.scopes.length > 0
+        ? `AND EXISTS (SELECT 1 FROM memory m WHERE m.memory_id = f.memory_id AND (${options.scopes
+            .map(() => '(m.scope = ? AND m.scope_key = ?)')
+            .join(' OR ')}))`
+        : ''
+    const scopeArgs = Array.isArray(options.scopes) && options.scopes.length > 0
+      ? options.scopes.flatMap((scope) => [scope.scope, scope.scope_key])
+      : []
+
+    const sql = `
+      SELECT f.memory_id AS memory_id, bm25(memory_fts) AS score
+      FROM memory_fts f
+      WHERE memory_fts MATCH ? ${scopeClause}
+      ${includeSensitive ? '' : 'AND EXISTS (SELECT 1 FROM memory m2 WHERE m2.memory_id = f.memory_id AND m2.sensitive = 0)'}
+      ORDER BY score
+      LIMIT ?
+    `
+
+    const rows = db.prepare(sql).all(match, ...scopeArgs, limit)
+    return rows.map((row, index) => ({
+      memory_id: String(row.memory_id),
+      rank: index + 1,
+      // bm25() 返回负数（越小越相关），取反成"越大越相关"便于阅读。
+      bm25: -Number(row.score),
+    }))
+  }
+
+  /**
+   * 按概念检索（`fca` 通道）。
+   *
+   * @param {string[]} conceptIds
+   * @param {object} [options]
+   * @param {number} [options.limit]
+   * @param {{ scope: string, scope_key: string }[]} [options.scopes]
+   * @param {boolean} [options.includeSensitive]
+   * @returns {{ memory_id: string, rank: number }[]}
+   */
+  searchConcepts(conceptIds, options = {}) {
+    const db = this.#handle()
+    const ids = conceptIds.filter((id) => typeof id === 'string' && id.length > 0)
+    if (ids.length === 0) return []
+
+    const limit = Math.max(1, Math.min(200, options.limit ?? 20))
+    const placeholders = ids.map(() => '?').join(', ')
+    const scopeClause =
+      Array.isArray(options.scopes) && options.scopes.length > 0
+        ? `AND (${options.scopes.map(() => '(scope = ? AND scope_key = ?)').join(' OR ')})`
+        : ''
+    const scopeArgs = Array.isArray(options.scopes) && options.scopes.length > 0
+      ? options.scopes.flatMap((scope) => [scope.scope, scope.scope_key])
+      : []
+
+    const rows = db
+      .prepare(
+        `SELECT memory_id FROM memory
+         WHERE concept_id IN (${placeholders})
+           AND status = 'active'
+           ${options.includeSensitive === true ? '' : 'AND sensitive = 0'}
+           ${scopeClause}
+         ORDER BY weight DESC, memory_id ASC
+         LIMIT ?`,
+      )
+      .all(...ids, ...scopeArgs, limit)
+
+    return rows.map((row, index) => ({ memory_id: String(row.memory_id), rank: index + 1 }))
+  }
+
+  /**
+   * 取一条记忆的索引行（不回 markdown）。
+   *
+   * @param {string} memoryId
+   * @returns {Record<string, unknown> | undefined}
+   */
+  get(memoryId) {
+    const db = this.#handle()
+    const row = db.prepare('SELECT * FROM memory WHERE memory_id = ?').get(memoryId)
+    if (row === undefined) return undefined
+    return {
+      ...row,
+      pin: Number(row.pin) === 1,
+      sensitive: Number(row.sensitive) === 1,
+      facets: this.facetsOf(memoryId),
+    }
+  }
+
+  /**
+   * 取一条记忆的 facets（升序）。
+   * @param {string} memoryId
+   * @returns {string[]}
+   */
+  facetsOf(memoryId) {
+    const db = this.#handle()
+    const rows = db.prepare('SELECT facet FROM memory_facet WHERE memory_id = ? ORDER BY facet ASC').all(memoryId)
+    return rows.map((row) => String(row.facet))
+  }
+
+  /**
+   * 索引里的记忆条数。
+   * @param {string} [status] 只数某个状态。
+   * @returns {number}
+   */
+  count(status) {
+    const db = this.#handle()
+    const row =
+      status === undefined
+        ? db.prepare('SELECT COUNT(*) AS n FROM memory').get()
+        : db.prepare('SELECT COUNT(*) AS n FROM memory WHERE status = ?').get(status)
+    return Number(row.n)
+  }
+
+  // ══════════════════════════════════════════════════════════════
+  // 候选（观察期）
+  // ══════════════════════════════════════════════════════════════
+
+  /**
+   * 记一次观察期候选。已存在则 `sightings` +1（复现计数）。
+   *
+   * @param {object} candidate
+   * @param {string} candidate.body
+   * @param {string} candidate.kind
+   * @param {number} candidate.confidence
+   * @param {number} candidate.turn
+   * @param {number} candidate.ttlTurns
+   * @returns {{ memory_id: string, sightings: number }}
+   */
+  upsertCandidate(candidate) {
+    const db = this.#handle()
+    // 候选的 id 由内容派生：同样的内容再次出现要落到同一行，才能累计 sightings。
+    const memoryId = `mem_cand_${hashCandidate(candidate.body, candidate.kind)}`
+    const existing = db.prepare('SELECT sightings FROM memory_candidate WHERE memory_id = ?').get(memoryId)
+    const sightings = existing === undefined ? 1 : Number(existing.sightings) + 1
+
+    db.prepare(
+      `INSERT INTO memory_candidate(memory_id, body, kind, confidence, sightings, first_turn, last_turn, expires_turn)
+       VALUES(?,?,?,?,?,?,?,?)
+       ON CONFLICT(memory_id) DO UPDATE SET
+         confidence = excluded.confidence,
+         sightings = excluded.sightings,
+         last_turn = excluded.last_turn,
+         expires_turn = excluded.expires_turn`,
+    ).run(
+      memoryId,
+      candidate.body,
+      candidate.kind,
+      candidate.confidence,
+      sightings,
+      candidate.turn,
+      candidate.turn,
+      candidate.turn + candidate.ttlTurns,
+    )
+
+    return { memory_id: memoryId, sightings }
+  }
+
+  /**
+   * 取一个候选。
+   * @param {string} memoryId
+   */
+  getCandidate(memoryId) {
+    const db = this.#handle()
+    return db.prepare('SELECT * FROM memory_candidate WHERE memory_id = ?').get(memoryId)
+  }
+
+  /**
+   * 清理过期的候选。
+   * @param {number} currentTurn
+   * @returns {number} 清理条数。
+   */
+  purgeExpiredCandidates(currentTurn) {
+    const db = this.#handle()
+    const result = db.prepare('DELETE FROM memory_candidate WHERE expires_turn < ?').run(currentTurn)
+    return Number(result.changes ?? 0)
+  }
+
+  /**
+   * 候选统计。
+   * @returns {{ total: number }}
+   */
+  candidateStats() {
+    const db = this.#handle()
+    const row = db.prepare('SELECT COUNT(*) AS n FROM memory_candidate').get()
+    return { total: Number(row.n) }
+  }
+
+  // ══════════════════════════════════════════════════════════════
+  // 审计
+  // ══════════════════════════════════════════════════════════════
+
+  /**
+   * 记录一次注入（审计可回放的落点）。
+   *
+   * 只存 `memory_id@version` 引用，**不存正文副本**：正文在 markdown，
+   * 回放时重新渲染，保证"审计看到的就是模型当时看到的"。
+   *
+   * @param {object} entry
+   * @param {string} entry.injection_id
+   * @param {number} entry.turn
+   * @param {string} entry.session
+   * @param {number} entry.tokens
+   * @param {{ memory_id: string, version: number }[]} entry.refs
+   */
+  recordInjection(entry) {
+    const db = this.#handle()
+    db.prepare(
+      'INSERT OR REPLACE INTO injection_log(injection_id, at, turn, session, tokens, memory_refs) VALUES(?,?,?,?,?,?)',
+    ).run(
+      entry.injection_id,
+      new Date().toISOString(),
+      entry.turn,
+      entry.session,
+      entry.tokens,
+      JSON.stringify(entry.refs),
+    )
+  }
+
+  /**
+   * 读一次注入记录。
+   * @param {string} injectionId
+   */
+  getInjection(injectionId) {
+    const db = this.#handle()
+    const row = db.prepare('SELECT * FROM injection_log WHERE injection_id = ?').get(injectionId)
+    if (row === undefined) return undefined
+    return { ...row, refs: JSON.parse(String(row.memory_refs)) }
+  }
+
+  /**
+   * 索引统计（给 `memory_stats` 用）。
+   * @returns {Record<string, unknown>}
+   */
+  stats() {
+    const db = this.#handle()
+    const total = Number(db.prepare('SELECT COUNT(*) AS n FROM memory').get().n)
+    const active = Number(db.prepare("SELECT COUNT(*) AS n FROM memory WHERE status = 'active'").get().n)
+    const facets = Number(db.prepare('SELECT COUNT(*) AS n FROM memory_facet').get().n)
+    const candidates = Number(db.prepare('SELECT COUNT(*) AS n FROM memory_candidate').get().n)
+    return { total, active, facets, candidates, schema_version: INDEX_SCHEMA_VERSION, path: this.path }
+  }
+}
+
+/**
+ * 候选内容 → 稳定短哈希。
+ *
+ * 只用于候选行的主键，不需要抗碰撞（碰撞的后果是同一条候选被强化，
+ * 而不是数据损坏）。
+ *
+ * @param {string} body
+ * @param {string} kind
+ * @returns {string}
+ */
+function hashCandidate(body, kind) {
+  let hash = 2166136261
+  const text = `${kind}\u0000${body.trim()}`
+  for (let i = 0; i < text.length; i += 1) {
+    hash ^= text.charCodeAt(i)
+    hash = Math.imul(hash, 16777619)
+  }
+  return (hash >>> 0).toString(16).padStart(8, '0')
+}
