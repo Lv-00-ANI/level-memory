@@ -450,12 +450,39 @@ return createUserMessage({ ... })                    // 否则 → 交给调用�
 | 项 | 状态 |
 |---|---|
 | 源码出处 | `_research/dsh-src`（0.2.1-rc.3 解包副本），`dsh-agent-loop/lib/index.js` `:264` / `:334` / `:1058` |
-| 当版本复核 | **未完成**（受阻） |
-| 受阻原因 | 当前安装 `C:\Users\xingg\AppData\Local\Programs\DeepSeek-Harness\resources\app.asar`（174 MB）的 header 解析失败：`UInt32LE(4)` 读到 4.7 MB 却仍解析不出 JSON。两次尝试后**主动停止**，不把工具链问题拖进主线 |
-| 为什么不阻塞 | 这条结论有两层依据。**表层**是 rc.3 的源码；**结构层**是 `RuntimeContextProjection.project` 返回一条 `createUserMessage`、由调用方 `dsh-agent-loop:915` 用 `[...claimed, context]` 无条件追加——这**没有条件分支**，不依赖版本细节。版本差异最可能的方向是"更严格"（继续只能追加），不会是"放宽成可替换" |
-| 后续动作 | P3 收尾时用可用手段复核（例如从运行中的进程取包、或用 `asar` 官方 CLI）；若语义变了，改矩阵并在此登记 |
+| 当版本复核 | **✅ 已完成**（2026-10-27） |
+| 复核方式 | 解包当前安装的 `app.asar`，取出 `dsh-agent-loop/lib/index.js`（74,599 字节）逐段核对 |
+| 结论 | **§9 的修正成立，且比 rc.3 读到的更明确** |
 
-> 记录这一格的用意：设计文档里凡是**未核验**的结论都要显式标出来，而不是让它看起来已核验。这条沿用该项目一贯的纪律（"在文档里声称未核验的事实"属不受欢迎做法）。
+**当版本（`C:\Users\xingg\AppData\Local\Programs\DeepSeek-Harness`）的实测代码：**
+
+```js
+// SystemPromptProjection.project —— L263
+if (!input.inHistory || input.startsSeries || rendered.length === 0) {
+  // 替换 head、清空后续节点
+} else {
+  if (latest.text === rendered) return [];                      // 逐字节相同 → 不提交
+  return [{ message: createSystemMessage(rendered),
+            intent: { surfaceOp: "append" } }];                 // 有变化 → 追加
+}
+// inHistory 来源：L1059  inHistory: preparedCall?.systemPromptUpdate === "in-history"
+
+// RuntimeContextProjection 的调用方 —— L916/L919
+const context = this.runtimeContext.project(joinContextSections(sections), sections);
+messages: context === void 0 ? claimed : [...claimed, context]  // 无条件追加
+```
+
+**推论**：只要 `systemPromptUpdate === "in-history"`（这是模型能力，不是我们能控制的），
+**段文本一变，DSH 就追加一条消息**——没有原地替换的通道。运行时上下文更是
+无条件追加。所以"缓存友好"的判据只能是"**段文本逐字节不变**"。
+
+这正好落在 `memory-core/contract/invariant.js` 的 I1 实现上（重述为"文本是否漂移"），
+以及 `inject/compiler.js` 里 `replaceInPlace: false` 的降级矩阵上。
+
+> 补充记录：解包之所以前四次失败，是 asar 头部按 `[4B 长度][header]` 从偏移 8 读，
+> 而真实布局是 Chromium pickle：header JSON 从**偏移 16** 开始
+> （`[4B=4][4B 字段][4B 字段][4B JSON 长度][JSON]`）。这条记在
+> `_research/tools/extract-agent-loop.cjs` 的注释里，避免下次重犯。
 
 
 ---
