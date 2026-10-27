@@ -1,4 +1,4 @@
-﻿/**
+/**
  * 服务层 —— 唯一编排点。
  *
  * ## 为什么要有这一层
@@ -40,6 +40,10 @@ import { ClassificationEngine } from './classify/engine.js'
 import { MemoryIndex, candidateIdFor } from './index/sqlite.js'
 import { SessionLogManager } from './log/git-log.js'
 import { HashEmbedder } from './retrieve/vector.js'
+import { classifyShape } from './shape/classify.js'
+import { DEFAULT_ALIASES } from './classify/atoms.js'
+import { ALIAS_FACET, aliasesFromRecords, mergeAliases, toPhraseIndex } from './classify/aliases.js'
+import { reviseForWrite } from './shape/revise.js'
 
 /**
  * 检索策略版本。改了路由/融合规则就升版本，便于对比不同算法的读数。
@@ -150,6 +154,11 @@ export class MemoryService {
      * @type {HashEmbedder | undefined}
      */
     this.embedder = undefined
+    /**
+     * 别名索引缓存（含签名，用于判断何时失效）。
+     * @type {{ signature: string, table: Record<string, string[]> } | undefined}
+     */
+    this.aliasCache = undefined
   }
 
   /**
@@ -167,6 +176,79 @@ export class MemoryService {
   close() {
     this.index.close()
     this.opened = false
+  }
+
+  /**
+   * 写一条记忆（**异步版，含 LLM 修正**）。
+   *
+   * ## 与 `write()` 的关系
+   *
+   * `write()` 是同步的、不含模型调用；这个方法是它的异步包装：
+   *
+   * ```
+   * reviseForWrite(正文)  ← 模型在这里复核档位、精炼正文、建议 facets
+   *        ↓
+   * this.write(修正后的请求)  ← 闸门四态在这里判定
+   * ```
+   *
+   * ## 顺序是刻意的：**先修正，后闸门**
+   *
+   * 用户的要求是"写入上下文的时候必须被 LLM 修正"。但要注意：
+   *
+   * - 闸门（写不写）在**修正之后**执行——这样修正减少的噪声（去掉寒暄、
+   *   补上真正的内容）能影响判定，符合"更合理化"的意图；
+   * - 同时闸门**仍然是最终裁决**：模型不能因为"我修正了"就让一条
+   *   本该被丢弃的内容通过。`drop` 依然是 `drop`。
+   *
+   * 为什么不能反过来（先闸门后修正）：一条"呃，我想说的是构建其实用 pnpm"
+   * 在闸门眼里是"含有效内容"，但粗；先修正成"构建用 pnpm"再判定，
+   * 既更准也更省 token。而一条"好的"无论怎么修正都不该入库——
+   * 那种情况闸门照样会丢。
+   *
+   * ## 没有模型时
+   *
+   * `revise.complete` 缺省时行为与 `write()` **完全一致**（确定性初判），
+   * 只是多一个 await 的开销。这让上层不必写两套调用路径。
+   *
+   * @param {import('./contract/types.js').WriteRequest} request
+   * @param {object} [context]
+   * @param {number} [context.turn]
+   * @param {string} [context.session]
+   * @param {(prompt: string, options: { timeoutMs: number }) => Promise<string>} [context.complete]
+   *   模型调用函数。缺省 = 不做 LLM 修正。
+   * @param {number} [context.reviseTimeoutMs]
+   * @returns {Promise<ReturnType<MemoryService['write']>>}
+   */
+  async writeAsync(request, context = {}) {
+    this.open()
+
+    const revision = await reviseForWrite({
+      body: String(request.body ?? ''),
+      kind: String(request.kind ?? 'fact'),
+      facets: Array.isArray(request.facets) ? request.facets.map(String) : [],
+      ...(context.complete === undefined ? {} : { complete: context.complete }),
+      ...(context.reviseTimeoutMs === undefined ? {} : { timeoutMs: context.reviseTimeoutMs }),
+    })
+
+    // 修正的降级要留痕（I6：不静默降级）。
+    if (revision.degraded !== undefined) {
+      this.#degrade('write-revise', new Error(revision.degraded))
+    }
+
+    const result = this.write(
+      {
+        ...request,
+        body: revision.body,
+        facets: revision.facets,
+        length_tier: revision.shape.length,
+        structure_tier: revision.shape.structure,
+        body_tokens: revision.shape.tokens,
+      },
+      context,
+    )
+
+    // 把"这一条被模型修正过吗"带回给调用方（审计与统计用）。
+    return { ...result, revised: revision.revised, ...(revision.degraded === undefined ? {} : { reviseDegraded: revision.degraded }) }
   }
 
   /**
@@ -471,7 +553,12 @@ export class MemoryService {
     // 为什么不展开向量的后代：向量已经是宽松匹配了，再展开后代会让
     // 外延过大、fca 通道失去区分度。词表命中的概念才展开后代
     // （那是精确的"这一类"语义）。
-    const wordMatches = classifier.matchText(request.query)
+    // 词表路由用**合并后的别名表**：代码内默认 + 记忆库里的运行期别名。
+    //
+    // 这是"别名由 LLM 维护"的落点：LLM 把用户的实际说法写成别名记忆
+    // （`facets: ['ns:alias']`），这里读出来参与路由。于是新说法不需要
+    // 改代码就能生效，而且享受闸门/版本/审计/重建的全部保障。
+    const wordMatches = classifier.matchText(request.query, this.#aliasIndex())
 
     /** @type {Set<string>} */
     const expanded = new Set()
@@ -492,6 +579,51 @@ export class MemoryService {
     return [...expanded].sort()
   }
 
+  /**
+   * 取合并后的别名索引（说法 → 目标值列表）。
+   *
+   * 来源两处：
+   * - **代码内默认**（`DEFAULT_ALIASES`）：常见说法，装了就能用；
+   * - **记忆库里的别名**（`facets: ['ns:alias']`）：LLM 按用户实际说法维护。
+   *
+   * 结果按 `records` 的版本缓存：只有别名记忆变了才重建。
+   * 缓存的失效条件是"别名记录集合的哈希变化"，而不是时间——
+   * 时间失效会让同一轮里的两次检索得到不同结果，破坏可复跑。
+   *
+   * @returns {Record<string, string[]>}
+   */
+  #aliasIndex() {
+    /** @type {Record<string, string[]>} */
+    let index
+    let signature
+    try {
+      const aliasRecords = this.store
+        .scan()
+        .records
+        .filter((record) => Array.isArray(record.facets) && record.facets.map(String).includes(ALIAS_FACET))
+      // 缓存键：别名记录的 id+version 排序拼接。内容变了才会变。
+      signature = aliasRecords
+        .map((record) => `${String(record.memory_id)}@${String(record.version ?? 1)}`)
+        .sort()
+        .join('|')
+      if (this.aliasCache !== undefined && this.aliasCache.signature === signature) {
+        return this.aliasCache.index
+      }
+      // **缓存的是最终形状**（说法 → 目标值列表），不是中间态。
+      //
+      // 这里踩过一个真实的坑：早先缓存了 `mergeAliases` 的产物
+      // （目标 → 说法），而只有未命中缓存的路径才做 `toPhraseIndex`。
+      // 于是**第一次**调用返回正确形状、**之后每次**都返回反向的，
+      // 表现为"检索突然失灵"——那种只在第二次之后出现的 bug。
+      index = toPhraseIndex(mergeAliases(DEFAULT_ALIASES, aliasesFromRecords(aliasRecords)))
+    } catch (error) {
+      // 读不出来就用代码内默认，不影响检索主流程。
+      this.#degrade('alias-index', error)
+      return DEFAULT_ALIASES
+    }
+    this.aliasCache = { signature, index }
+    return index
+  }
   /**
    * 取（并缓存）特征哈希 embedder。
    *
@@ -770,6 +902,8 @@ export class MemoryService {
       created_at: this.now(),
       updated_at: this.now(),
       body: request.body,
+      // 形态档：调用方给了就用给的（LLM 修正后的档位），否则确定性初判。
+      ...shapeOf(request),
     }
   }
 
@@ -794,6 +928,8 @@ export class MemoryService {
       created_turn: turn,
       updated_at: this.now(),
       body: request.body,
+      // 正文变了，形态档必须重算——否则"把短句改成长文"之后注入预算还按短的算。
+      ...shapeOf(request),
     }
   }
 
@@ -900,6 +1036,26 @@ export class MemoryService {
   }
 }
 
+/**
+ * 造记录的形态档字段。
+ *
+ * 调用方（LLM 修正路径）可以直接给出档位；否则用确定性初判。
+ * 两者都存进记录，随 markdown 落盘，索引重建时可原样恢复。
+ *
+ * @param {{ body: string, length_tier?: string, structure_tier?: string, body_tokens?: number }} request
+ * @returns {{ length_tier: string, structure_tier: string, body_tokens: number }}
+ */
+function shapeOf(request) {
+  if (typeof request.length_tier === 'string' && typeof request.structure_tier === 'string') {
+    return {
+      length_tier: request.length_tier,
+      structure_tier: request.structure_tier,
+      body_tokens: typeof request.body_tokens === 'number' ? request.body_tokens : classifyShape(request.body).tokens,
+    }
+  }
+  const shape = classifyShape(request.body)
+  return { length_tier: shape.length, structure_tier: shape.structure, body_tokens: shape.tokens }
+}
 /**
  * 内容哈希 —— 身份的一部分。
  *

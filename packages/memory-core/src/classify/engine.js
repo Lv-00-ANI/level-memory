@@ -278,10 +278,16 @@ export class ClassificationEngine {
    * （原子更多）更可能是用户想要的——因为它的外延更小、更精确。
    *
    * @param {string} text
+   * @param {string} text 查询文本。
+   * @param {Readonly<Record<string, readonly string[]>>} [aliases]
+   *   别名表（说法 → 目标值列表）。缺省用代码内默认；
+   *   调用方可传入**合并了记忆库别名**的版本。
    * @returns {{ conceptId: string, hits: string[], intent: string[] }[]}
    */
-  matchText(text) {
-    const hits = atomsMentionedIn(text, this.vocabulary())
+  matchText(text, aliases) {
+    const hits = aliases === undefined
+      ? atomsMentionedIn(text, this.vocabulary())
+      : atomsMentionedIn(text, this.vocabulary(), aliases)
     return this.matchAtoms(hits)
   }
 

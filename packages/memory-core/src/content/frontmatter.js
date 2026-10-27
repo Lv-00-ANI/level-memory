@@ -1,4 +1,4 @@
-/**
+﻿/**
  * 内容层 —— markdown + frontmatter 是**唯一真相**。
  *
  * ## 为什么这一层是 K1 的核心
@@ -150,6 +150,11 @@ export const DEFAULT_FIELD_ORDER = Object.freeze([
   'created_turn',
   'created_at',
   'updated_at',
+  // 形态档：随记录落盘，索引重建时可原样恢复（不必重算——LLM 修正过的档位
+  // 可能与确定性初判不同，重算会丢掉模型判断）。
+  'length_tier',
+  'structure_tier',
+  'body_tokens',
 ])
 
 /**

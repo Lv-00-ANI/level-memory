@@ -205,13 +205,18 @@ describe('normalizeFrontmatter：补齐默认值，并保证 gaze 与 facets 一
 })
 
 describe('DEFAULT_FIELD_ORDER：人读顺序稳定', () => {
-  test('身份字段在最前，时间戳在最后', () => {
+  test('身份字段在最前', () => {
     assert.equal(DEFAULT_FIELD_ORDER[0], 'memory_id')
-    assert.equal(DEFAULT_FIELD_ORDER.at(-1), 'updated_at')
+  })
+
+  test('时间戳之后是形态档（最后一段）', () => {
+    // 形态档放在最后：它们是派生属性，人读时最先想看的是身份、状态、正文相关字段。
+    const tail = DEFAULT_FIELD_ORDER.slice(-3)
+    assert.deepEqual(tail, ['length_tier', 'structure_tier', 'body_tokens'])
   })
 
   test('包含全部关键字段', () => {
-    for (const key of ['kind', 'status', 'facets', 'gaze', 'scope', 'weight']) {
+    for (const key of ['kind', 'status', 'facets', 'gaze', 'scope', 'weight', 'updated_at']) {
       assert.ok(DEFAULT_FIELD_ORDER.includes(key), `${key} must be in the field order`)
     }
   })

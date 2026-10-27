@@ -29,6 +29,7 @@ import { dirname } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 
 import { ERR, MemoryError } from '../contract/errors.js'
+import { LENGTH_TIERS, STRUCTURE_TIERS, classifyShape } from '../shape/classify.js'
 
 /** 索引结构版本。改了表结构就升，`ensureSchema` 会据此重建。 */
 export const INDEX_SCHEMA_VERSION = 1
@@ -219,6 +220,15 @@ export class MemoryIndex {
     }
 
     // 主表：一条记忆一行（只存派生的检索所需字段，正文不存——正文在 markdown）。
+    //
+    // 三个形态档字段（`length_tier` / `structure_tier` / `body_tokens`）：
+    // - `length_tier` 用于**注入预算分配**（长文本按比例给，不吃掉整段配额）
+    //   与**检索过滤**（"只要短的"）；
+    // - `structure_tier` 用于渲染策略（清单 vs 段落）；
+    // - `body_tokens` 是 `length_tier` 的原始依据，保留下来便于调边界。
+    //
+    // 它们**刻意不参与 FCA**：`domain:build, short` 与 `domain:build, long`
+    // 若成为两个概念，概念数会按长度档翻倍。
     db.exec(`
       CREATE TABLE IF NOT EXISTS memory (
         memory_id TEXT PRIMARY KEY,
@@ -235,12 +245,16 @@ export class MemoryIndex {
         sensitive INTEGER NOT NULL DEFAULT 0,
         tokens INTEGER NOT NULL DEFAULT 0,
         created_turn INTEGER NOT NULL DEFAULT 0,
-        updated_at TEXT NOT NULL
+        updated_at TEXT NOT NULL,
+        length_tier TEXT NOT NULL DEFAULT 'short',
+        structure_tier TEXT NOT NULL DEFAULT 'unformatted',
+        body_tokens INTEGER NOT NULL DEFAULT 0
       )
     `)
     db.exec('CREATE INDEX IF NOT EXISTS memory_scope ON memory(scope, scope_key)')
     db.exec('CREATE INDEX IF NOT EXISTS memory_concept ON memory(concept_id)')
     db.exec('CREATE INDEX IF NOT EXISTS memory_turn ON memory(created_turn)')
+    db.exec('CREATE INDEX IF NOT EXISTS memory_shape ON memory(length_tier, structure_tier)')
 
     // 属性表：facets 展开成行，供 FCA 概念查询与"按属性过滤"。
     db.exec(`
@@ -354,12 +368,21 @@ export class MemoryIndex {
     const db = this.#handle()
     const memoryId = String(record.memory_id)
     const body = String(record.body ?? '')
+    // 形态档：记录里没带就现算（旧数据、旧调用方都能兼容）。
+    const shape = record.length_tier === undefined
+      ? classifyShape(body)
+      : {
+          length: String(record.length_tier),
+          structure: String(record.structure_tier ?? 'unformatted'),
+          tokens: Number(record.body_tokens ?? classifyShape(body).tokens),
+        }
 
     db.prepare(
       `INSERT INTO memory(
          memory_id, version, kind, status, content_hash, concept_id, scope, scope_key,
-         weight, reinforce_count, pin, sensitive, tokens, created_turn, updated_at
-       ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+         weight, reinforce_count, pin, sensitive, tokens, created_turn, updated_at,
+         length_tier, structure_tier, body_tokens
+       ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
        ON CONFLICT(memory_id) DO UPDATE SET
          version = excluded.version,
          kind = excluded.kind,
@@ -374,7 +397,10 @@ export class MemoryIndex {
          sensitive = excluded.sensitive,
          tokens = excluded.tokens,
          created_turn = excluded.created_turn,
-         updated_at = excluded.updated_at`,
+         updated_at = excluded.updated_at,
+         length_tier = excluded.length_tier,
+         structure_tier = excluded.structure_tier,
+         body_tokens = excluded.body_tokens`,
     ).run(
       memoryId,
       Number(record.version ?? 1),
@@ -391,6 +417,9 @@ export class MemoryIndex {
       typeof tokens === 'number' ? tokens : 0,
       Number(record.created_turn ?? 0),
       String(record.updated_at ?? new Date().toISOString()),
+      shape.length,
+      shape.structure,
+      shape.tokens,
     )
 
     // 属性：先删后插（facets 是整体替换语义，不是增量）。
@@ -444,16 +473,23 @@ export class MemoryIndex {
       ? options.scopes.flatMap((scope) => [scope.scope, scope.scope_key])
       : []
 
+    // 形态过滤：只保留指定长度档/结构档的条目。
+    //
+    // 用途举例："给我一条简短的约定"就用 `length: ['short']` 过滤掉长文本；
+    // 反之查完整配置时只要 `long`。这是形态档在检索侧的主要价值。
+    const { clause: shapeClause, args: shapeArgs } = shapeFilter(options.shape)
+
     const sql = `
       SELECT f.memory_id AS memory_id, bm25(memory_fts) AS score
       FROM memory_fts f
       WHERE memory_fts MATCH ? ${scopeClause}
       ${includeSensitive ? '' : 'AND EXISTS (SELECT 1 FROM memory m2 WHERE m2.memory_id = f.memory_id AND m2.sensitive = 0)'}
+      ${shapeClause}
       ORDER BY score
       LIMIT ?
     `
 
-    const rows = db.prepare(sql).all(match, ...scopeArgs, limit)
+    const rows = db.prepare(sql).all(match, ...scopeArgs, ...shapeArgs, limit)
     return rows.map((row, index) => ({
       memory_id: String(row.memory_id),
       rank: index + 1,
@@ -675,6 +711,53 @@ export class MemoryIndex {
   }
 }
 
+/**
+ * 造形态过滤的 SQL 片段。
+ *
+ * @param {{ length?: string | string[], structure?: string | string[] } | undefined} shape
+ * @returns {{ clause: string, args: string[] }}
+ */
+function shapeFilter(shape) {
+  if (shape === undefined || shape === null) return { clause: '', args: [] }
+  /** @type {string[]} */
+  const clauses = []
+  /** @type {string[]} */
+  const args = []
+
+  const lengths = shape.length === undefined
+    ? []
+    : Array.isArray(shape.length) ? shape.length : [shape.length]
+  /** @type {string[]} */
+  const validLengths = []
+  for (const tier of lengths) {
+    if (!LENGTH_TIERS.includes(tier)) {
+      throw new MemoryError(ERR.INVALID_ENUM, `unknown length tier ${JSON.stringify(tier)}; expected ${LENGTH_TIERS.join(', ')}`)
+    }
+    validLengths.push(tier)
+  }
+  if (validLengths.length > 0) {
+    clauses.push(`AND EXISTS (SELECT 1 FROM memory ms WHERE ms.memory_id = f.memory_id AND ms.length_tier IN (${validLengths.map(() => '?').join(', ')}))`)
+    args.push(...validLengths)
+  }
+
+  const structures = shape.structure === undefined
+    ? []
+    : Array.isArray(shape.structure) ? shape.structure : [shape.structure]
+  /** @type {string[]} */
+  const validStructures = []
+  for (const tier of structures) {
+    if (!STRUCTURE_TIERS.includes(tier)) {
+      throw new MemoryError(ERR.INVALID_ENUM, `unknown structure tier ${JSON.stringify(tier)}; expected ${STRUCTURE_TIERS.join(', ')}`)
+    }
+    validStructures.push(tier)
+  }
+  if (validStructures.length > 0) {
+    clauses.push(`AND EXISTS (SELECT 1 FROM memory ms WHERE ms.memory_id = f.memory_id AND ms.structure_tier IN (${validStructures.map(() => '?').join(', ')}))`)
+    args.push(...validStructures)
+  }
+
+  return { clause: clauses.join('\n      '), args }
+}
 /**
  * 候选内容 → 稳定短哈希。
  *
