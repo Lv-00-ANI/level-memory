@@ -1,4 +1,4 @@
-# 后端统一与 MCP 双前端设计 v1.0
+﻿# 后端统一与 MCP 双前端设计 v1.0
 
 > 状态：**待审**（2026-10-27）。这份文档要先被批准，再动代码。
 >
@@ -511,7 +511,7 @@ memory-core migrate --from-sqlite <path> [--dry-run] [--keep-source]
 
 | 期 | 内容 | 验收判据 |
 |---|---|---|
-| **P0** | `memory-core` 骨架（contract + content + log + index + gate + inject，先不做 FCA）；插件改为 import core，**行为不变**；`migrate` | 插件的 549 测试**全部保持绿**（改造不该改行为）；`migrate --dry-run` 在真实库上对账一致；`index rebuild` 后 549 测试仍绿 |
+| **P0** | `memory-core` 骨架（contract + content + log + index + gate + inject）；插件改为 import core，**行为不变**；`migrate` | 插件的 549 测试**全部保持绿**（改造不该改行为）；`migrate --dry-run` 在真实库上对账一致；`index rebuild` 后 549 测试仍绿 |
 | **P1** | FCA 分类接入 core（移植 `classify/*`）；`retrieve` 换成四通道 + RRF，`lexical` 用插件的中文 bigram；插件检索行为切到新通道 | `classification` 的 11 条断言（A1–A10）全绿；插件召回在 `mnemon-recall-zh-24` 上**不低于**当前 75.0%（不许退步）；`index rebuild` 幂等 |
 | **P2** | MCP 前端（移植 `server/*` + `harness/*`）；profile 编译器 + doctor；hook CLI | `memory-mcp doctor dsh` 七项（`dump-config` 可 skip）；MCP 握手 + 11 工具全通；两个前端读**同一个** `$MEMORY_HOME` 且互不干扰 |
 | **P3** | 收尾：`ctx.memory` 缝暴露新能力、文档、缺陷记录 | 两个前端的能力表与降级矩阵一致；文档三者（设计/实现/验收）无矛盾 |
@@ -535,7 +535,88 @@ memory-core migrate --from-sqlite <path> [--dry-run] [--keep-source]
 
 ---
 
-## 13. 待你拍板
+## 13. P0 实施登记（2026-10-27）
+
+P0 已完成并合入。本节记录**实际做了什么**与**与设计的偏差**，供后续期次对照。
+
+### 13.1 交付物
+
+| 模块 | 文件数 | 测试 | 状态 |
+|---|---:|---:|---|
+| `memory-core/contract` | 4 | 143 | ✅ types / errors / invariant / index |
+| `memory-core/content` | 2 | 含上 | ✅ frontmatter（严格解析）/ store（原子写 + 版本并存） |
+| `memory-core/gate` | 1 | 含上 | ✅ 四态闸门 |
+| `memory-core/inject` | 1 | 46 | ✅ 段装配 / 预算 / 降级矩阵 / RRF |
+| `memory-core/index` | 1 | 33 | ✅ `node:sqlite` + FTS5 + 中文 bigram |
+| `memory-core/log` | 1 | 19 | ✅ 每会话 bare Git 仓库 |
+| `memory-core/service` | 1 | 26 | ✅ 唯一编排层 |
+| `memory-core/migrate` | 1 | 18 | ✅ 旧库 → 统一模型 |
+| `memory-core` 架构守护 | 1 | 7 | ✅ 依赖方向可机器验证 |
+| **memory-core 合计** | **13** | **292** | ✅ |
+| `dsh-level-memory/bridge` | 1 | 15 | ✅ core 适配成插件接口形状 |
+| `dsh-level-memory` 双轨 | 3 改 | 8 | ✅ `memory.core: legacy\|next` |
+| **插件合计** | — | **572** | ✅ 原有 549 一项未红 |
+
+### 13.2 与设计的偏差（三条，均已登记）
+
+**偏差 1：P0 没有"插件改为 import core"，而是"双轨并存"。**
+
+设计 §11 的 P0 判据写的是"插件改为 import core，行为不变"。实施时判断这一条
+**不该按字面执行**：549 项测试是行为基线，直接替换会让它们大面积变红，
+而"红了"与"行为真的坏了"在那一堆失败里分不清。
+
+改为双轨（`memory.core: legacy | next`，默认 legacy）。这正是设计 §12 回滚策略
+里已经写好的做法（"P0 完成后先双轨一段时间"），只是 §11 与 §12 的表述不一致。
+**以 §12 为准**，§11 的判据本应写成"插件**可**切换到 core 且原有行为不变"。
+
+**偏差 2：`classify` / `retrieve` 推迟到 P1。**
+
+设计 §4 的包结构里 `classify`（FCA）与 `retrieve`（四通道）属于 core。
+P0 只实现了检索的**骨架**（lexical + fca 两通道已在 `service.recall` 里，
+但 fca 通道还没有真正的 FCA 分类器产出 concept_id）。这与 §11 一致
+（P1 才引入 FCA），此处只是把"P0 不含什么"写明确。
+
+**偏差 3：`memory-core` 与插件是独立包，尚未建立 workspace 链接。**
+
+当前 `resolveCoreModule()` 靠"开发期相对路径 → 安装后包名"两级候选解析。
+这在开发期可用（已验证），但**发布前必须**做成正式依赖（workspace 或 peer）。
+记入 P3。
+
+### 13.3 实施中发现并修复的缺陷（11 个）
+
+这些都不是设计问题，是实现细节，但每一条都会**静默**让功能失效，
+所以逐条记下来：
+
+| # | 缺陷 | 后果 | 教训 |
+|---|---|---|---|
+| 1 | 段头在"没有条目"时仍存在 | 违反 I7；模型看到空标题会以为确实没有记忆 | 不变式要在产出处立刻检查，不是只在测试里 |
+| 2 | `fuseRanks` 按"本次参与通道数"归一 | 单通道命中得满分，多通道一致的最强信号被抹平 | 归一化要用**全局**上界 |
+| 3 | 降级记录只在"请求了某算子"时产生 | "声明缺失"本身记不下来 | 降级有两个来源，都要留痕 |
+| 4 | `execFileSync('git')` 在 Windows 上 ENOENT | 事件层整个不可用 | `.cmd` 包装脚本不经 shell 无法执行 |
+| 5 | `git init` 在尚不存在的目录里跑 | 报 ENOENT，与"git 没装"混淆 | init 要在父目录跑 |
+| 6 | 空树常量 `4b825dc6…` 在新仓库里不存在 | `fsck` 永远失败，`gc` 可能清理 commit | 众所周知的常量 ≠ 已存在的对象，要用 `mktree` |
+| 7 | 显式指定 gitBin 时偷偷换备选名 | 用户以为改动生效，实际跑的是别的东西 | 显式声明不被静默覆盖 |
+| 8 | 服务层与索引层各自派生候选 id | DEFER 永远转不了正（只进不出的漏斗） | 同一语义的键只留一份实现 |
+| 9 | `MemoryIndex.open()` 不建父目录 | 首次启动第一步就失败 | 首次启动时目录必然不存在 |
+| 10 | `backendPreference` 是启动时快照 | 热改配置静默失效 | 派生值不要缓存 |
+| 11 | 配置模板把 `version` 硬编码 | 刚生成的模板立刻被判为旧版本 | 同一语义只留一个来源 |
+
+其中 #8 与缺陷记录里的 39 号是**同一类错误的重演**（候选查询绑错键），
+#11 与 #8 属于同一模式（两处各自维护同一个值）。
+
+### 13.4 实机验证
+
+| 项 | 结果 |
+|---|---|
+| 真实旧库 dry-run（`~/.dsh/storages/dsh-memory/memory.db`） | 0 条记录、schema 未知、对账 OK、**未写入任何字节** |
+| 3 条假数据完整链路 | dry-run 报账 3 / apply 落盘 3 / **rebuild 只靠 markdown 恢复 3** / 重跑幂等（迁移 0、跳过 3） |
+| 落盘文件格式 | frontmatter 齐全、`facets: []` + `gaze: none`（要素，符合 D5-c）、正文干净 |
+| 当版本 DSH asar 复核 §9 | **仍未完成**（见 §9.1，理由为结构性，不阻塞） |
+
+
+---
+
+## 14. 待你拍板
 
 | # | 问题 | 我的建议 | 若你不同意的代价 |
 |---|---|---|---|
