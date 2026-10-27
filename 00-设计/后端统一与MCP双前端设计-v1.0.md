@@ -928,7 +928,7 @@ P3 之后用户追加了一轮结构性改动，独立成篇：
 | P0-3 | `cordis.patch.yml` 入口测试 | ✅ **已实施**（10 项，含 6 条反向验证） |
 | P1-1 | 接 `tokenMeter` + 三档回落口径 | ✅ **已实施**（见 §15.6） |
 | P1-2 | 超时诚实（报 `degraded`，不谎称硬截止） | ✅ **已实施**（见 §15.7） |
-| P1-3 | 并发写校验（`VERSION_CONFLICT`） | 待实施 |
+| P1-3 | 并发写校验（`VERSION_CONFLICT`） | ✅ **已实施**（见 §15.8） |
 | P1-4 | `memory_get` 体积上限（4KB + `_truncated` + `offset`） | 待实施 |
 | P1-5 | `rTakeover` 两个缺陷 | 待实施（feature 默认关闭，潜伏） |
 | P1-6 | `scope_key` HMAC 别名 | 待实施 |
@@ -936,6 +936,47 @@ P3 之后用户追加了一轮结构性改动，独立成篇：
 | P2 | 见 `U-P2-01` ~ `U-P2-10` | 待实施 |
 
 逐项明细与触发条件见 [docs/未完成清单.md](../docs/未完成清单.md)。
+
+### 15.8 P1-3 实施登记：文档写入的并发校验
+
+**问题**：`docs/store.js` 的写入是「原子写」但**不防覆盖**：两个写者各自读到
+version 3、各自算出 version 4、各自写入 —— 后写者赢，前写者的增量
+**无声消失**。而 `VERSION_CONFLICT` 这个错误码早就定义了，**从未被抛出**。
+
+**实现**：`#write(docId, meta, body, { expectedVersion })`
+
+写入前重读盘上的 version，不符则抛 `VERSION_CONFLICT` 且**什么都不写**
+（不写正文、不推版本、不留临时文件）。
+
+| 调用点 | `expectedVersion` |
+|---|---|
+| `create()` | `0`（期望"不存在"） |
+| `mutate()` | 刚读到的 `doc.version`；调用方也可传 `expected_version` 做长窗口校验 |
+
+**三个边角判定**：
+
+1. **盘上文件读不出来 → 也当冲突**（`actual_version: null`）。
+   这里的严格是刻意的：`parseDocText` 本身很宽松（没有 frontmatter 就当
+   空 meta），所以"缺 version 的 .md 文件"会被读成 version 1。若这里也宽松，
+   一份被外部改坏或手写的文件就会被当成 version 1 然后**静默覆盖**。
+   现在只有 `doc_id` 与 `version` 都在 frontmatter 里，才算"读得出版本"。
+2. **`expected_version` 必须是非负整数**，否则抛 `INVALID_REQUEST` 而不是
+   `VERSION_CONFLICT`。挡在 store 层（唯一权威）：若让 `1.5` 或 `'3'` 进来，
+   比较会静默失配 → 每次都冲突，而错误信息看起来像"别人改了"——
+   那是把一个输入错误伪装成并发冲突，很难查。
+3. **MCP 三个文档工具都暴露 `expected_version`**（append / annotate /
+   supersede）。模型读了文档、想了三步、再回来追加时，那三步里文档可能
+   已经变了。
+
+**残余风险（必须写在文档里，不假装解决）**：
+
+这是**乐观**并发控制，不是原子 CAS——重读 version 与 `rename` 之间仍有一个
+微秒级窗口。真正消除需要 OS 级文件锁（`flock` / `LockFileEx`），而本项目
+默认档是零依赖 + 单进程：单进程下窗口根本不存在。所以本轮做到"把窗口从
+整个 read-modify-write 缩到两次系统调用之间"，并登记 `U-CAP-03`。
+
+**测试**：`memory-core/test/contract/docs-concurrency.spec.js`（9 项）
++ `memory-mcp/test/tools-docs-concurrency.spec.js`（7 项）。
 
 ### 15.7 P1-2 实施登记：超时诚实
 

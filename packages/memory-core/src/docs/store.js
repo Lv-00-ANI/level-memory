@@ -192,26 +192,103 @@ export class DocStore {
   }
 
   /**
-   * 原子写。
+   * 写一份文档。
+   *
+   * ## 它保证什么
+   *
+   * 1. **不会写出半个文件**：先写临时文件再 `rename`（同目录 rename 在
+   *    POSIX 与 NTFS 上都是原子的）。
+   * 2. **不会静默覆盖别人的写**：给了 `expectedVersion` 就先重读盘上的
+   *    version，不符则抛 `VERSION_CONFLICT` 且**什么都不写**。
+   *
+   * ## 它不保证什么（必须诚实）
+   *
+   * 这是**乐观**并发控制，不是原子 CAS：重读 version 与 `rename` 之间仍有
+   * 一个微秒级窗口，两个写者恰好挤在那里时后写者仍会覆盖。
+   *
+   * 真正的原子性需要 OS 级文件锁（`flock` / `LockFileEx`），而本项目的
+   * 默认档是**零依赖 + 单进程**：单进程下这个窗口根本不存在（事件循环
+   * 串行执行）。所以这里做到"把窗口从整个 read-modify-write 缩到两次
+   * 系统调用之间"，并**明确记下残余风险**，而不是假装已经解决。
+   *
+   * 见 `docs/未完成清单.md` 的 `U-CAP-03`。
    *
    * @param {string} docId
    * @param {Record<string, string | number>} meta
    * @param {string} body
+   * @param {{ expectedVersion?: number }} [options]
+   *   `expectedVersion`：期望的当前版本。`0` 表示"期望文件不存在"。
+   *   不给则不做校验（仅供内部无条件写入使用）。
    */
-  /**
-   * 原子写。
-   *
-   * **注意它只保证「不会写出半个文件」，不保证「不会覆盖别人的写」。**
-   *
-   * @unimplemented(U-PROM-03) 加上「并发写校验」：先重读比对 version，
-   * 不符则抛 ERR.VERSION_CONFLICT 且不写任何东西。见 docs/未完成清单.md。
-   */
-  #write(docId, meta, body) {
+  #write(docId, meta, body, options = {}) {
     this.#ensure()
     const path = this.#pathOf(docId)
+
+    const expected = options.expectedVersion
+    if (expected !== undefined) {
+      /**
+       * 版本号必须是非负整数。
+       *
+       * 挡在 store 层而不是工具层，因为这个函数是**唯一权威**：任何前端
+       * （MCP 工具、插件、将来的别的东西）都经过这里。若让一个 `1.5` 或
+       * `'3'` 进来，比较会静默失配 → 每次都冲突，而错误信息看起来像
+       * "别人改了" —— 那会把一个输入错误伪装成并发冲突，很难查。
+       */
+      if (!Number.isInteger(expected) || expected < 0) {
+        throw new MemoryError(
+          ERR.INVALID_REQUEST,
+          `expected_version must be a non-negative integer, got ${JSON.stringify(expected)}`,
+          { expected_version: expected },
+        )
+      }
+      const actual = this.#onDiskVersion(path)
+      if (actual !== expected) {
+        throw new MemoryError(
+          ERR.VERSION_CONFLICT,
+          actual === null
+            ? `document ${JSON.stringify(docId)} already exists but its version cannot be read; refusing to overwrite it blindly`
+            : `document ${JSON.stringify(docId)} is at version ${actual}, expected ${expected}; ` +
+              'another writer changed it (re-read the document and retry)',
+          { doc_id: docId, expected_version: expected, actual_version: actual },
+        )
+      }
+    }
+
     const temp = `${path}.tmp`
     writeFileSync(temp, renderDocText(meta, body), 'utf8')
     renameSync(temp, path)
+  }
+
+  /**
+   * 读盘上某份文档的 version。
+   *
+   * `0` 表示文件不存在（"还没有任何版本"），`null` 表示文件存在但读不出来
+   * ——这两种在并发校验里含义不同：前者对 `expectedVersion: 0` 是**匹配**的，
+   * 后者永远是冲突（宁可报错，也不盲改一个看不懂的文件）。
+   *
+   * @param {string} path
+   * @returns {number | null}
+   */
+  #onDiskVersion(path) {
+    if (!existsSync(path)) return 0
+    try {
+      const { meta } = parseDocText(readFileSync(path, 'utf8'))
+      /**
+       * 只有**带完整 frontmatter** 的文件才算"读得出版本"。
+       *
+       * 这是个刻意的严格判定：`parseDocText` 本身很宽松（没有 frontmatter
+       * 就当空 meta + 全文正文），于是"缺 version 的 .md 文件"会被读成
+       * version 1。如果这里也宽松，一份被外部改坏/手写的文件就会被当成
+       * version 1 然后**静默覆盖**——正是要防的那个事。
+       *
+       * `doc_id` 与 `version` 都在，才认为这是我们写出的文档。
+       */
+      if (typeof meta.version !== 'string' || typeof meta.doc_id !== 'string') return null
+      const version = Number(meta.version)
+      return Number.isFinite(version) ? version : null
+    } catch {
+      return null
+    }
   }
 
   /**
@@ -237,7 +314,14 @@ export class DocStore {
       })
     }
     const body = `# ${title}\n\n${initial.body}\n`
-    this.#write(docId, { doc_id: docId, title, version: 1, created_at: now, updated_at: now }, body)
+    // `expectedVersion: 0` = 期望"还没有当前版本"。
+    // 两个创建者同时进来时，后一个会拿到 VERSION_CONFLICT，而不是静默覆盖前一个。
+    this.#write(
+      docId,
+      { doc_id: docId, title, version: 1, created_at: now, updated_at: now },
+      body,
+      { expectedVersion: 0 },
+    )
     return { doc_id: docId, title, version: 1 }
   }
 
@@ -325,10 +409,20 @@ export class DocStore {
       body = supersedeSection(body, payload, replacement, String(input.actor ?? 'model'))
     }
 
+    // 乐观并发：期望盘上还是我们刚读到的那个版本。
+    // 若另一个写者在这期间改了它，这里会抛 VERSION_CONFLICT 且不写任何东西——
+    // 比"后写者赢"好，因为后者会让前一个写者的增量**无声消失**。
+    //
+    // 调用方也可以自己传 `expected_version`（跨更长的窗口做校验）：
+    // 比如模型读了文档、想了三步、再来追加，那三步里文档可能已经变了。
+    // 传了就以调用方的为准 —— 那是更严格的断言。
+    const expectedVersion =
+      input.expected_version === undefined ? doc.version : Number(input.expected_version)
     this.#write(
       doc.doc_id,
       { doc_id: doc.doc_id, title: doc.title, version: nextVersion, created_at: doc.created_at, updated_at: now },
       body,
+      { expectedVersion },
     )
     return { doc_id: doc.doc_id, version: nextVersion, operation }
   }

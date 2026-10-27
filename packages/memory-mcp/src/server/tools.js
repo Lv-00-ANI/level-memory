@@ -609,6 +609,12 @@ export function buildTools(service, options) {
           text: STRING('Markdown to append'),
           path: { type: 'array', items: { type: 'string' }, description: 'Heading path to append into; omit to append at the end' },
           actor: STRING('Who is making the change (for the audit trail)'),
+          expected_version: {
+            type: 'integer',
+            description:
+              'Optimistic concurrency guard: the document version you last read. If the document changed since ' +
+              'then, the write is rejected with E_VERSION_CONFLICT instead of silently overwriting the other change.',
+          },
         },
         required: ['doc_id', 'text'],
         additionalProperties: false,
@@ -618,11 +624,13 @@ export function buildTools(service, options) {
         const text = requiredString(args, 'text')
         const path = optionalStringArray(args, 'path')
         const actor = optionalString(args, 'actor')
+        const expectedVersion = optionalNumber(args, 'expected_version')
         return service.mutateDoc({
           doc_id: docId,
           operation: 'append',
           payload: { text, ...(path === undefined ? {} : { path }) },
           ...(actor === undefined ? {} : { actor }),
+          ...(expectedVersion === undefined ? {} : { expected_version: expectedVersion }),
         })
       },
     },
@@ -638,6 +646,12 @@ export function buildTools(service, options) {
           hash: STRING('Passage hash from a memory source anchor (16 hex chars); disambiguates within the same heading'),
           note: STRING('The note to attach'),
           actor: STRING('Who is making the change'),
+          expected_version: {
+            type: 'integer',
+            description:
+              'Optimistic concurrency guard: the document version you last read. If the document changed since ' +
+              'then, the write is rejected with E_VERSION_CONFLICT instead of silently overwriting the other change.',
+          },
         },
         required: ['doc_id', 'note'],
         additionalProperties: false,
@@ -656,6 +670,10 @@ export function buildTools(service, options) {
             ...(hash === undefined ? {} : { hash }),
           },
           actor: optionalString(args, 'actor') ?? 'model',
+          ...(() => {
+            const expectedVersion = optionalNumber(args, 'expected_version')
+            return expectedVersion === undefined ? {} : { expected_version: expectedVersion }
+          })(),
         })
       },
     },
@@ -672,6 +690,12 @@ export function buildTools(service, options) {
           hash: STRING('Passage hash (16 hex chars)'),
           replacement: STRING('The replacement text'),
           actor: STRING('Who is making the change'),
+          expected_version: {
+            type: 'integer',
+            description:
+              'Optimistic concurrency guard: the document version you last read. If the document changed since ' +
+              'then, the write is rejected with E_VERSION_CONFLICT instead of silently overwriting the other change.',
+          },
         },
         required: ['doc_id', 'replacement'],
         additionalProperties: false,
@@ -690,6 +714,10 @@ export function buildTools(service, options) {
             ...(hash === undefined ? {} : { hash }),
           },
           actor: optionalString(args, 'actor') ?? 'model',
+          ...(() => {
+            const expectedVersion = optionalNumber(args, 'expected_version')
+            return expectedVersion === undefined ? {} : { expected_version: expectedVersion }
+          })(),
         })
       },
     },
