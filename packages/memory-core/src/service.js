@@ -35,6 +35,7 @@ import { ERR, EXTRACTION_CODES, GATE_CODES, MemoryError } from './contract/error
 import { normalizeFacets, normalizeWriteRequest } from './contract/types.js'
 import { MemoryStore } from './content/store.js'
 import { evaluateWrite, gateAuditRecord } from './gate/write.js'
+import { sanitizeForWrite } from './contract/sanitize.js'
 import { compileInjectionPlan } from './inject/compiler.js'
 import { collectPassages, selectPassages } from './inject/passages.js'
 import { ClassificationEngine } from './classify/engine.js'
@@ -275,9 +276,45 @@ export class MemoryService {
   write(request, context = {}) {
     this.open()
 
+    // ── ⓪ 凭据脱敏（**在任何判定之前**）──
+    //
+    // 放在最前面而不是放进闸门，有两个理由：
+    //
+    // 1. **它必须无条件执行**。闸门会因 `bypassGate` 被跳过，而脱敏不能——
+    //    一条带 key 的记忆无论从哪条路径进来都不该落盘。
+    // 2. 后面的判重、内容哈希、闸门判定都应当基于**脱敏后**的文本。
+    //    否则同一个 key 换个说法就能绕过 MERGE 判重。
+    //
+    // 这条曾经是真实的安全缺口：脱敏只存在于插件前端，走 MCP 或直连
+    // 后端时原文落盘（外部安全测试实测「我的密钥是 sk-xxxx」走 MCP
+    // 原样入库，走插件才被过滤）。现在收归 core，唯一入口。
+    const sanitized = sanitizeForWrite(String(request.body ?? ''))
+    if (sanitized.dropped) {
+      const decision = {
+        action: /** @type {any} */ ('drop'),
+        reason: `the body contained nothing but credentials (${sanitized.hits.join(', ')})`,
+        code: GATE_CODES.DROPPED_CREDENTIAL,
+      }
+      this.gateCounts[decision.action] = (this.gateCounts[decision.action] ?? 0) + 1
+      this.#audit(
+        gateAuditRecord(decision, { turn: context.turn ?? 0, ...(context.session === undefined ? {} : { session: context.session }) }),
+      )
+      return { decision, memory_id: undefined, version: undefined, record: undefined }
+    }
+    if (sanitized.hits.length > 0) {
+      // 有替换但仍有内容：继续，并在审计里记下过滤过什么。
+      this.#audit({
+        type: 'write.redacted',
+        turn: context.turn ?? 0,
+        session: context.session ?? '',
+        hits: sanitized.hits,
+      })
+    }
+
     // ── ① 形状校验 ──
     const normalized = normalizeWriteRequest({
       ...request,
+      body: sanitized.body,
       scope: request.scope ?? 'session',
       scope_key: request.scope_key ?? context.session ?? '',
     })

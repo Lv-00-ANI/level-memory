@@ -1,4 +1,4 @@
-﻿/**
+/**
  * 文档层 —— 结构化正文，记忆是它的索引卡片。
  *
  * ## 为什么要有文档层
@@ -43,6 +43,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFile
 import { join } from 'node:path'
 
 import { ERR, MemoryError } from '../contract/errors.js'
+import { sanitizeForWrite } from '../contract/sanitize.js'
 import { hashPassage, resolveAnchor as resolveAnchorImpl, splitPassages } from './anchor.js'
 
 /** 允许的修改操作（封闭集合）。 */
@@ -220,7 +221,14 @@ export class DocStore {
       throw new MemoryError(ERR.LABEL_CONFLICT, `a document titled ${JSON.stringify(title)} already exists`, { doc_id: docId })
     }
     const now = this.now()
-    const body = `# ${title}\n\n${String(input.body ?? '').trim()}\n`
+    // 初始正文同样过脱敏——创建时带一个 key，与 append 时带，泄露后果一样。
+    const initial = sanitizeForWrite(String(input.body ?? '').trim())
+    if (initial.dropped) {
+      throw new MemoryError(ERR.INVALID_REQUEST, 'the initial body contained nothing but credentials', {
+        redacted: initial.hits,
+      })
+    }
+    const body = `# ${title}\n\n${initial.body}\n`
     this.#write(docId, { doc_id: docId, title, version: 1, created_at: now, updated_at: now }, body)
     return { doc_id: docId, title, version: 1 }
   }
@@ -256,6 +264,31 @@ export class DocStore {
     }
 
     const payload = /** @type {Record<string, unknown>} */ (input.payload ?? {})
+
+    // ── 文档写入同样要脱敏 ──
+    //
+    // 一个容易漏的地方：文档和记忆是**两个存储**，两边都要过脱敏。
+    // 早先只给 `service.write()` 加了脱敏，于是：
+    //
+    //   memory_write  里的 key → 被过滤 ✅
+    //   memory_doc_append 里的 key → 原文落盘 ❌
+    //
+    // 而文档的正文**也会**被注入（`compileCascade` 的片段）和读回，
+    // 泄露路径与记忆完全一样。所以这里对每个 string 字段都过一遍。
+    for (const key of ['text', 'note', 'replacement']) {
+      if (typeof payload[key] !== 'string') continue
+      const sanitized = sanitizeForWrite(/** @type {string} */ (payload[key]))
+      if (sanitized.dropped) {
+        throw new MemoryError(
+          ERR.INVALID_REQUEST,
+          `the "${key}" payload contained nothing but credentials (${sanitized.hits.join(', ')})`,
+          { field: key, redacted: sanitized.hits },
+        )
+      }
+      payload[key] = sanitized.body
+      if (sanitized.hits.length > 0) payload.__redacted = sanitized.hits
+    }
+
     const nextVersion = doc.version + 1
     const now = this.now()
 

@@ -383,7 +383,7 @@ core 产出 `InjectionPlan`（段 + 算子 + 降级 + 文本 + cursor），前�
 | 插件 `core/slot.js` + `core/value.js` + `core/budget.js` | 搬入 core | 注入的价值/预算模型比 MCP 实验细 |
 | 插件 `core/write-gate.js`（157 行，含 4 缺陷教训） | 搬入 core，`DEFER` 落到候选表 | MCP 实验没有闸门 |
 | 插件 `host/consolidation.js` + `features/decay` | 搬入 core | MCP 实验没有整理与衰减 |
-| 插件 `host/sanitize.js`（脱敏 + 自注入剥离） | 搬入 core | 安全底线，谁写都得过 |
+| 插件 `host/sanitize.js`（脱敏 + 自注入剥离） | ✅ **已搬入 core**（`contract/sanitize.js`） | 安全底线，谁写都得过。**曾经没落地**——见缺陷 56 |
 | 插件 `host/tool-schema.js`（263 行） | 留在前端（两边各一份薄封装） | 是"给某个宿主的工具契约"，不是后端逻辑 |
 | 插件 `host/seam.js` + 4 贡献 + 事件订阅 | 留在前端 A | T3 专属 |
 | 插件 `features/llm-extraction/*` | 留在前端 A | K4：抽取是前端能力 |
