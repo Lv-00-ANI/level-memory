@@ -186,9 +186,24 @@ export async function runDoctor(options) {
       }
     }
 
+    // 声明的传输方式也必须是真的。
+    //
+    // 这一条来自一个具体的历史问题：`transport` 曾写成
+    // `['stdio', 'streamable-http']`，而代码里没有任何 HTTP 实现。
+    // 用的人会以为"配一下就能用"。现在声明与实现必须一致。
+    const IMPLEMENTED_TRANSPORTS = new Set(['stdio'])
+    const transports = options.profile?.capabilities?.transport
+    if (Array.isArray(transports)) {
+      for (const kind of transports) {
+        if (!IMPLEMENTED_TRANSPORTS.has(String(kind))) {
+          problems.push(`transport "${kind}" is declared supported but this frontend implements only ${[...IMPLEMENTED_TRANSPORTS].join(', ')}`)
+        }
+      }
+    }
+
     checks.push(
       problems.length === 0
-        ? check('server-contract', 'pass', `serverName ok; instructions ${bytes}/${limit} bytes; no fictional channels`)
+        ? check('server-contract', 'pass', `serverName ok; instructions ${bytes}/${limit} bytes; no fictional channels or transports`)
         : check('server-contract', 'fail', problems.join('; ')),
     )
   }

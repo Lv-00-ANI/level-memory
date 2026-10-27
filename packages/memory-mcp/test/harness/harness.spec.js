@@ -647,3 +647,41 @@ describe('内建 profile 与 profile.json 不得漂移', () => {
     assert.deepEqual(file, JSON.parse(JSON.stringify(DSH_PROFILE)))
   })
 })
+
+describe('transport 声明只列真正实现的', () => {
+  test('**不声明 streamable-http**（只有声明没有实现，是空头承诺）', () => {
+    // 这条钉住一个具体的历史问题：`capabilities.transport` 曾写成
+    // `['stdio', 'streamable-http']`，而代码里除了这条声明没有任何
+    // HTTP 相关实现。要用 HTTP 的人会以为"配一下就能用"。
+    assert.equal(DSH_PROFILE.capabilities.transport.includes('streamable-http'), false)
+  })
+
+  test('声明了 stdio（这是真的实现了的）', () => {
+    assert.ok(DSH_PROFILE.capabilities.transport.includes('stdio'))
+  })
+
+  test('默认传输在声明清单里', () => {
+    assert.ok(DSH_PROFILE.capabilities.transport.includes(DSH_PROFILE.defaults.transport))
+  })
+
+  test('server-contract 能抓出声明了未实现的传输', async () => {
+    const target = join(dir, 'cordis.patch.yml')
+    const entry = join(dir, 'server.js')
+    writeFileSync(entry, '// entry\n', 'utf8')
+    install({
+      targetPath: target,
+      patchContent: emitCordisPatch({
+        profile: DSH_PROFILE,
+        serverEntry: entry,
+        nodeBinary: 'node.exe',
+        home: 'data',
+      }).content,
+    })
+    const profile = structuredClone(DSH_PROFILE)
+    profile.capabilities.transport.push('streamable-http')
+    const result = await runDoctor({ profile, targetPath: target })
+    const item = result.checks.find((check_) => check_.name === 'server-contract')
+    assert.equal(item?.status, 'fail')
+    assert.match(String(item?.detail), /streamable-http/)
+  })
+})

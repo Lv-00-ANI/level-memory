@@ -9,7 +9,7 @@
   },
   "capabilities": {
     "discovery": "cordis-patch",
-    "transport": ["stdio", "streamable-http"],
+    "transport": ["stdio"],
     "channels": {
       "tools": true,
       "instructions": "mcp-server-instructions",

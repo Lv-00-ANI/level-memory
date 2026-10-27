@@ -791,7 +791,7 @@ P2 完成：MCP 前端可独立分发、可装进 DSH、可自检。
 | 项 | 状态 | 说明 |
 |---|---|---|
 | hook 通道（`UserPromptSubmit`） | ✅ 已修正 | 核对当版本 DSH 全量包名，**没有 hook 机制**。声明改为 `false`（原为 `true`，属照抄他项目的空头承诺） |
-| `streamable-http` | ⏳ | profile 声明支持，只实现了 stdio |
+| `streamable-http` | ⛔ 已改声明 | 曾声明 `["stdio", "streamable-http"]` 但**没有任何 HTTP 实现**（与 `hookContext` 同类的空头承诺）。现只声明 `["stdio"]`，并加注释标注待实现；doctor 的 `server-contract` 会抓出这类不一致 |
 | 多 harness profile | ⏳ | 只有 dsh；结构已按多 harness 设计 |
 | 向量通道（`vector`） | ✅ 已下结论 | 实测跨语言词元零重合、余弦恒为 0；接入后 top1 从 91.7% 跌到 87.5%。**保留实现、不接入默认路径**，为真向量留接口 |
 
