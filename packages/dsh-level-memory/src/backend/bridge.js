@@ -249,6 +249,54 @@ export class CoreBackedService {
   }
 
   /**
+   * 列出文档（只读）。
+   *
+   * 为什么插件前端只暴露**只读**的文档接口：
+   *
+   * 插件是**自动运行**的——它按轮次抽取、注入，没有人盯着。
+   * 让自动路径拥有"改文档"的能力，等于把"可能改错"的风险放进
+   * 一个无人监督的循环里。文档的修改交给显式调用（MCP 工具、
+   * 或用户明确要求的整理动作），那里有人或模型在当下做判断。
+   *
+   * @returns {{ doc_id: string, title: string, version: number, updated_at: string }[]}
+   */
+  listDocs() {
+    return this.core.listDocs()
+  }
+
+  /**
+   * 读一份文档的正文（只读）。
+   *
+   * @param {string} docId
+   * @returns {{ doc_id: string, title: string, version: number, body: string, passages: number } | undefined}
+   */
+  readDoc(docId) {
+    return this.core.readDoc(docId)
+  }
+
+  /**
+   * 解析一条记忆的来源位点（只读）。
+   *
+   * @param {string} addr 插件侧的地址（`kind:hash` 形式）。
+   * @returns {Record<string, unknown> | undefined}
+   */
+  resolveSource(addr) {
+    const resolved = this.core.resolveSource(coreIdOfAddr(addr))
+    if (resolved === undefined) return undefined
+    return resolved
+  }
+
+  /**
+   * 列出索引某份文档的记忆（只读）。
+   *
+   * @param {string} docId
+   * @returns {Record<string, unknown>[]}
+   */
+  memoriesForDoc(docId) {
+    return this.core.memoriesForDoc(docId)
+  }
+
+  /**
    * 读一条（插件接口形状）。
    * @param {string} addr
    * @returns {Record<string, unknown> | undefined}

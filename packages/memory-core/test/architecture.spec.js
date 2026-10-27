@@ -204,10 +204,9 @@ describe('core 不认识任何前端', () => {
 // ══════════════════════════════════════════════════════════════════
 
 describe('模块清单：文档声明的模块必须真实存在', () => {
-  test('设计里声明的 P0 模块目录都在', () => {
-    // 与 00-设计/后端统一与MCP双前端设计-v1.0.md §4 的 P0 范围对齐。
-    // P1 的 classify / retrieve 与 P2 的 server / harness 尚未建，不在此列。
-    const expected = ['contract', 'content', 'gate', 'inject', 'index', 'log']
+  test('设计里声明的模块目录都在', () => {
+    // 与设计文档对齐：P0 的五层 + P1 的 classify/retrieve + 后续轮次的 shape/docs。
+    const expected = ['contract', 'content', 'gate', 'inject', 'index', 'log', 'classify', 'retrieve', 'shape', 'docs']
     const actual = new Set(SOURCE_FILES.map(topModule))
     for (const name of expected) {
       assert.ok(actual.has(name), `module "${name}" must exist under src/`)
@@ -215,14 +214,90 @@ describe('模块清单：文档声明的模块必须真实存在', () => {
   })
 
   test('每个模块目录都有入口文件', () => {
-    // 入口有两个合法形态：`<module>/index.js` 或单文件模块。
     for (const module of new Set(SOURCE_FILES.map(topModule))) {
       if (module === '(root)') continue
-      const hasIndex = SOURCE_FILES.some((file) => file === join(SRC_ROOT, module, 'index.js'))
       const hasFiles = SOURCE_FILES.some((file) => topModule(file) === module)
       assert.ok(hasFiles, `module "${module}" must contain at least one file`)
-      // 不强制 index.js，但记下现状：目前只有 contract 有。
-      void hasIndex
     }
+  })
+})
+
+describe('分层依赖方向：新层也必须守住', () => {
+  /** 读一个源码文件的 import 说明符。 */
+  function importsOf(file) {
+    /** @type {string[]} */
+    const specifiers = []
+    for (const line of readFileSync(file, 'utf8').split('\n')) {
+      const match = /^\s*(?:import|export)\b.*?from\s+['"]([^'"]+)['"]/.exec(line)
+      if (match !== null) specifiers.push(match[1])
+      const sideEffect = /^\s*import\s+['"]([^'"]+)['"]/.exec(line)
+      if (sideEffect !== null) specifiers.push(sideEffect[1])
+    }
+    return specifiers
+  }
+
+  test('docs 层不得依赖 service / inject / classify（它只被 service 用）', () => {
+    // 文档层是"存储 + 定位"，不该知道检索或注入的存在。
+    // 它依赖 contract 与自己的 anchor —— 这些都是合理方向。
+    const forbidden = ['service.js', 'inject/', 'classify/', 'index/', 'log/']
+    const violations = []
+    for (const file of SOURCE_FILES.filter((entry) => topModule(entry) === 'docs')) {
+      for (const specifier of importsOf(file)) {
+        if (!specifier.startsWith('.')) continue
+        if (forbidden.some((bad) => specifier.includes(bad))) {
+          violations.push(`${relative(SRC_ROOT, file)} imports ${specifier}`)
+        }
+      }
+    }
+    assert.deepEqual(violations, [], 'docs must stay a leaf that service composes, not a peer of it')
+  })
+
+  test('shape 层不得依赖 docs / service（形态档是独立判断）', () => {
+    const forbidden = ['service.js', 'docs/']
+    const violations = []
+    for (const file of SOURCE_FILES.filter((entry) => topModule(entry) === 'shape')) {
+      for (const specifier of importsOf(file)) {
+        if (!specifier.startsWith('.')) continue
+        if (forbidden.some((bad) => specifier.includes(bad))) {
+          violations.push(`${relative(SRC_ROOT, file)} imports ${specifier}`)
+        }
+      }
+    }
+    assert.deepEqual(violations, [], 'shape must not depend on the document layer')
+  })
+
+  test('retrieve 层不得依赖 docs / service', () => {
+    const forbidden = ['service.js', 'docs/']
+    const violations = []
+    for (const file of SOURCE_FILES.filter((entry) => topModule(entry) === 'retrieve')) {
+      for (const specifier of importsOf(file)) {
+        if (!specifier.startsWith('.')) continue
+        if (forbidden.some((bad) => specifier.includes(bad))) {
+          violations.push(`${relative(SRC_ROOT, file)} imports ${specifier}`)
+        }
+      }
+    }
+    assert.deepEqual(violations, [], 'retrieve is a leaf: no knowledge of documents or the service')
+  })
+
+  test('只有 service.js 可以直接 import docs/ 与 shape/', () => {
+    // 这两层是"能力"，不是"被到处引用的小工具"。允许 service 统一编排，
+    // 其他地方引用会让编排分散到多处——那正是本项目反复出问题的地方。
+    const allowed = new Set(['shape/classify.js'])
+    const violations = []
+    for (const file of SOURCE_FILES) {
+      const name = relative(SRC_ROOT, file).replace(/\\/g, '/')
+      if (name === 'service.js') continue
+      for (const specifier of importsOf(file)) {
+        if (!specifier.startsWith('.')) continue
+        if (!specifier.includes('docs/') && !specifier.includes('shape/')) continue
+        // inject 需要 shape/classify 来算预算档位——这是刻意的单向依赖。
+        const resolved = resolve(dirname(file), specifier)
+        const target = relative(SRC_ROOT, resolved).replace(/\\/g, '/')
+        if (allowed.has(target)) continue
+        violations.push(`${name} imports ${target}`)
+      }
+    }
+    assert.deepEqual(violations, [], 'docs/ and shape/ are composed by service; other modules must not reach into them')
   })
 })

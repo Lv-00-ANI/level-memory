@@ -1,4 +1,4 @@
-﻿/**
+/**
  * 工具表 —— 模型能调用的 11 个工具。
  *
  * ## 为什么工具表是这样设计的
@@ -530,6 +530,167 @@ export function buildTools(service, options) {
         if (session === undefined || session.length === 0) throw argError('session is required when action=bind')
         options.bindSession?.(session)
         return { session, bound: true }
+      },
+    },
+
+    // ══════════════════════════════════════════════════════════════
+    // 文档层
+    //
+    // 记忆是文档的索引卡片：需要细节时翻文档。这几个工具是**主动路径**。
+    // ══════════════════════════════════════════════════════════════
+    {
+      name: 'memory_docs',
+      description:
+        'List, read, or create documents. Documents hold structured knowledge; memories are index cards pointing into them. ' +
+        'action=list shows every document; action=read returns the full text; action=create makes a new document.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          action: { type: 'string', enum: ['list', 'read', 'create'], description: 'what to do' },
+          doc_id: STRING('Document id (required for action=read)'),
+          title: STRING('Document title (required for action=create; ids are derived from it)'),
+          body: STRING('Initial body in markdown (optional for action=create)'),
+        },
+        required: ['action'],
+        additionalProperties: false,
+      },
+      handler: async (args) => {
+        const action = requiredString(args, 'action')
+        const core = service
+        if (action === 'list') return { documents: core.listDocs() }
+        if (action === 'read') {
+          const docId = requiredString(args, 'doc_id')
+          const doc = core.readDoc(docId)
+          if (doc === undefined) throw notFound(`no document with id ${docId}`)
+          return doc
+        }
+        if (action === 'create') {
+          const title = requiredString(args, 'title')
+          const body = optionalString(args, 'body')
+          return core.createDoc({ title, ...(body === undefined ? {} : { body }) })
+        }
+        throw argError('action must be "list", "read" or "create"')
+      },
+    },
+    {
+      name: 'memory_doc_append',
+      description:
+        'Append content to a document. This is one of only three modification operations (append / annotate / supersede); ' +
+        'there is deliberately no delete or replace, so document content can never be silently removed.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          doc_id: STRING('Document id'),
+          text: STRING('Markdown to append'),
+          path: { type: 'array', items: { type: 'string' }, description: 'Heading path to append into; omit to append at the end' },
+          actor: STRING('Who is making the change (for the audit trail)'),
+        },
+        required: ['doc_id', 'text'],
+        additionalProperties: false,
+      },
+      handler: async (args) => {
+        const docId = requiredString(args, 'doc_id')
+        const text = requiredString(args, 'text')
+        const path = optionalStringArray(args, 'path')
+        const actor = optionalString(args, 'actor')
+        return service.mutateDoc({
+          doc_id: docId,
+          operation: 'append',
+          payload: { text, ...(path === undefined ? {} : { path }) },
+          ...(actor === undefined ? {} : { actor }),
+        })
+      },
+    },
+    {
+      name: 'memory_doc_annotate',
+      description:
+        'Attach a note to a passage without touching its text. The original passage is preserved verbatim; the note is added after it.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          doc_id: STRING('Document id'),
+          path: { type: 'array', items: { type: 'string' }, description: 'Heading path of the passage' },
+          hash: STRING('Passage hash from a memory source anchor (16 hex chars); disambiguates within the same heading'),
+          note: STRING('The note to attach'),
+          actor: STRING('Who is making the change'),
+        },
+        required: ['doc_id', 'note'],
+        additionalProperties: false,
+      },
+      handler: async (args) => {
+        const docId = requiredString(args, 'doc_id')
+        const note = requiredString(args, 'note')
+        const path = optionalStringArray(args, 'path')
+        const hash = optionalString(args, 'hash')
+        return service.mutateDoc({
+          doc_id: docId,
+          operation: 'annotate',
+          payload: {
+            note,
+            ...(path === undefined ? {} : { path }),
+            ...(hash === undefined ? {} : { hash }),
+          },
+          actor: optionalString(args, 'actor') ?? 'model',
+        })
+      },
+    },
+    {
+      name: 'memory_doc_supersede',
+      description:
+        'Mark a passage as superseded and provide the replacement. The original passage stays in the document for traceability; ' +
+        'a marker plus the new text is added after it. Memories anchored there will report state "superseded".',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          doc_id: STRING('Document id'),
+          path: { type: 'array', items: { type: 'string' }, description: 'Heading path of the passage' },
+          hash: STRING('Passage hash (16 hex chars)'),
+          replacement: STRING('The replacement text'),
+          actor: STRING('Who is making the change'),
+        },
+        required: ['doc_id', 'replacement'],
+        additionalProperties: false,
+      },
+      handler: async (args) => {
+        const docId = requiredString(args, 'doc_id')
+        const replacement = requiredString(args, 'replacement')
+        const path = optionalStringArray(args, 'path')
+        const hash = optionalString(args, 'hash')
+        return service.mutateDoc({
+          doc_id: docId,
+          operation: 'supersede',
+          payload: {
+            replacement,
+            ...(path === undefined ? {} : { path }),
+            ...(hash === undefined ? {} : { hash }),
+          },
+          actor: optionalString(args, 'actor') ?? 'model',
+        })
+      },
+    },
+    {
+      name: 'memory_doc_source',
+      description:
+        'Resolve what a memory points at: the document passage behind it, plus an honest state. ' +
+        'exact = unchanged; superseded = the passage was replaced (read the replacement); ' +
+        'drifted = the text changed; missing = it can no longer be found; none = this memory has no document source.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          memory_id: STRING('Memory id to resolve'),
+          doc_id: STRING('List every memory that indexes this document instead'),
+        },
+        additionalProperties: false,
+      },
+      handler: async (args) => {
+        const docId = optionalString(args, 'doc_id')
+        if (docId !== undefined) return { memories: service.memoriesForDoc(docId) }
+        const memoryId = requiredString(args, 'memory_id')
+        const resolved = service.resolveSource(memoryId)
+        if (resolved === undefined) {
+          return { state: 'none', memory_id: memoryId, detail: 'this memory has no document source' }
+        }
+        return resolved
       },
     },
   ])
