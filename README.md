@@ -13,9 +13,9 @@
 
 | 包 | 作用 | 测试 |
 |---|---|---|
-| [`packages/memory-core`](packages/memory-core) | **统一后端**：markdown 为真相 + 可重建索引 + Git 事件日志 + FCA 分类 + 四通道检索 + 写入闸门 + 注入编译器 | 339 |
-| [`packages/dsh-level-memory`](packages/dsh-level-memory) | **前端 A**：DSH 原生插件，能写 prompt 段（P/S0/S1/SLOT）、看 usage、自动抽取 | 572 |
-| [`packages/memory-mcp`](packages/memory-mcp) | **前端 B**：独立 MCP 服务，任何 MCP 客户端都能用 | 115 |
+| [`packages/memory-core`](packages/memory-core) | **统一后端**：markdown 为真相 + 可重建索引 + Git 事件日志 + FCA 分类 + 四通道检索 + 写入闸门 + 注入编译器 + 文档层 + 片段注入 + 摘要 | 556 |
+| [`packages/dsh-level-memory`](packages/dsh-level-memory) | **前端 A**：DSH 原生插件，能写 prompt 段（P/S0/S1/SLOT）、看 usage、自动抽取 | 583 |
+| [`packages/memory-mcp`](packages/memory-mcp) | **前端 B**：独立 MCP 服务，任何 MCP 客户端都能用 | 140 |
 
 依赖方向单向：两个前端 → `memory-core`，core 不认识任何前端（由架构测试守护）。
 
@@ -303,7 +303,7 @@ index.js    宿主绑定（唯一接触 @deepseek-ai/\* 的文件）
 ```bash
 cd packages/dsh-level-memory
 
-# 全部测试（549 项）
+# 全部测试（1279 项）
 npm test                       # 等价于 node --test "test/**/*.spec.js"
 ```
 

@@ -51,27 +51,188 @@ import { fileURLToPath } from 'node:url'
 const HERE = dirname(fileURLToPath(import.meta.url))
 const PACKAGE_ROOT = resolve(HERE, '..')
 
-/** 探测 dsh 可执行文件。 */
+/**
+ * 探测 dsh 可执行文件。
+ *
+ * @returns {{ bin: string, prefixArgs: string[] } | null}
+ *   Windows 上若找到 `dsh.cmd`，解析出它能直接调用的 exe + 脚本，
+ *   避免走 `.cmd`（见下方 `resolveShim` 的说明）。
+ */
 function findDsh() {
   const fromEnv = process.env.DSH_BIN
-  if (typeof fromEnv === 'string' && fromEnv.length > 0 && existsSync(fromEnv)) return fromEnv
-  const probe = spawnSync('dsh', ['--version'], { encoding: 'utf8', shell: true, timeout: 20_000 })
-  if (probe.status === 0) return 'dsh'
+  if (typeof fromEnv === 'string' && fromEnv.length > 0 && existsSync(fromEnv)) {
+    return resolveShim(fromEnv) ?? { bin: fromEnv, prefixArgs: [] }
+  }
+  // 先按"裸名字"在 PATH 上找（交给 Node 自己解析，不经 shell）。
+  const probe = spawnSync('dsh', ['--version'], { encoding: 'utf8', timeout: 20_000 })
+  if (probe.status === 0) return { bin: 'dsh', prefixArgs: [] }
+
+  // Windows：PATH 上通常只有 `.cmd` shim，Node 不经 shell 执行不了它。
+  const which = spawnSync('where', ['dsh'], { encoding: 'utf8', timeout: 10_000 })
+  if (which.status === 0) {
+    const first = String(which.stdout ?? '').split(/\r?\n/).map((line) => line.trim()).filter(Boolean)[0]
+    if (first !== undefined) {
+      const resolved = resolveShim(first)
+      if (resolved !== null) return resolved
+    }
+  }
   return null
 }
 
-/** 跑一个 dsh 命令（捕获输出）。 */
+/**
+ * 把 Windows 的 `.cmd` shim 解析成「exe + 脚本路径」。
+ *
+ * ## 为什么不能直接执行 `.cmd`
+ *
+ * 两种做法都踩过坑：
+ *
+ * - **`shell: true`**：参数被拼成一行交给 `cmd.exe`，**含空格的路径会被截断**。
+ *   DSH 的安装目录本身就有空格（`C:\...\Programs\DeepSeek-Harness`），
+ *   于是报 `'C:\...\DeepSeek' is not recognized`。
+ * - **`shell: false`**：Node 执行 `.cmd` 直接失败（`status = null`，
+ *   没有输出也没有错误）。
+ *
+ * 所以正确做法是**绕开 shim**，直接调用它包装的 exe：
+ *
+ * ```cmd
+ * @echo off
+ * set "ELECTRON_RUN_AS_NODE=1"
+ * "...\DeepSeek-Harness.exe" --expose-internals "...\app.asar\...\cli.js" %*
+ * ```
+ *
+ * 解析出 exe 与脚本，把 `--expose-internals` 等固定参数放进 `prefixArgs`，
+ * 之后所有调用都是「exe + 固定参数 + 我们的参数」，全程不经 shell，
+ * 空格安全。
+ *
+ * @param {string} shimPath
+ * @returns {{ bin: string, prefixArgs: string[] } | null}
+ */
+function resolveShim(shimPath) {
+  if (process.platform !== 'win32') return { bin: shimPath, prefixArgs: [] }
+  if (!/\.(cmd|bat)$/i.test(shimPath)) return { bin: shimPath, prefixArgs: [] }
+
+  let text
+  try {
+    text = readFileSync(shimPath, 'utf8')
+  } catch {
+    return null
+  }
+
+  // 取最后一条真正启动进程的行（形如 `"<exe>" <args...> %*`）。
+  /** @type {string | undefined} */
+  let launch
+  for (const line of text.split(/\r?\n/)) {
+    const trimmed = line.trim()
+    if (trimmed.length === 0 || trimmed.startsWith('@') || trimmed.startsWith('::')) continue
+    if (/^set\s|^setlocal|^endlocal|^exit\b|^rem\s/i.test(trimmed)) continue
+    if (/"\s+.*%[*1-9]/.test(trimmed) || /%[*]$/.test(trimmed)) {
+      launch = trimmed
+      break
+    }
+  }
+  // 退回第一行像命令的。
+  if (launch === undefined) {
+    for (const line of text.split(/\r?\n/)) {
+      const trimmed = line.trim()
+      if (/^".*"/.test(trimmed) && !/^@echo/.test(trimmed)) {
+        launch = trimmed
+        break
+      }
+    }
+  }
+  if (launch === undefined) return null
+
+  // 抽出带引号的路径：第一个是 exe，第二个通常是 CLI 脚本。
+  const quoted = [...launch.matchAll(/"([^"]+)"/g)].map((match) => match[1])
+  if (quoted.length === 0) return null
+
+  // `%~dp0` 是批处理里的"本脚本所在目录"，**带结尾反斜杠**。
+  //
+  // 必须显式展开它，否则 `resolve()` 会把它当成普通相对目录，
+  // 解析出 `...\runtime\DeepSeek-Harness.exe` 这种不存在的路径
+  // （实测 `exists = false`，正是这里踩过的坑）。
+  const shimDir = dirname(shimPath)
+
+  /** 把一个 shim 里的路径展开成绝对路径；含无法展开的变量时返回 null。 */
+  const expand = (raw) => {
+    const text = raw.replace(/%~dp0\\?/gi, `${shimDir}\\`)
+    // 剩下的 `%VAR%` 无法可靠展开，遇到就放弃解析。
+    if (/%[^%]+%/.test(text)) return null
+    return resolve(text)
+  }
+
+  const bin = expand(quoted[0])
+  if (bin === null || !existsSync(bin)) return null
+
+  /** @type {string[]} */
+  const prefixArgs = []
+
+  if (quoted.length > 1) {
+    const script = expand(quoted[1])
+    if (script === null) return null
+
+    // **不要用 `existsSync(script)` 判断脚本是否存在。**
+    //
+    // CLI 脚本在 `app.asar` 里（`...\resources\app.asar\dsh\...\cli.js`），
+    // 而 `.asar` 是一个归档文件——Node 的 `existsSync` 看不到它内部的路径，
+    // 对任何 asar 内部文件都返回 false。
+    //
+    // 早先这里检查了，后果是一串连锁反应：
+    //   resolveShim 恒返回 null → 调用方退回原始 .cmd
+    //   → `shell: false` 执行 .cmd 报 `EINVAL`
+    //   → 界面上只显示"✗ profile 创建成功"配一行空白，**一点线索都没有**
+    //
+    // 只检查 exe 就够了：exe 在真实文件系统里，它能不能跑是确定的；
+    // 脚本路径交给 exe 自己去读（Electron/Node 能读 asar）。
+
+    // 脚本**之前**的裸开关（如 `--expose-internals`）要保留，且顺序在脚本之前。
+    const beforeScript = launch.slice(0, launch.indexOf(`"${quoted[1]}"`))
+    for (const match of beforeScript.matchAll(/(?:^|\s)(--[a-zA-Z][\w-]*)/g)) {
+      prefixArgs.push(match[1])
+    }
+    prefixArgs.push(script)
+  }
+
+  return { bin, prefixArgs }
+}
+
+/**
+ * 跑一个 dsh 命令（捕获输出）。
+ *
+ * 接收 `findDsh()` 的产物（`{ bin, prefixArgs }`），把固定参数放在前面。
+ *
+ * ## 为什么全程 `shell: false`
+ *
+ * 早期这里无条件用 `shell: true`。在 Windows 上那等于把参数拼成一行交给
+ * `cmd.exe`，**含空格的路径会被截断**——DSH 的安装目录本身就有空格
+ * （`C:\...\Programs\DeepSeek-Harness`），实测报
+ * `'C:\...\DeepSeek' is not recognized`。
+ *
+ * 而 `shell: false` 又执行不了 `.cmd` shim（`status = null`，无任何输出）。
+ *
+ * 所以真正的解法是 `resolveShim()` 把 shim 拆成「exe + 脚本」，
+ * 这里只负责 `shell: false` 地跑它们——参数按数组传，空格安全。
+ *
+ * @param {{ bin: string, prefixArgs: string[] }} dsh
+ * @param {string[]} args
+ * @param {{ timeoutMs?: number, env?: Record<string, string> }} [options]
+ * @returns {{ status: number, stdout: string, stderr: string }}
+ */
 function run(dsh, args, options = {}) {
-  const result = spawnSync(dsh, args, {
+  const result = spawnSync(dsh.bin, [...dsh.prefixArgs, ...args], {
     encoding: 'utf8',
     timeout: options.timeoutMs ?? 180_000,
     env: { ...process.env, ...options.env },
-    shell: true,
+    shell: false,
   })
   return {
     status: result.status ?? 1,
     stdout: result.stdout ?? '',
     stderr: result.stderr ?? '',
+    // spawn 层面的失败（找不到可执行文件、超时被杀）在 `error` 里，
+    // 不在 stdout/stderr 里。早先没带上它，于是失败时**一点线索都没有**——
+    // 只看到 "✗ profile 创建成功" 配一行空白的 detail。
+    error: result.error === undefined ? '' : result.error.message,
   }
 }
 
@@ -98,7 +259,7 @@ const home = mkdtempSync(join(tmpdir(), 'dsh-smoke-home-'))
 const profile = `smoke-${Date.now().toString(36)}`
 const env = { DSH_HOME: home }
 
-console.log(`[smoke:host] dsh = ${dsh}`)
+console.log(`[smoke:host] dsh = ${dsh.bin} ${dsh.prefixArgs.join(' ')}`)
 console.log(`[smoke:host] DSH_HOME = ${home}`)
 console.log(`[smoke:host] profile  = ${profile}`)
 
@@ -107,7 +268,13 @@ try {
   // ── 1. 建 profile ────────────────────────────────────────────
   console.log('[1/4] 建立隔离 profile …')
   const created = run(dsh, ['--profile', profile, '--from-default-profile', 'headless', '--dump-config'], { env })
-  if (!check('profile 创建成功', created.status === 0, created.stderr.slice(0, 600))) {
+  if (
+    !check(
+      'profile 创建成功',
+      created.status === 0,
+      JSON.stringify({ status: created.status, error: created.error, stderr: created.stderr.slice(0, 400), stdout: created.stdout.slice(0, 200) }),
+    )
+  ) {
     throw new Error('cannot create a profile')
   }
 

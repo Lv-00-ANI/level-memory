@@ -1,4 +1,4 @@
-﻿/**
+/**
  * 特征共享工具 —— **只含无状态纯函数**。
  *
  * 放在 `features/shared/` 而不是 `core/` 的原因：这些函数只被 feature 使用，
@@ -47,8 +47,26 @@ export function withDeadline(promise, timeoutMs, makeError) {
       settled = true
       reject(makeError?.() ?? new Error(`timed out after ${timeoutMs}ms`))
     }, timeoutMs)
-    // `unref` 让定时器不阻止进程退出。测试与脚本场景必备。
-    if (typeof timer.unref === 'function') timer.unref()
+    // **刻意不调 `timer.unref()`。**
+    //
+    // 早期这里调了 `unref()`，理由是"不让定时器阻止进程退出，测试与脚本
+    // 场景必备"。那是个错误的权衡：
+    //
+    // `unref()` 让定时器**不计入事件循环的存活条件**。当进程里只剩这一个
+    // 定时器时（没有 socket、文件流、其它 timer），事件循环判定"没事可做"
+    // 直接退出，**超时回调永远不执行**——于是"硬截止"这条保证只在
+    // "恰好还有别的活跃句柄"时成立。
+    //
+    // 实测（Node 24）：只留这个定时器时，`await withDeadline(永不 settle
+    // 的 Promise, 30)` 打出一行 `Warning: Detected unsettled top-level await`
+    // 然后进程以 13 退出；加一个 `setInterval` 撑着就正常超时。
+    //
+    // 取舍：不 unref 意味着**进程最多多存活 timeoutMs 毫秒**；
+    // 而超时失效会让一次卡住的召回把整轮拖住、且没有任何报错。
+    // 前者是可接受的延迟，后者是静默失效——这个项目一贯选前者。
+    //
+    // 如果将来确实需要"进程不被这个定时器拖住"，正确做法不是 unref，
+    // 而是在调用点确保有一个真正该存在的活跃句柄（例如宿主连接）。
     promise.then(
       (value) => {
         if (settled) return
