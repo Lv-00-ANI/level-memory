@@ -1,4 +1,4 @@
-/**
+﻿/**
  * `@level0000x/memory-core` —— 统一后端。
  *
  * 一个后端，两个前端：
@@ -109,3 +109,13 @@ export { LOG_EVENT_TYPES, SessionLog, SessionLogManager, decodeEvent, encodeEven
 
 // ── 服务层（两个前端唯一的入口）──
 export { MemoryService, hashContent, memoryIdFromContent } from './service.js'
+
+// ── 迁移（旧库 → 统一模型）──
+export {
+  LEGACY_SCHEMA_VERSION,
+  MIGRATION_REPORT_VERSION,
+  mapLegacyRecord,
+  migrateLegacyDatabase,
+  readLegacyDatabase,
+  reconcileMigration,
+} from './migrate.js'

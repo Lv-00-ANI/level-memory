@@ -1,4 +1,4 @@
-/**
+﻿/**
  * 派生索引 —— `node:sqlite` + FTS5，**可丢弃、可重建**。
  *
  * ## 这一层的定位
@@ -24,6 +24,8 @@
  * @module index/sqlite
  */
 
+import { mkdirSync } from 'node:fs'
+import { dirname } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 
 import { ERR, MemoryError } from '../contract/errors.js'
@@ -149,6 +151,20 @@ export class MemoryIndex {
    */
   open() {
     if (this.db !== undefined) return this
+
+    // 父目录必须先存在。
+    //
+    // `new DatabaseSync(path)` 不会替我们建目录，父目录缺失时抛
+    // `unable to open database file`（errcode 14）。首次启动的场景里
+    // 这个目录本来就不存在 —— 不做这一步，服务层的第一步就失败。
+    if (this.path !== ':memory:') {
+      try {
+        mkdirSync(dirname(this.path), { recursive: true })
+      } catch (error) {
+        this.warnings.push(`cannot create the index directory: ${error instanceof Error ? error.message : String(error)}`)
+      }
+    }
+
     const db = new DatabaseSync(this.path)
     // WAL 让读写不互相阻塞；内容层与索引层可能来自不同进程（两个前端）。
     try {
