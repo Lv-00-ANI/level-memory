@@ -167,16 +167,32 @@ describe('contract 层不得依赖同层其他模块', () => {
 // ══════════════════════════════════════════════════════════════════
 
 describe('core 不认识任何前端', () => {
-  test('源码里不出现前端包名', () => {
+  test('import 说明符里不出现前端包名', () => {
+    // 判据只看 **import 说明符**，不看注释文本。
+    //
+    // 早期版本扫全文，结果 `src/index.js` 只是**在文档注释里**说明
+    // "两个前端都 import 本包"就被判违规 —— 那是叙述，不是依赖。
+    // 把注释也当依赖，会逼着人删掉有价值的说明文字，是判据写错。
     /** @type {string[]} */
     const violations = []
-    const forbidden = ['@level0000x/dsh-level-memory', '@level0000x/memory-mcp', 'dsh-agent-loop', 'cordis']
+    const forbidden = ['@level0000x/dsh-level-memory', '@level0000x/memory-mcp', 'dsh-agent-loop', '@deepseek-ai/cordis']
     for (const file of SOURCE_FILES) {
-      const text = readFileSync(file, 'utf8')
-      for (const name of forbidden) {
-        if (text.includes(name)) {
-          violations.push(`${relative(PACKAGE_ROOT, file)} mentions "${name}"`)
+      for (const spec of importSpecifiers(readFileSync(file, 'utf8'))) {
+        for (const name of forbidden) {
+          if (spec.includes(name)) violations.push(`${relative(PACKAGE_ROOT, file)} imports "${spec}"`)
         }
+      }
+    }
+    assert.deepEqual(violations, [])
+  })
+
+  test('没有任何第三方包出现在 import 里（含 @deepseek-ai/*）', () => {
+    /** @type {string[]} */
+    const violations = []
+    for (const file of SOURCE_FILES) {
+      for (const spec of importSpecifiers(readFileSync(file, 'utf8'))) {
+        if (spec.startsWith('node:') || spec.startsWith('.')) continue
+        violations.push(`${relative(PACKAGE_ROOT, file)} imports "${spec}"`)
       }
     }
     assert.deepEqual(violations, [])

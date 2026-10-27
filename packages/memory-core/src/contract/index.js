@@ -38,3 +38,16 @@ export {
   isMemoryError,
   toErrorEnvelope,
 } from './errors.js'
+
+export {
+  INVARIANTS,
+  InvariantError,
+  checkPrefixMonotonic,
+  checkHarnessOwnership,
+  checkPinnedPrefixStable,
+  checkSegmentBounds,
+  checkSortStable,
+  checkNoSilentDegradation,
+  checkAttribution,
+  checkPlan,
+} from './invariant.js'
