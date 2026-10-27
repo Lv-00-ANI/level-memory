@@ -83,6 +83,13 @@ export class MemoryFacade {
     /** 收回上一个估计器的函数（热重载用）；`undefined` 表示没装过。 */
     /** @type {(() => void) | undefined} */
     this.detachTokenMeter = undefined
+    /**
+     * 召回超时的观测（P1-2）。
+     *
+     * `waitedOut`：worker 等到了截止，主动放弃（正常路径）。
+     * `overran`：查询在截止之后才返回——**截止失效**，因为同步 sqlite 无法中断。
+     */
+    this.recallTimeouts = { count: 0, waitedOut: 0, overran: 0, lastTurn: null, last: undefined }
     /** @type {SqliteStore | null} */
     this.store = null
     /** @type {MemoryService | null} */
@@ -517,6 +524,18 @@ export class MemoryFacade {
 
     this.injectedTotal += result.accepted
     this.lastInjection = { turn: this.turn, ...result }
+
+    // ── 超时观测（P1-2）──
+    //
+    // 记下来是为了让 memory_stats 能**如实**说出「截止是建议性的」。
+    // 不记的话，一旦库变大、查询变慢，截止形同虚设而读数永远正常。
+    if (result.timeout !== undefined) {
+      this.recallTimeouts.count += 1
+      this.recallTimeouts.lastTurn = this.turn
+      this.recallTimeouts.last = result.timeout
+      if (result.timeout.outcome === 'overran') this.recallTimeouts.overran += 1
+      else this.recallTimeouts.waitedOut += 1
+    }
     return { ...result }
   }
 
@@ -1912,6 +1931,33 @@ export class MemoryFacade {
             : this.effectiveRecallTier() === 'llm'
               ? 'candidates come from keyword matching first, then the session model re-ranks them by meaning'
               : 'candidates come from keyword matching first, then embeddings re-rank them',
+        /**
+         * 召回的截止是**建议性**的（P1-2）。
+         *
+         * 必须承认一个限制：底层 sqlite 查询是**同步**的，一旦开始就无法中断。
+         * `withDeadline` 只能让**等待方**放弃，不能让**查询**停下。
+         *
+         * 所以 `state` 的判定不是"有没有配置截止"，而是"截止有没有真的生效"：
+         *
+         * | state | 条件 | 含义 |
+         * |---|---|---|
+         * | `ok` | 从未越界 | 截止在观察到的所有路径上都生效 |
+         * | `degraded` | 至少一次 `overran` | 查询在截止之后才返回——截止失效 |
+         *
+         * **不把越界算作 ok**，是三态纪律的直接要求：读数不能把
+         * "我以为拦住了"说成"拦住了"。
+         */
+        timeout: {
+          configuredMs: /** @type {any} */ (this.config.current.recall)?.timeoutMs ?? 3000,
+          enforcement: 'advisory',
+          reason:
+            'synchronous sqlite queries cannot be interrupted; the deadline stops waiting but not the query itself',
+          state: this.recallTimeouts.overran > 0 ? 'degraded' : 'ok',
+          waitedOut: this.recallTimeouts.waitedOut,
+          overran: this.recallTimeouts.overran,
+          lastTurn: this.recallTimeouts.lastTurn,
+          last: this.recallTimeouts.last ?? null,
+        },
       },
       observer: this.observer.snapshot(),
       slot: slotSummary(this.slot),

@@ -927,7 +927,7 @@ P3 之后用户追加了一轮结构性改动，独立成篇：
 | P0-1 | 声明-使用对账（`test/declaration-usage.spec.js`） | ✅ **已实施**（8 项，抓出 4 个真问题） |
 | P0-3 | `cordis.patch.yml` 入口测试 | ✅ **已实施**（10 项，含 6 条反向验证） |
 | P1-1 | 接 `tokenMeter` + 三档回落口径 | ✅ **已实施**（见 §15.6） |
-| P1-2 | 超时诚实（报 `degraded`，不谎称硬截止） | 待实施 |
+| P1-2 | 超时诚实（报 `degraded`，不谎称硬截止） | ✅ **已实施**（见 §15.7） |
 | P1-3 | 并发写校验（`VERSION_CONFLICT`） | 待实施 |
 | P1-4 | `memory_get` 体积上限（4KB + `_truncated` + `offset`） | 待实施 |
 | P1-5 | `rTakeover` 两个缺陷 | 待实施（feature 默认关闭，潜伏） |
@@ -936,6 +936,46 @@ P3 之后用户追加了一轮结构性改动，独立成篇：
 | P2 | 见 `U-P2-01` ~ `U-P2-10` | 待实施 |
 
 逐项明细与触发条件见 [docs/未完成清单.md](../docs/未完成清单.md)。
+
+### 15.7 P1-2 实施登记：超时诚实
+
+**问题**：`recall.timeoutMs` 一直被描述为「硬截止」，但底层 `node:sqlite`
+查询是**同步**的——一旦开始就无法中断。`withDeadline` 只能让**等待方**放弃，
+不能让**查询**停下。
+
+**两种失效形态，性质完全不同**：
+
+| 情形 | 现象 | 该不该报 degraded |
+|---|---|---|
+| `waited-out` | 等到截止，主动放弃，注入跳过 | ❌ 正常路径（这是设计意图） |
+| `overran` | 查询在截止**之后**才返回 | ✅ **截止失效**，必须报 |
+
+早先两者都不记，于是 `memory_stats.recall` 永远显示正常。库一大、查询一慢，
+截止就形同虚设而没人知道——本项目最怕的**静默失效**。
+
+**实现**：
+
+1. `runInjection()` 在召回前后量真实耗时，超过 deadline 时返回
+   `timeout: { outcome: 'overran', elapsedMs, ... }`，并写一条
+   `recall-overrun` 审计（审计里也标记 `enforcement: 'advisory'`，
+   避免事后误读成"查询失败"）。
+2. `facade.inject()` 累计 `waitedOut` / `overran` 计数。
+3. `memory_stats.recall.timeout` 新增：
+   ```js
+   {
+     configuredMs, enforcement: 'advisory',
+     reason: 'synchronous sqlite queries cannot be interrupted; ...',
+     state: overran > 0 ? 'degraded' : 'ok',
+     waitedOut, overran, lastTurn, last
+   }
+   ```
+
+**关键取舍**：把 `overran` 计入 `degraded` 而不是 `ok`。
+三态纪律要求读数不能把"我以为拦住了"说成"拦住了"。
+
+**测试**：`test/host/recall-timeout.spec.js`（7 项）。核心用例用**同步忙等**
+模拟不可中断——用 `await setTimeout` 是不对的，那会让出事件循环、
+测的是"超时生效"而不是"超时失效"。
 
 ### 15.6 P1-1 实施登记：Token 计量三档
 

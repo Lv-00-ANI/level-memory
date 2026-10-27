@@ -18,15 +18,24 @@
  * 不放在 `session/event`：那是**事后**通知（assistant/message 已经发生），
  * 那时本轮的 prompt 早就发出去了，改槽只会影响下一轮——语义混乱。
  *
- * ## 硬截止
- *
- * @unimplemented(U-PROM-02) 这个「硬截止」**对同步 sqlite 查询不成立**——
- * `node:sqlite` 的查询无法中断，超时返回后后台仍在跑。应把该能力态报为
- * `degraded` 并写明原因，而不是显示 `ok`。见 docs/未完成清单.md 四。
+ * ## 截止是「建议性」的（这里必须诚实）
  *
  * 召回可能走向量档（一次 HTTP 请求）。前台不能等它。用 `recall.timeoutMs`
- * 做**无条件**截止：超时就跳过本轮注入，而不是让整个 step 卡住。
+ * 做截止：超时就跳过本轮注入，而不是让整个 step 卡住。
  * 宁可这一轮不注入，也不能让用户等。
+ *
+ * **但它拦不住查询本身。** 底层 `node:sqlite` 的查询是同步的，一旦开始
+ * 就无法中断——`withDeadline` 只能让**等待方**放弃，不能让**查询**停下。
+ *
+ * 所以这里区分两种情形，并都记下来（P1-2）：
+ *
+ * | 情形 | 含义 | 上报 |
+ * |---|---|---|
+ * | `waited-out` | 等到截止，主动放弃 | 正常路径 |
+ * | `overran` | 查询在截止**之后**才返回 | **截止失效**，`memory_stats` 报 `degraded` |
+ *
+ * 早先两者都不记，于是读数永远正常，而库一大、查询一慢截止就形同虚设——
+ * 那是本项目最怕的**静默失效**。
  *
  * ## 记账纪律
  *
@@ -144,6 +153,8 @@ export async function runInjection(input) {
    * 耗时，不能中断一个卡住的调用。
    */
   let result
+  const recallStartedAt = Date.now()
+  const deadlineMs = query.timeoutMs ?? 3000
   try {
     result = await withDeadline(
       memory.recall({
@@ -154,21 +165,61 @@ export async function runInjection(input) {
         workspaceKey: query.workspaceKey,
         k: query.k ?? 8,
       }),
-      query.timeoutMs ?? 3000,
-      () => new Error(`recall exceeded ${query.timeoutMs ?? 3000}ms`),
+      deadlineMs,
+      () => new Error(`recall exceeded ${deadlineMs}ms`),
     )
   } catch (error) {
     audit?.('injection-skipped', {
       turn,
       snapshotId,
       reason: error instanceof Error ? error.message : String(error),
+      // 超时不是"召回失败"，是"我们不等了"。这个区别要记进审计，
+      // 否则事后看审计会以为查询真的失败了。
+      enforcement: 'advisory',
     })
-    return { recalled: 0, accepted: 0, skipped: 'recall-timeout', decisions: [] }
+    return {
+      recalled: 0,
+      accepted: 0,
+      skipped: 'recall-timeout',
+      decisions: [],
+      timeout: { ms: deadlineMs, enforcement: 'advisory', outcome: 'waited-out' },
+    }
+  }
+
+  // ── 超时是**建议性**的，越界要如实记下来（P1-2）──
+  //
+  // `withDeadline` 只能"停止等待"，**不能中断**已经在跑的同步 sqlite 查询。
+  // 所以会出现"超过了 deadline 却没有触发超时"的情况——查询在截止之后才返回。
+  // 那不是超时机制的功劳，而是它的失效。
+  //
+  // 早先这里什么都不记，于是 `memory_stats.recall` 永远显示正常，
+  // 而实际上库一大、查询一慢，截止就形同虚设——**静默失效**。
+  const recallElapsedMs = Date.now() - recallStartedAt
+  const overran = recallElapsedMs > deadlineMs
+  /** 这一轮的超时观测；没有越界就不带这个字段（保持返回形状稳定）。 */
+  const timeoutObservation = overran
+    ? { ms: deadlineMs, enforcement: 'advisory', outcome: 'overran', elapsedMs: recallElapsedMs }
+    : undefined
+  if (overran) {
+    audit?.('recall-overrun', {
+      turn,
+      snapshotId,
+      elapsedMs: recallElapsedMs,
+      deadlineMs,
+      enforcement: 'advisory',
+      note: 'synchronous sqlite cannot be interrupted; the query completed after the deadline',
+    })
   }
 
   const hits = Array.isArray(result?.hits) ? result.hits : []
   if (hits.length === 0) {
-    return { recalled: 0, accepted: 0, skipped: 'no-candidates', decisions: [] }
+    return {
+      recalled: 0,
+      accepted: 0,
+      skipped: 'no-candidates',
+      decisions: [],
+      ...(timeoutObservation === undefined ? {} : { timeout: timeoutObservation }),
+    }
   }
 
   // 已在槽里的不再重复注入（内容寻址让地址天然是去重键）。
@@ -190,7 +241,13 @@ export async function runInjection(input) {
   }
 
   if (candidates.length === 0) {
-    return { recalled: hits.length, accepted: 0, skipped: 'all-already-present', decisions: [] }
+    return {
+      recalled: hits.length,
+      accepted: 0,
+      skipped: 'all-already-present',
+      decisions: [],
+      ...(timeoutObservation === undefined ? {} : { timeout: timeoutObservation }),
+    }
   }
 
   // 预算冲突处理（10.3.1 的 1–5 步）。availability 传槽当前剩余量。
@@ -286,6 +343,8 @@ export async function runInjection(input) {
       value: decision.value,
       tokens: decision.tokens,
     })),
+    // 越界观测（P1-2）：只有真的越过 deadline 时才带这个字段。
+    ...(timeoutObservation === undefined ? {} : { timeout: timeoutObservation }),
   }
 }
 
