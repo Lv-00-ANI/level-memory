@@ -1,4 +1,4 @@
-﻿/**
+/**
  * 审计链 —— 不变式 I8 的实现。
  *
  * ## 为什么要哈希链而不是普通日志
@@ -57,6 +57,33 @@ const GENESIS = '0'.repeat(64)
  * @property {string} [turn] 轮次。
  * @property {Record<string, unknown>} [detail] 事件细节。
  */
+
+/**
+ * 审计写不进去，而调用方**要求**它写进去（U-P2-04）。
+ *
+ * 只用在一个地方：不可逆操作（`forget` / `purge` / `supersede`）。
+ * 这些操作一旦做了就只能靠审计重建因果，所以"审计失败"必须让操作本身失败。
+ *
+ * 单独一个类而不是复用 `Error`，是为了让上层能**区分**两类失败：
+ *
+ * - 业务失败（记忆不存在、参数不对）→ 告诉模型原因，它可以改
+ * - 审计不可用 → 告诉用户"操作被拒绝，因为留不下痕迹"，它改不了
+ *
+ * 这两类混在一起会让排障变成猜谜。
+ */
+export class AuditUnavailableError extends Error {
+  /**
+   * @param {string} kind 试图写入的审计类型。
+   * @param {string} reason 人话说明。
+   */
+  constructor(kind, reason) {
+    super(`audit unavailable for "${kind}": ${reason}`)
+    this.name = 'AuditUnavailableError'
+    this.code = 'E_AUDIT_UNAVAILABLE'
+    this.kind = kind
+    this.reason = reason
+  }
+}
 
 /**
  * 审计器。
@@ -126,12 +153,41 @@ export class Auditor {
   /**
    * 追加一条记录。
    *
+   * ## 审计强度随**可逆性**分级（U-P2-04）
+   *
+   * 默认是 fail-open：审计写盘失败不抛错。理由很实在——
+   * 注入决策是每轮都在发的事，让一条日志写不进去就打断用户对话，
+   * 代价远高于收益。
+   *
+   * 但那条理由**只对可逆操作成立**。`forget` / `purge` / `supersede`
+   * 是不可逆的：一旦做了，事后只能靠审计重建"当时为什么这么做"。
+   * 而这些操作的审计恰恰是最容易失败的（磁盘满、权限、文件被占用）。
+   *
+   * 所以给 `required: true`：**审计写不进去，操作就不许做**。
+   *
+   * | 操作 | 可逆性 | 审计失败时 |
+   * |---|---|---|
+   * | 注入、召回、写决策 | 可逆（下一轮重来） | fail-open，记 `lastError` |
+   * | `forget` / `purge` / `supersede` | **不可逆** | fail-closed，抛错 |
+   *
+   * 判据不是"这个操作重不重要"，而是「**出错后能不能重来**」。
+   *
    * @param {string} kind
    * @param {Record<string, unknown>} [detail]
+   * @param {{ required?: boolean }} [options]
+   *   `required: true` → 写盘失败时抛 `AuditUnavailableError`（调用方应中止操作）。
    * @returns {{ seq: number, logHash: string, auditHash: string } | null}
+   *   `null` 只在 fail-open 路径上出现（`required` 时不会返回 null）。
    */
-  append(kind, detail) {
-    if (!this.enabled) return null
+  append(kind, detail, options = {}) {
+    if (!this.enabled) {
+      // 审计被关掉时，`required` 的操作必须失败——"没开审计"不等于
+      // "可以不留痕地做不可逆操作"。
+      if (options.required === true) {
+        throw new AuditUnavailableError(kind, 'the audit chain is disabled; irreversible operations require an audit trail')
+      }
+      return null
+    }
     const seq = this.count + 1
     const record = { seq, at: Date.now(), kind, ...(detail === undefined ? {} : { detail }) }
     const encoded = canonicalJson(record)
@@ -150,9 +206,15 @@ export class Auditor {
       this.persistChain()
       return { seq, logHash: nextLogHash, auditHash: nextAuditHash }
     } catch (error) {
-      // 写盘失败不抛错：审计失败不应让注入决策失败（fail-open）。
-      // 但必须让状态可见——memory_stats 会显示 chainWriteError。
       this.lastError = message(error)
+      if (options.required === true) {
+        throw new AuditUnavailableError(
+          kind,
+          `the audit record could not be written (${this.lastError}); refusing to perform an irreversible operation without a trail`,
+        )
+      }
+      // fail-open：写盘失败不抛错，但必须让状态可见——memory_stats 会显示
+      // chainWriteError。
       return null
     }
   }

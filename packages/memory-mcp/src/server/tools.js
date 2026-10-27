@@ -439,8 +439,19 @@ export function buildTools(service, options) {
         if (record === undefined) throw notFound(`no memory with id ${memoryId}`)
 
         // 墓碑：内容文件保留，索引行移除（不可检索/不可注入）。
-        service.index.remove(memoryId)
-        return { forgotten: true, memory_id: memoryId, reason, files_kept: true }
+        //
+        // 走 `service.forget()` 而不是直接 `index.remove()`：后者只删索引行，
+        // markdown 的 frontmatter 仍写着 `status: active` —— 于是任何
+        // "从 markdown 重建索引"的动作都会把它**复活**。
+        // 而"存储真相是 markdown"正是本项目的设计前提，所以重建不是假想路径。
+        const result = service.forget(memoryId, { reason })
+        return {
+          forgotten: result.forgotten,
+          memory_id: memoryId,
+          version: result.version,
+          reason,
+          files_kept: true,
+        }
       },
     },
     {

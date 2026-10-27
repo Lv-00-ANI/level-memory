@@ -337,12 +337,54 @@ export class MemoryFacade {
    * `DEFER` 的观察期必须有出口：复现则转正，超期则清理。两条路都要留审计，
    * 否则"我们曾经犹豫过的内容"就永久消失了——那本身就是有用的信息。
    *
+   * ## 顺序很重要：先审计，后清理（U-P2-04）
+   *
+   * 原来的顺序是「先删、后审计」。审计写不进去时，内容已经没了且没有任何
+   * 痕迹——而"我们曾经犹豫过什么"恰恰只能靠审计重建。
+   *
+   * 现在改成：
+   *
+   * 1. **预读**（只看不删）：`expiredDeferred()` 列出会删哪些
+   * 2. **写审计**（`required: true`）：写不进去就抛错
+   * 3. **真的删**：只有审计成功才走到这一步
+   *
+   * 代价是多一次 SELECT。换来的是"要么两者都发生，要么都不发生"。
+   *
    * @param {number} [ttlTurns]
    * @returns {number} 清理条数。
+   * @throws {AuditUnavailableError} 审计写不进去时 —— 此时**什么都没删**。
    */
   purgeDeferred(ttlTurns) {
     if (this.memory === null) return 0
     const ttl = typeof ttlTurns === 'number' ? ttlTurns : DEFAULT_DEFER_TTL_TURNS
+
+    // ── ① 预读 ──
+    let expired = []
+    try {
+      expired = this.memory.expiredDeferred(this.turn, ttl)
+    } catch (error) {
+      this.log('warn', 'dsh-level-memory could not inspect deferred candidates', error)
+      return 0
+    }
+    if (expired.length === 0) return 0
+
+    // ── ② 审计（required：不可逆操作必须留痕）──
+    for (const entry of expired) {
+      this.auditor?.append(
+        'forgetting',
+        {
+          turn: this.turn,
+          decision: 'PURGE',
+          reason: `never recurred within ${ttl} turns; the observation window closed`,
+          addr: entry.addr,
+          kind: entry.kind,
+          sightings: entry.sightings,
+        },
+        { required: true },
+      )
+    }
+
+    // ── ③ 真的删 ──
     let purged = []
     try {
       purged = this.memory.purgeDeferred(this.turn, ttl)
@@ -350,22 +392,61 @@ export class MemoryFacade {
       this.log('warn', 'dsh-level-memory could not purge deferred candidates', error)
       return 0
     }
-    for (const entry of purged) {
-      this.auditor?.append('forgetting', {
-        turn: this.turn,
-        decision: 'PURGE',
-        reason: `never recurred within ${ttl} turns; the observation window closed`,
-        addr: entry.addr,
-        kind: entry.kind,
-        sightings: entry.sightings,
-      })
-    }
+
     this.purgedTotal += purged.length
     if (purged.length > 0) {
       this.writeDecisions.PURGE = (this.writeDecisions.PURGE ?? 0) + purged.length
       this.emitChange({ type: 'purge', at: this.turn, count: purged.length })
     }
     return purged.length
+  }
+
+  /**
+   * 忘掉一条记忆（墓碑化）。
+   *
+   * ## 为什么这个操作要求审计可用（U-P2-04）
+   *
+   * `forget` 是**不可逆**的：正文文件还在，但它离开了检索与注入，模型再也
+   * 想不起来。事后唯一能回答"当时为什么忘掉它"的东西就是这条审计。
+   *
+   * 所以审计写不进去时**拒绝执行**——抛 `AuditUnavailableError`，什么都不改。
+   * 这跟注入路径的 fail-open 是两套判据，判据不是"重不重要"，
+   * 而是「**出错后能不能重来**」。
+   *
+   * ## 为什么不物理删除
+   *
+   * 见 PHILOSOPHY「明确不做的事」：B7 的语义是"检索不到"，不是"不可恢复"。
+   *
+   * @param {string} addr 记忆地址。
+   * @param {string} reason 为什么忘掉它。
+   * @returns {{ forgotten: boolean, addr: string, reason: string }}
+   * @throws {AuditUnavailableError} 审计写不进去时 —— 此时**什么都没改**。
+   */
+  forget(addr, reason) {
+    if (this.memory === null) {
+      return { forgotten: false, addr, reason: 'memory database is unavailable' }
+    }
+    const target = String(addr ?? '')
+
+    // ① 审计先行：写不进去就不许改。
+    this.auditor?.append(
+      'forgetting',
+      {
+        turn: this.turn,
+        decision: 'FORGET',
+        reason: String(reason ?? ''),
+        addr: target,
+      },
+      { required: true },
+    )
+
+    // ② 墓碑化：正文保留，索引行移除。
+    // 后端 `forget` 收的是 `ForgetTarget`（`{ addr }` 或 `{ kind, scope, scopeKey }`）
+    // 而不是裸地址字符串 —— 前者能忘一条，后者能忘一整类。
+    const result = this.memory.forget({ addr: target })
+    const forgotten = result.forgotten > 0
+    if (forgotten) this.emitChange({ type: 'forget', at: this.turn, addr: target })
+    return { forgotten, addr: target, reason: String(reason ?? '') }
   }
 
   /**

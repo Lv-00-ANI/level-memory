@@ -747,6 +747,34 @@ export class SqliteStore {
   }
 
   /**
+   * **只看不删**：列出会因超期被清理的候选（U-P2-04）。
+   *
+   * ## 为什么需要它
+   *
+   * 清理是**不可逆**的。原来的顺序是「先删、后审计」——审计写不进去时，
+   * 内容已经没了，且没有任何痕迹。
+   *
+   * 正确顺序是「先看清要删什么 → 写审计 → 确认写成功 → 再删」。
+   * 所以需要一个只读的预读方法。
+   *
+   * @param {number} currentTurn
+   * @param {number} ttlTurns
+   * @returns {Array<{ addr: string, kind: string, body: string, sightings: number }>}
+   */
+  expiredCandidates(currentTurn, ttlTurns) {
+    const cutoff = currentTurn - ttlTurns
+    const rows = this.requireDb()
+      .prepare('SELECT addr, kind, body, sightings FROM memory_candidates WHERE last_turn < ?')
+      .all(cutoff)
+    return rows.map((row) => ({
+      addr: String(row.addr),
+      kind: String(row.kind),
+      body: String(row.body),
+      sightings: Number(row.sightings),
+    }))
+  }
+
+  /**
    * 候选表统计。
    * @returns {{ pending: number, oldestTurn: number | null }}
    */

@@ -407,6 +407,19 @@ export class MemoryService {
   }
 
   /**
+   * **只看不删**：列出会因超期被清理的候选（U-P2-04）。
+   *
+   * 清理不可逆，所以调用方要先预读、写审计、确认写成功，再真的删。
+   *
+   * @param {number} currentTurn
+   * @param {number} [ttlTurns]
+   * @returns {Array<{ addr: string, kind: string, body: string, sightings: number }>}
+   */
+  expiredDeferred(currentTurn, ttlTurns = 30) {
+    return this.store.expiredCandidates(currentTurn, ttlTurns)
+  }
+
+  /**
    * 候选表概览（供 `memory_stats`）。
    * @param {number} [limit]
    * @returns {Record<string, unknown>}

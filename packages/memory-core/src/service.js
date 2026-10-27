@@ -1,4 +1,4 @@
-﻿/**
+/**
  * 服务层 —— 唯一编排点。
  *
  * ## 为什么要有这一层
@@ -1444,6 +1444,65 @@ export class MemoryService {
       status: String(loaded.frontmatter.status),
       facets: /** @type {string[]} */ (loaded.frontmatter.facets ?? []),
     }
+  }
+
+  /**
+   * 忘掉一条记忆（墓碑化）。
+   *
+   * ## B7 语义：检索不到，不是物理删除
+   *
+   * 正文文件保留（含全部历史版本），只把状态改成 `tombstoned` 并从索引移除。
+   * 所以"忘掉"之后它不可召回、不可注入，但文件还在，`get()` 按 id 仍能读出
+   * 正文（这一点是刻意的，见 PHILOSOPHY「明确不做的事」）。
+   *
+   * ## 为什么必须同时改 frontmatter 与索引
+   *
+   * 早先 MCP 的 `memory_forget` 只做 `index.remove()` —— 索引行没了，而
+   * markdown 的 frontmatter 仍写着 `status: active`。
+   *
+   * 后果很具体：**任何"从 markdown 重建索引"的动作都会把它复活**。
+   * 而"存储真相是 markdown"正是本项目的设计前提，所以重建不是假想路径。
+   *
+   * 修法：先写一版新的 frontmatter（`status: tombstoned`，版本 +1），
+   * 再删索引行。顺序反了的话，中途失败会得到"索引没了但状态还是 active"
+   * —— 正好是上面那个 bug 的形态。
+   *
+   * @param {string} memoryId
+   * @param {{ reason?: string }} [options]
+   * @returns {{ forgotten: boolean, memory_id: string, version?: number, reason?: string }}
+   */
+  forget(memoryId, options = {}) {
+    this.open()
+    const id = String(memoryId ?? '')
+    const loaded = this.store.read(id)
+    if (loaded === undefined) {
+      return { forgotten: false, memory_id: id, reason: 'no such memory' }
+    }
+
+    const current = Number(loaded.frontmatter.version)
+    if (loaded.frontmatter.status === 'tombstoned') {
+      return { forgotten: true, memory_id: id, version: current, reason: 'already tombstoned' }
+    }
+
+    const nextVersion = current + 1
+    const record = {
+      ...loaded.frontmatter,
+      version: nextVersion,
+      status: 'tombstoned',
+      updated_at: this.now(),
+      forgotten_reason: String(options.reason ?? ''),
+    }
+    // ① 先把状态落进 markdown（存储真相）。
+    //
+    // `#persist` 自己会写内容层 + 索引 + 事件日志，所以这里**只调它**，
+    // 不再单独 `store.write` —— 早先我两个都调了，`#persist` 拿到的是
+    // 不含 `body` 的 frontmatter，于是正文被空字符串覆盖（测试当场抓住）。
+    this.#persist({ ...record, body: loaded.body }, { turn: 0, eventType: 'memory.forget' })
+
+    // ② 再删索引行：确保它从检索与注入里彻底消失，不依赖状态过滤。
+    this.index.remove(id)
+
+    return { forgotten: true, memory_id: id, version: nextVersion }
   }
 
   // ══════════════════════════════════════════════════════════════
