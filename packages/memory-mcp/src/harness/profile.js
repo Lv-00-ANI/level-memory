@@ -227,7 +227,7 @@ export const DSH_PROFILE = Object.freeze({
     // 现在的规矩：这个数组只列真正能跑的。要用 HTTP 的人看到 `['stdio']`
     // 就知道得自己接传输层，而不是以为"配一下就能用"。
     //
-    // TODO(待实现): streamable-http —— 让服务常驻、可跨机、支持多客户端。
+    // @unimplemented(U-CAP-01) streamable-http —— 让服务常驻、可跨机、支持多客户端。
     //   实现要点见 00-设计/后端统一与MCP双前端设计-v1.0.md §13.6.6。
     //   真做了再把它加回这个数组，并把 defaults.transport 的校验放开。
     transport: ['stdio'],

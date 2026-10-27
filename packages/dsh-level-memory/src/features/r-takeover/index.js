@@ -82,6 +82,20 @@ export const MAX_SCAN_NODES = 400
  * @param {readonly SurfaceNode[]} nodes
  * @returns {BatchSpan[]}
  */
+/**
+ * 按工具往返把节点切成 span。
+ *
+ * @unimplemented(U-FIX-01) 批切分从 node 0 起算（`startIndex = 0`），
+ * 于是首个 span 的 `startSeq` 就是 node 0，会触发宿主
+ * `assertSystemHeadRewrite` 抛错。该 feature **默认关闭**故未触发，
+ * 一启用即中招。修法：显式跳过 node 0，或断言 `startSeq !== nodes[0].seq`。
+ *
+ * @unimplemented(U-FIX-02) 无同轮触发哨兵：同一 turn 内会反复尝试
+ * 必然失败的操作，写一堆 detail 把真实原因埋掉。修法：加 turn 号哨兵，
+ * 同一 turn 只尝试一次。
+ *
+ * 两条都记在 docs/未完成清单.md §六。
+ */
 export function splitByToolRoundTrip(nodes) {
   /** @type {BatchSpan[]} */
   const spans = []

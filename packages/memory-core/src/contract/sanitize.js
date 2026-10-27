@@ -42,6 +42,15 @@
  * 顺序很重要：`private-key` 必须在 `long-secret` 之前，否则 PEM 块会被
  * 先当成"一串长字符"处理，留下 `-----BEGIN [已过滤]-----` 这种残缺形态。
  */
+/**
+ * 各类凭据的过滤规则。**顺序即匹配顺序：更具体的在前。**
+ *
+ * @unimplemented(U-SEC-02) 风险面**分类不全**。已实测漏过的三类：
+ *   - 连接串：`postgres://admin:hunter2@db.internal/prod`（内嵌密码）
+ *   - 带空格的卡号：`6222 0212 3456 7890 123`（现有 id-card 规则只认连写 18 位）
+ *   - 敏感路径：`/home/alice/.ssh/id_rsa`
+ * 见 docs/未完成清单.md §七。
+ */
 export const SECRET_PATTERNS = Object.freeze([
   // PEM 私钥块（跨多行）。必须先于任何通用规则。
   {

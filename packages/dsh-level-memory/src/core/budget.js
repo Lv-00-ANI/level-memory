@@ -1,4 +1,4 @@
-﻿/**
+/**
  * 预算冲突处理 —— 10.3.1 的八步，逐条落成代码。
  *
  * ## 为什么顺序不能调
@@ -116,6 +116,15 @@ export function candidateComparator() {
  * ASCII 文本，但绝不低估。
  *
  * 当 DSH 的 `ctx.tokenMeter` 可用时，调用方应传入实测值覆盖本函数。
+ *
+ * @unimplemented(U-PROM-01) 这句是**承诺但没兑现**：全仓库搜 `tokenMeter`
+ * 只命中这一行注释，从未真正接过。见 `docs/未完成清单.md`。
+ *
+ * 另注：本函数的密度（`ceil(字节/3)`）与宿主 `dsh-token-meter`（`ceil(字符/4)`）
+ * 是**不同口径**。实测中文偏差 **2.60×**——2048 名义预算在中文场景只相当于
+ * 宿主 785 token（38%）。裁决是**分三档**：有 tokenMeter 就用它；超窗检查
+ * 保留保守口径（低估会超窗，是硬失败）；分配预算可对齐宿主（这里一致比
+ * 绝对准确重要）。详见 `docs/未完成清单.md` §四。
  *
  * @param {string} text
  * @returns {number}

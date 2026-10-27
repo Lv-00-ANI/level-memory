@@ -198,6 +198,14 @@ export class DocStore {
    * @param {Record<string, string | number>} meta
    * @param {string} body
    */
+  /**
+   * 原子写。
+   *
+   * **注意它只保证「不会写出半个文件」，不保证「不会覆盖别人的写」。**
+   *
+   * @unimplemented(U-PROM-03) 加上「并发写校验」：先重读比对 version，
+   * 不符则抛 ERR.VERSION_CONFLICT 且不写任何东西。见 docs/未完成清单.md。
+   */
   #write(docId, meta, body) {
     this.#ensure()
     const path = this.#pathOf(docId)

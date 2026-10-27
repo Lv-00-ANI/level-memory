@@ -21,7 +21,10 @@
     "test": "node --test \"test/**/*.spec.js\"",
     "test:contract": "node --test \"test/contract/**/*.spec.js\"",
     "eval": "node eval/cli.mjs",
-    "eval:sweep": "node eval/sweep.mjs"
+    "eval:sweep": "node eval/sweep.mjs",
+    "check:exports": "node scripts/check-exports.mjs",
+    "check:unimplemented": "node scripts/check-unimplemented.mjs",
+    "check:security": "node scripts/security-check.mjs"
   },
   "keywords": [
     "deepseek-harness",

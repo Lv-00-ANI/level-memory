@@ -235,6 +235,9 @@ export function buildTools(service, options) {
     },
     {
       name: 'memory_read',
+      // @unimplemented(U-FIX-03) 无体积上限：读一条 10KB 的记忆即吃满上下文。
+      // 应加硬上限（建议 4KB）+ 显式 `_truncated: true` + 原长度 + offset/length 续读。
+      // 见 docs/未完成清单.md §六。
       description: 'Read one memory by id, including its body, kind, facets and status.',
       inputSchema: {
         type: 'object',

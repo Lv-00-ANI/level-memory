@@ -70,6 +70,7 @@
 |[00-设计/DSH记忆插件-设计-v0.2.md](00-设计/DSH记忆插件-设计-v0.2.md)|早期设计规格（历史参考）|
 |[docs/配置参考.md](docs/配置参考.md)|每一个配置字段：控制什么、默认值为什么是这个|
 |[docs/本地向量召回配置指南.md](docs/本地向量召回配置指南.md)|语义召回怎么配（模型由你提供）|
+|[docs/未完成清单.md](docs/未完成清单.md)|**没做完的东西在哪**——全部未完成项 + ID + 触发条件（P0-2 机制的产物）|
 |[docs/排障手册.md](docs/排障手册.md)|症状 → 原因 → 动作|
 |[docs/API参考.md](docs/API参考.md)|面向改代码的人：模块契约与可复用纯函数|
 |[packages/dsh-level-memory/docs/缺陷记录.md](packages/dsh-level-memory/docs/缺陷记录.md)|已修缺陷的形态与教训（53 个）|

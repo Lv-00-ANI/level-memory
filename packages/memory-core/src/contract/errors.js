@@ -32,14 +32,17 @@ export const ERR = Object.freeze({
   /** 未知的枚举值（kind / scope / status / channel）。 */
   INVALID_ENUM: 'E_INVALID_ENUM',
   /** 属性原子不合法（不在词汇表、超长、超量）。 */
+  // @unimplemented(U-ERR-01) parseAtom 现在抛 TypeError，应统一成这个 MemoryError
   INVALID_ATOM: 'E_INVALID_ATOM',
 
   // ── 存在性 ──────────────────────────────────────────────────
   /** 指定的记忆不存在（或已墓碑化）。 */
   NOT_FOUND: 'E_NOT_FOUND',
   /** 指定的概念不存在。 */
+  // @unimplemented(U-ERR-02) searchConcepts 找不到概念时未抛，需确认语义或删除
   CONCEPT_NOT_FOUND: 'E_CONCEPT_NOT_FOUND',
   /** 会话无法解析（缺 id、已过期）。 */
+  // @unimplemented(U-ERR-03) MCP 未绑定 session 时未抛；先确认边界
   SESSION_UNRESOLVED: 'E_SESSION_UNRESOLVED',
 
   // ── 预算与容量 ──────────────────────────────────────────────
@@ -48,18 +51,22 @@ export const ERR = Object.freeze({
   /** 段前缀被破坏（会让缓存整体失效）。 */
   PREFIX_VIOLATION: 'E_PREFIX',
   /** 词汇表或记录数超上限。 */
+  // @unimplemented(U-ERR-04) 注入超容量现在走降级矩阵，不抛；需确认是否该抛
   CAPACITY_EXCEEDED: 'E_CAPACITY',
 
   // ── 分类（FCA）──────────────────────────────────────────────
   /** 无法构造概念（无支持）。按设计这是**合法**结果，不是错误。 */
+  // @reserved(U-ERR-05) "无支持"是合法结果而非错误；降级矩阵已覆盖，此码可删
   NO_SUPPORT: 'E_NO_SUPPORT',
   /** 概念名冲突（label 已被别的内涵占用）。 */
   LABEL_CONFLICT: 'E_LABEL_CONFLICT',
 
   // ── 并发与状态 ──────────────────────────────────────────────
   /** 并发写冲突（另一个写者持有锁）。 */
+  // @unimplemented(U-ERR-06) 无文件锁实现；与 U-CAP-03（文档并发写）一起处理或删除
   LOCKED: 'E_LOCKED',
   /** 版本冲突（乐观并发：提交时的 version 与库里不符）。 */
+  // @unimplemented(U-PROM-03) 承诺了但未实现：docs/store.js 只做原子写，无版本校验
   VERSION_CONFLICT: 'E_VERSION_CONFLICT',
 
   // ── 环境（fatal 类）──────────────────────────────────────────
@@ -68,6 +75,7 @@ export const ERR = Object.freeze({
   /** 索引损坏且无法重建。 */
   INDEX_CORRUPT: 'E_FATAL_INDEX',
   /** Git 不可用（事件层降级为纯文件）。 */
+  // @reserved(U-ERR-08) 事件层不可用走降级（I6），不抛；此码与降级语义重复
   LOG_UNAVAILABLE: 'E_FATAL_LOG',
   /** 数据结构版本不兼容。 */
   SCHEMA_MISMATCH: 'E_FATAL_SCHEMA',

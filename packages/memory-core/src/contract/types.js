@@ -75,6 +75,11 @@ export const MEMORY_STATUSES = Object.freeze(
  * |---|---|---|
  * | `session` | 只在本会话可见（默认） | 会话 id |
  * | `workspace` | 本工作区所有会话可见 | 工作区绝对路径（规范化） |
+ *
+ * @unimplemented(U-SEC-01) `workspace` 的 scope_key 是**明文绝对路径**，
+ * 落盘后记忆库里会出现用户机器的目录结构。修法是 HMAC 派生不可逆别名。
+ * 但注意：HMAC 只能用于**诊断读数字段**——若参与审计可验证性，
+ * 密钥丢失 = 审计链不可验证，与 I8 冲突。见 docs/未完成清单.md。
  * | `global` | 任何会话可见 | 空串 |
  *
  * @typedef {'session' | 'workspace' | 'global'} MemoryScope
