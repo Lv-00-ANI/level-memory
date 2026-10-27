@@ -503,7 +503,7 @@ features:                      # 六项增强，默认全关
 │   │   ├─ backend/                          (sqlite / fts / recall / store)
 │   │   └─ features/                         (六个独立目录)
 │   └─ test/
-└─ _research/dsh-src/                        (DSH 解包源码，只读参考，不入库)
+└─ 外部参考/dsh-src/                        (DSH 解包源码，只读参考，不入库)
 ```
 
 ---

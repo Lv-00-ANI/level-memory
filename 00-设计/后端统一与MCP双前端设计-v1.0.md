@@ -449,7 +449,7 @@ return createUserMessage({ ... })                    // 否则 → 交给调用�
 
 | 项 | 状态 |
 |---|---|
-| 源码出处 | `_research/dsh-src`（0.2.1-rc.3 解包副本），`dsh-agent-loop/lib/index.js` `:264` / `:334` / `:1058` |
+| 源码出处 | `外部参考/dsh-src`（0.2.1-rc.3 解包副本），`dsh-agent-loop/lib/index.js` `:264` / `:334` / `:1058` |
 | 当版本复核 | **✅ 已完成**（2026-10-27） |
 | 复核方式 | 解包当前安装的 `app.asar`，取出 `dsh-agent-loop/lib/index.js`（74,599 字节）逐段核对 |
 | 结论 | **§9 的修正成立，且比 rc.3 读到的更明确** |
@@ -482,7 +482,7 @@ messages: context === void 0 ? claimed : [...claimed, context]  // 无条件追�
 > 补充记录：解包之所以前四次失败，是 asar 头部按 `[4B 长度][header]` 从偏移 8 读，
 > 而真实布局是 Chromium pickle：header JSON 从**偏移 16** 开始
 > （`[4B=4][4B 字段][4B 字段][4B JSON 长度][JSON]`）。这条记在
-> `_research/tools/extract-agent-loop.cjs` 的注释里，避免下次重犯。
+> `本地脚本/tools/extract-agent-loop.cjs` 的注释里，避免下次重犯。
 
 
 ---

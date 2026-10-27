@@ -21,7 +21,7 @@
 | harness 规格·记忆系统 | `harness/02-规格/HARNESS-SPEC/06-记忆系统/README.md` | `memory.recall` / `memory.store` / `memory.forget` 三接口契约（B6）、确定性 D1–D6、`mem://<unit>/<local-id>` 地址方案、R1–R5 读集判定、三态（0/1/2）纪律、`forget` 的「检索不到」语义（非物理删除） |
 | harness 实现·记忆读写 | `harness/03-实现/remember-design-digest/impl/harness/memory.py` | 写路径 W0–W4、十个具名退出码、读集声明粒度、两套 `2` 撞名（本设计不复制该缺陷） |
 | harness 记忆设计笔记 | `harness/04-项目资料/memory-design-digest/_notes/batch_005.md` | **MemOS 已有一个 DSH adapter**（同进程 Cordis bundle）：`recallTimeoutMs ≤ 3000` 绝对截止、前台不 join 后台队列、fail-open 生命周期、凭据不外流、数据放 `$DSH_HOME` |
-| DSH 真相源（实读） | 已把 `app.asar` 解包到 `_research/dsh-src/`（305 个 `@deepseek-ai/*` 包，版本 `0.2.1-rc.3`） | `dsh-system-prompt` / `dsh-agent-loop` / `dsh-session` / `dsh-compaction-basic` / `dsh-token-meter` 的真实契约与 KV cache 说明 |
+| DSH 真相源（实读） | 已把 `app.asar` 解包到 `外部参考/dsh-src/`（305 个 `@deepseek-ai/*` 包，版本 `0.2.1-rc.3`） | `dsh-system-prompt` / `dsh-agent-loop` / `dsh-session` / `dsh-compaction-basic` / `dsh-token-meter` 的真实契约与 KV cache 说明 |
 
 **关键断言（有据）**：DSH 里**没有任何记忆包**（`@deepseek-ai` 下无 `*memory*`、无 `*recall*`），记忆服务是一个**纯空缺**。所以本插件不是适配层，是"从零造那个缺失的服务 + 按 v6.0 造注入协议"。
 
@@ -409,7 +409,7 @@ audit_h_i = hash(record_i ‖ audit_h_{i-1})    审计链（F13）
 │   ├─ lib/index.js                        (Host 插件入口)
 │   ├─ src/contracts/ core/ host/ backend/ (TS 源码，编译到 lib)
 │   └─ test/
-└─ _research/dsh-src/                      (DSH 解包源码，只读参考，不入库)
+└─ 外部参考/dsh-src/                      (DSH 解包源码，只读参考，不入库)
 ```
 
 ---
