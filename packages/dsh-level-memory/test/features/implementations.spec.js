@@ -538,6 +538,11 @@ describe('llmExtraction：队列', () => {
   test('串行执行且不阻塞投递', async () => {
     const order = []
     let running = false
+    /** @type {(() => void) | undefined} */
+    let notify
+    const allDone = new Promise((resolve) => {
+      notify = resolve
+    })
     const queue = new llmExtraction.ExtractionQueue({
       run: async (job) => {
         assert.equal(running, false, 'jobs must run serially')
@@ -545,13 +550,23 @@ describe('llmExtraction：队列', () => {
         await new Promise((resolve) => setTimeout(resolve, 5))
         order.push(job.turn)
         running = false
+        // 三个任务都完成时立刻放行，**不依赖墙钟**。
+        if (order.length === 3) notify?.()
       },
     })
     // 投递是同步的：三次调用立即返回。
     queue.enqueue({ turn: 1, text: 'a' })
     queue.enqueue({ turn: 2, text: 'b' })
     queue.enqueue({ turn: 3, text: 'c' })
-    await new Promise((resolve) => setTimeout(resolve, 100))
+
+    // 早期写法是 `await sleep(100)` 然后断言 —— 那依赖"100ms 内跑完三个 5ms 任务"。
+    // 单独跑没问题，但全量并发跑时事件循环繁忙，100ms 里可能只跑完一个，
+    // 于是**偶发失败**（实测遇到过一次）。改成等确定条件 + 超时兜底。
+    await Promise.race([
+      allDone,
+      new Promise((_, reject) => setTimeout(() => reject(new Error('the queue did not drain within 2s')), 2000)),
+    ])
+
     assert.deepEqual(order, [1, 2, 3])
     assert.equal(queue.stats().processed, 3)
     queue.stop()
