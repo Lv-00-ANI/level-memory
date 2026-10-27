@@ -226,6 +226,15 @@ export class MemoryFacade {
     this.extracting = false
     /** @type {Record<string, number>} 写入闸门四态的累计次数。 */
     this.writeDecisions = { ACCEPT: 0, MERGE: 0, DEFER: 0, DROP: 0, PURGE: 0 }
+    /**
+     * 闸门判定的**不确定度**累计（U-P2-05）。
+     *
+     * 与 `writeDecisions` 正交：后者回答"做了什么"，这里回答"有多确定"。
+     * `unknown` 尤其重要 —— 它统计"在没有置信度输入的情况下按默认规则
+     * 放行"的次数。这个数大，说明闸门实际上没在做判断，只是在走流程。
+     * @type {Record<string, number>}
+     */
+    this.writeUncertainty = { certain: 0, probable: 0, unsure: 0, unknown: 0 }
     /** @type {Record<string, unknown> | null} 最近一次写入判定。 */
     this.lastWriteDecision = null
     /** @type {number} 超期清理掉的候选总数。 */
@@ -305,6 +314,11 @@ export class MemoryFacade {
   recordWriteDecision(record) {
     const decision = typeof record.decision === 'string' ? record.decision : 'UNKNOWN'
     this.writeDecisions[decision] = (this.writeDecisions[decision] ?? 0) + 1
+    // 不确定度单独计数：它回答的是另一个问题（U-P2-05）。
+    const uncertainty = /** @type {any} */ (record.uncertainty)
+    if (typeof uncertainty === 'string' && uncertainty in this.writeUncertainty) {
+      this.writeUncertainty[uncertainty] += 1
+    }
     this.lastWriteDecision = record
     // DROP / DEFER 是"没记住"的证据，值得留；ACCEPT / MERGE 也留，因为
     // 它回答了"这条是从哪一轮、哪条路径进来的"。
@@ -2092,6 +2106,15 @@ export class MemoryFacade {
       // 写入侧：四态计数 + 观察期概览。这是"为什么没记住"的唯一入口。
       writeGate: {
         decisions: { ...this.writeDecisions },
+        /**
+         * 判定有多确定（U-P2-05）。
+         *
+         * 与 `decisions` **正交**：后者回答"做了什么"，这里回答"有多确定"。
+         *
+         * `unknown` 占比很高时说明闸门大量在**没有置信度输入**的情况下按
+         * 默认规则放行 —— 那是一个用户需要知道的读数，以前完全不可见。
+         */
+        uncertainty: { ...this.writeUncertainty },
         last: this.lastWriteDecision,
         deferred: this.memory === null
           ? { state: 'unavailable' }

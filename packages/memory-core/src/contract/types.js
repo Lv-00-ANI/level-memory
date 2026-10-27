@@ -193,6 +193,27 @@ export const INJECTION_OPS = Object.freeze(
  * @property {string} code 机器可读的原因码（见 `contract/errors` 的 `GATE_CODES`）。
  * @property {string | undefined} mergeInto `merge` 时的目标 `memory_id`。
  * @property {number | undefined} ttlTurns `defer` 时的观察期长度（轮）。
+ * @property {Uncertainty | undefined} uncertainty
+ *   这个判定的**不确定度**（U-P2-05）。
+ *
+ *   与 `action` 是**正交**的两个维度：`action` 回答"做了什么"，`uncertainty`
+ *   回答"有多确定"。同样是 `accept`，有的来自结构性判据（凭据、样板话），
+ *   有的来自一条可能不准的置信度，有的**根本没有信息**。
+ *
+ *   为什么不合成一个枚举：那会逼出"不完全接受"这种不存在的状态。
+ *   四态是行为契约，不确定度是它旁边的一个读数。
+ */
+
+/**
+ * 判定的不确定度。
+ *
+ * @typedef {object} Uncertainty
+ * @property {'certain' | 'probable' | 'unsure' | 'unknown'} level
+ *   - `certain`：判据是结构性的，不依赖猜测
+ *   - `probable`：有置信度且过了阈值
+ *   - `unsure`：置信度不足，进了观察期
+ *   - `unknown`：**没有置信度输入**，只能按默认规则走
+ * @property {string} basis 一句话说明依据（进审计，便于事后复核）。
  */
 
 /**

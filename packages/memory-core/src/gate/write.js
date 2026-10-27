@@ -134,6 +134,71 @@ export function isQuestion(body) {
  * @param {boolean | undefined} input.bypassGate 跳过闸门（整理/迁移路径）。
  * @returns {import('../contract/types.js').WriteDecision}
  */
+/**
+ * 不确定度的档位（U-P2-05）。
+ *
+ * ## 为什么它不新增第五类闸门状态
+ *
+ * 闸门的四态（accept / merge / defer / drop）回答的是「**做了什么**」。
+ * 「有多确定」是另一个维度：同样是 accept，有的来自结构性判据
+ * （凭据、样板话），有的来自一条可能不准的置信度，有的**根本没有信息**。
+ *
+ * 把两个维度压进一个枚举，会逼出"不完全接受"这种不存在的状态。
+ * 所以不确定度是**判定上的一个字段**，不是新的状态。
+ *
+ * ## 四个档位
+ *
+ * | level | 含义 | 典型来源 |
+ * |---|---|---|
+ * | `certain` | 判据是结构性的，不依赖猜测 | 凭据 / 样板话 / 问句 / 已存在 |
+ * | `probable` | 有置信度且过了阈值 | `confidence >= 0.6` |
+ * | `unsure` | 置信度不足，进了观察期 | `confidence < 0.6` → defer |
+ * | `unknown` | **没有置信度输入**，只能按默认规则走 | `confidence === undefined` |
+ *
+ * ## `unknown` 是最重要的一档
+ *
+ * 最容易被忽略的事实：闸门**大量**在没有 `confidence` 的情况下运行
+ * （免费信号闸门、规则抽取、显式工具调用都不给置信度）。
+ * 这些判定走的是"默认规则"，不是"我确信"。
+ *
+ * 早先这件事完全不可见：一个没有置信度的 accept 与一个结构化 drop 在读数
+ * 上长得一样。于是"闸门判错了"这件事既无法被发现，也无法被承认。
+ *
+ * 现在 `memory_stats.writeGate` 会按档位计数 —— 用户能看到
+ * "这一轮有多少条是在没有依据的情况下放行的"。
+ */
+
+/**
+ * 给判定挂上不确定度。
+ *
+ * @param {import('../contract/types.js').WriteDecision} decision
+ * @param {'certain' | 'probable' | 'unsure' | 'unknown'} level
+ * @param {string} basis 一句话说明判定依据（进审计）。
+ * @returns {import('../contract/types.js').WriteDecision}
+ */
+function withUncertainty(decision, level, basis) {
+  return { ...decision, uncertainty: { level, basis } }
+}
+
+/**
+ * 判断"有没有置信度输入"，并给出对应档位。
+ *
+ * @param {number | undefined} confidence 已 clamp 的值。
+ * @returns {{ level: 'probable' | 'unsure' | 'unknown', basis: string }}
+ */
+function confidenceLevel(confidence) {
+  if (confidence === undefined) {
+    return { level: 'unknown', basis: 'no confidence signal was supplied; the default rule decided' }
+  }
+  if (confidence < DEFER_BELOW_CONFIDENCE) {
+    return {
+      level: 'unsure',
+      basis: `confidence ${confidence.toFixed(2)} is below ${DEFER_BELOW_CONFIDENCE}`
+    }
+  }
+  return { level: 'probable', basis: `confidence ${confidence.toFixed(2)} meets ${DEFER_BELOW_CONFIDENCE}` }
+}
+
 export function evaluateWrite(input) {
   const body = typeof input.body === 'string' ? input.body.trim() : ''
 
@@ -141,26 +206,38 @@ export function evaluateWrite(input) {
   // 注意 **凭据与空内容仍然拦**：那是底线，bypass 不覆盖底线。
   if (input.bypassGate === true) {
     if (body.length === 0) {
-      return drop(GATE_CODES.DROPPED_TOO_SHORT, 'body is empty')
+      return withUncertainty(drop(GATE_CODES.DROPPED_TOO_SHORT, 'body is empty'), 'certain', 'an empty body is structurally undecidable')
     }
     if (isPureCredential(body)) {
-      return drop(GATE_CODES.DROPPED_CREDENTIAL, 'the body is a bare credential; memory must never store secrets')
+      return withUncertainty(drop(GATE_CODES.DROPPED_CREDENTIAL, 'the body is a bare credential; memory must never store secrets'), 'certain', 'a bare credential is recognised structurally')
     }
-    return { action: 'accept', reason: 'gate bypassed by an already-judged path', code: GATE_CODES.ACCEPTED }
+    return withUncertainty(
+      { action: 'accept', reason: 'gate bypassed by an already-judged path', code: GATE_CODES.ACCEPTED },
+      'certain',
+      'the caller declared this path already judged (bypassGate)',
+    )
   }
 
   // ① 合并在前：短小的重复强调是最强的信号，不能被长度检查吃掉。
   if (input.exists === true) {
-    return {
-      action: 'merge',
-      reason: 'the same content already exists; reinforce it instead of creating a duplicate',
-      code: GATE_CODES.MERGED,
-    }
+    return withUncertainty(
+      {
+        action: 'merge',
+        reason: 'the same content already exists; reinforce it instead of creating a duplicate',
+        code: GATE_CODES.MERGED,
+      },
+      'certain',
+      'the content hash already exists in the store',
+    )
   }
 
   // ② 凭据：绝不入库。
   if (isPureCredential(body)) {
-    return drop(GATE_CODES.DROPPED_CREDENTIAL, 'the body is a bare credential; memory must never store secrets')
+    return withUncertainty(
+      drop(GATE_CODES.DROPPED_CREDENTIAL, 'the body is a bare credential; memory must never store secrets'),
+      'certain',
+      'a bare credential is recognised structurally',
+    )
   }
 
   // ③ 样板话：纯应答。
@@ -170,17 +247,29 @@ export function evaluateWrite(input) {
   // 原因码是审计与统计的契约，判错类别会让"为什么没落库"的回答失真。
   // 判据的精度顺序应当是：语义类别（凭据/样板/问句）先，长度兜底后。
   if (isBoilerplate(body)) {
-    return drop(GATE_CODES.DROPPED_BOILERPLATE, 'the body is a conversational acknowledgement with no durable content')
+    return withUncertainty(
+      drop(GATE_CODES.DROPPED_BOILERPLATE, 'the body is a conversational acknowledgement with no durable content'),
+      'certain',
+      'boilerplate is recognised by a closed phrase list',
+    )
   }
 
   // ④ 空/过短：没有信息量（长度兜底）。
   if (body.replace(/\s/g, '').length < MIN_BODY_CHARS) {
-    return drop(GATE_CODES.DROPPED_TOO_SHORT, `body is shorter than ${MIN_BODY_CHARS} non-space characters`)
+    return withUncertainty(
+      drop(GATE_CODES.DROPPED_TOO_SHORT, `body is shorter than ${MIN_BODY_CHARS} non-space characters`),
+      'certain',
+      'the length rule is deterministic',
+    )
   }
 
   // ⑤ 问句：询问不是知识。
   if (isQuestion(body)) {
-    return drop(GATE_CODES.DROPPED_QUESTION, 'the body is a question, not a statement worth remembering')
+    return withUncertainty(
+      drop(GATE_CODES.DROPPED_QUESTION, 'the body is a question, not a statement worth remembering'),
+      'certain',
+      'a question is recognised structurally',
+    )
   }
 
   // ⑥ 置信度不足：进观察期，复现则转正。
@@ -188,25 +277,38 @@ export function evaluateWrite(input) {
   if (confidence !== undefined && confidence < DEFER_BELOW_CONFIDENCE) {
     // 已经见过一次（sightings >= 1）说明在复现，直接转正——观察期的出口。
     if ((input.sightings ?? 0) >= 1) {
-      return {
-        action: 'accept',
-        reason: `confidence ${confidence.toFixed(2)} is low but the candidate has reappeared ${input.sightings} time(s); promoting from observation`,
-        code: GATE_CODES.ACCEPTED,
-      }
+      return withUncertainty(
+        {
+          action: 'accept',
+          reason: `confidence ${confidence.toFixed(2)} is low but the candidate has reappeared ${input.sightings} time(s); promoting from observation`,
+          code: GATE_CODES.ACCEPTED,
+        },
+        'probable',
+        `promoted because it reappeared ${input.sightings} time(s), despite low confidence`
+      )
     }
-    return {
-      action: 'defer',
-      reason: `confidence ${confidence.toFixed(2)} is below ${DEFER_BELOW_CONFIDENCE}; keep it in observation until it reappears`,
-      code: GATE_CODES.DEFERRED_LOW_CONFIDENCE,
-      ttlTurns: DEFAULT_DEFER_TTL_TURNS,
-    }
+    return withUncertainty(
+      {
+        action: 'defer',
+        reason: `confidence ${confidence.toFixed(2)} is below ${DEFER_BELOW_CONFIDENCE}; keep it in observation until it reappears`,
+        code: GATE_CODES.DEFERRED_LOW_CONFIDENCE,
+        ttlTurns: DEFAULT_DEFER_TTL_TURNS,
+      },
+      'unsure',
+      `confidence ${confidence.toFixed(2)} is below ${DEFER_BELOW_CONFIDENCE} and it has not reappeared yet`
+    )
   }
 
-  return {
-    action: 'accept',
-    reason: 'the candidate carries durable content and was not seen before',
-    code: GATE_CODES.ACCEPTED,
-  }
+  const level = confidenceLevel(confidence)
+  return withUncertainty(
+    {
+      action: 'accept',
+      reason: 'the candidate carries durable content and was not seen before',
+      code: GATE_CODES.ACCEPTED,
+    },
+    level.level,
+    level.basis,
+  )
 }
 
 /**
@@ -244,5 +346,11 @@ export function gateAuditRecord(decision, context = {}) {
     ...(context.turn === undefined ? {} : { turn: context.turn }),
     ...(decision.mergeInto === undefined ? {} : { merge_into: decision.mergeInto }),
     ...(decision.ttlTurns === undefined ? {} : { ttl_turns: decision.ttlTurns }),
+    // 不确定度进审计（U-P2-05）：事后复查要能回答「当时有多确定」，
+    // 而不只是「当时做了什么」。`unknown` 尤其重要 —— 它说明这个判定
+    // 是在没有置信度输入的情况下按默认规则做的。
+    ...(decision.uncertainty === undefined
+      ? {}
+      : { uncertainty: decision.uncertainty.level, uncertainty_basis: decision.uncertainty.basis }),
   }
 }
