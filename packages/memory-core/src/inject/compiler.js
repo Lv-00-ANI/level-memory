@@ -1,4 +1,4 @@
-/**
+﻿/**
  * 注入编译器 —— 把候选记忆编成"段 + 算子 + 降级"的计划。
  *
  * ## 这一层在架构里的位置
@@ -33,6 +33,7 @@ import { createHash } from 'node:crypto'
 import { ERR, MemoryError } from '../contract/errors.js'
 import { checkNoSilentDegradation, checkPlan } from '../contract/invariant.js'
 import { clamp01 } from '../contract/types.js'
+import { suggestedBudget } from '../shape/classify.js'
 
 /**
  * 段顺序 —— 也是字节顺序。
@@ -168,10 +169,37 @@ export function fillSegment(input) {
   /** @type {{ memory_id: string, version: number }[]} */
   const refs = []
   let dropped = 0
+  /** @type {string[]} 被截短的条目的 id（进审计：告诉调用方"这几条只给了摘要"）。 */
+  const truncated = []
 
   for (const item of input.items) {
     const line = renderCandidateLine(item.candidate)
     const cost = estimateTokens(line) + 1 // +1 为换行
+
+    // ── 单条预算上限 ──
+    //
+    // 没有这个上限时，一条 2000 token 的长记忆会把整段配额吃光，
+    // 后面那些短而精确的条目一条都进不来——"长文本挤掉关键信息"。
+    //
+    // 上限来自形态档（`shape/classify` 的 `suggestedBudget`）：
+    // `short` 96、`medium` 320、`long` 512。
+    // 超出的条目**截短后仍然进入**（而不是整条丢弃）：一条长配置的
+    // 首几行往往正是最有用的部分。
+    const cap = item.cap ?? Number.POSITIVE_INFINITY
+    if (cost > cap) {
+      const shortened = truncateForBudget(line, cap)
+      const shortCost = estimateTokens(shortened) + 1
+      if (tokens + shortCost > input.budget) {
+        dropped += 1
+        continue
+      }
+      lines.push(shortened)
+      tokens += shortCost
+      refs.push({ memory_id: item.memory_id, version: item.candidate.version })
+      truncated.push(item.memory_id)
+      continue
+    }
+
     if (tokens + cost > input.budget) {
       dropped += 1
       continue
@@ -200,7 +228,47 @@ export function fillSegment(input) {
       items: refs,
     },
     dropped,
+    truncated,
   }
+}
+
+/**
+ * 把一行候选截到预算之内。
+ *
+ * 策略：保留**开头**，在尽量靠后的边界（句号、换行、逗号）切断，然后加省略号。
+ * 为什么保留开头：一条长记忆的前几句通常就是它的结论/主旨，
+ * 尾巴往往才是补充细节。
+ *
+ * @param {string} line
+ * @param {number} budget 这条允许占用的 token 上限。
+ * @returns {string}
+ */
+export function truncateForBudget(line, budget) {
+  if (budget <= 0) return line
+  // 预留省略号的成本。
+  const ELLIPSIS = ' …'
+  const allowed = Math.max(1, budget - estimateTokens(ELLIPSIS))
+  // 按字符逐步收缩：`estimateTokens` 对中文是 1/字符、ASCII 约 1/4，
+  // 直接换算会因混合文本估算偏差，所以用二分逼近实际 token 数。
+  let low = 0
+  let high = line.length
+  while (low < high) {
+    const mid = Math.floor((low + high + 1) / 2)
+    if (estimateTokens(line.slice(0, mid)) <= allowed) low = mid
+    else high = mid - 1
+  }
+  let cut = low
+  if (cut >= line.length) return line
+  // 往回找一个自然的断点，最多退 20 个字符。
+  const window = line.slice(0, cut)
+  for (let i = window.length - 1; i > Math.max(0, window.length - 20); i -= 1) {
+    const ch = window[i]
+    if (ch === '。' || ch === '\n' || ch === '，' || ch === '.' || ch === ',' || ch === ' ') {
+      cut = i + 1
+      break
+    }
+  }
+  return `${line.slice(0, cut).trimEnd()}${ELLIPSIS}`
 }
 
 /**
@@ -296,9 +364,18 @@ export function compileInjectionPlan(input) {
   /** @type {any[]} */
   const slotItems = []
   for (const item of sorted) {
-    if (item.transient === true) slotItems.push(item)
-    else if (item.candidate.pin === true) s0Items.push(item)
-    else s1Items.push(item)
+    // 单条注入上限：按候选的形态档给预算。
+    //
+    // 调用方可以显式给 `cap`（例如它对某类内容有更严格的要求），
+    // 否则按 `length_tier` 推：short 96 / medium 320 / long 512。
+    // 没有形态档的候选（旧数据）不设上限，行为与以前一致。
+    const tier = item.candidate?.length_tier ?? item.length_tier
+    const enriched = item.cap === undefined && typeof tier === 'string'
+      ? { ...item, cap: suggestedBudget(tier) }
+      : item
+    if (enriched.transient === true) slotItems.push(enriched)
+    else if (enriched.candidate.pin === true) s0Items.push(enriched)
+    else s1Items.push(enriched)
   }
 
   // ── 填段 ──

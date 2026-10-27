@@ -155,6 +155,10 @@ export const DEFAULT_FIELD_ORDER = Object.freeze([
   'length_tier',
   'structure_tier',
   'body_tokens',
+  // 来源位点：这条记忆指向哪份文档的哪一段（文档层的索引卡片）。
+  // 空 = 这是一条独立记忆（没有文档可指向），仍然是合法状态。
+  'source_doc',
+  'source_anchor',
 ])
 
 /**

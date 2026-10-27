@@ -43,6 +43,7 @@ import { HashEmbedder } from './retrieve/vector.js'
 import { classifyShape } from './shape/classify.js'
 import { DEFAULT_ALIASES } from './classify/atoms.js'
 import { ALIAS_FACET, aliasesFromRecords, mergeAliases, toPhraseIndex } from './classify/aliases.js'
+import { DocStore } from './docs/store.js'
 import { reviseForWrite } from './shape/revise.js'
 
 /**
@@ -109,6 +110,14 @@ export class MemoryService {
     this.index = options.index ?? new MemoryIndex({ path: `${options.home}/index.sqlite` })
     /** @type {SessionLogManager} */
     this.logs = options.logs ?? new SessionLogManager({ root: `${options.home}/log/sessions` })
+    /**
+     * 文档层存储。
+     *
+     * 记忆是文档的索引卡片：正文写在文档里，记忆指向其中一段。
+     * 没有文档来源的独立记忆仍然是合法状态。
+     * @type {DocStore}
+     */
+    this.docs = options.docs ?? new DocStore({ root: `${options.home}/docs`, now: this.now })
     /** @type {(level: string, message: string, detail?: unknown) => void} */
     this.log = options.log ?? (() => {})
     /** @type {() => string} */
@@ -684,6 +693,168 @@ export class MemoryService {
     return this.#classifier()
   }
 
+  // ══════════════════════════════════════════════════════════════════
+  // 文档层
+  // ══════════════════════════════════════════════════════════════════
+
+  /**
+   * 创建一份文档。
+   *
+   * @param {object} input
+   * @param {string} input.title
+   * @param {string} [input.body]
+   * @returns {{ doc_id: string, title: string, version: number }}
+   */
+  createDoc(input) {
+    this.open()
+    const created = this.docs.create(input)
+    this.#audit({ type: 'doc.create', doc_id: created.doc_id, title: created.title, turn: 0 })
+    return created
+  }
+
+  /**
+   * 增量修改一份文档。
+   *
+   * 只接受 `append` / `annotate` / `supersede` 三种操作——见 `docs/store`
+   * 的说明：**结构上不可能删除内容**。
+   *
+   * @param {object} input
+   * @param {string} input.doc_id
+   * @param {'append' | 'annotate' | 'supersede'} input.operation
+   * @param {object} input.payload
+   * @param {string} [input.actor]
+   * @returns {{ doc_id: string, version: number, operation: string }}
+   */
+  mutateDoc(input) {
+    this.open()
+    const result = this.docs.mutate(input)
+    this.#audit({
+      type: 'doc.mutate',
+      doc_id: result.doc_id,
+      operation: result.operation,
+      version: result.version,
+      actor: input.actor ?? 'unknown',
+      turn: 0,
+    })
+    // 文档变了，指向它的锚点状态可能变化。这里**不**去批量重算
+    // （那是 O(记忆数) 的活），而是在读取时按需解析——见 `resolveSource`。
+    return result
+  }
+
+  /**
+   * 列出全部文档。
+   *
+   * @returns {{ doc_id: string, title: string, version: number, updated_at: string }[]}
+   */
+  listDocs() {
+    this.open()
+    return this.docs.list()
+  }
+
+  /**
+   * 读一份文档的正文。
+   *
+   * 这是**主动路径**：模型需要细节时调用。被动注入只给索引卡片
+   * （记忆的正文），不把整份文档塞进去。
+   *
+   * @param {string} docId
+   * @returns {{ doc_id: string, title: string, version: number, body: string, passages: number } | undefined}
+   */
+  readDoc(docId) {
+    this.open()
+    const doc = this.docs.read(docId)
+    if (doc === undefined) return undefined
+    return {
+      doc_id: doc.doc_id,
+      title: doc.title,
+      version: doc.version,
+      body: doc.body,
+      passages: doc.passages.length,
+    }
+  }
+
+  /**
+   * 按记忆的来源位点读它指向的那一段（含状态）。
+   *
+   * 返回 `state` 是刻意的：
+   *
+   * | 状态 | 含义 | 调用方该怎么做 |
+   * |---|---|---|
+   * | `exact` | 段落没有变化 | 可以直接引用 |
+   * | `drifted` | 章节还在但内容变了 | 引用时**必须**说明可能已过期 |
+   * | `missing` | 找不到 | 只能给出记忆本身的内容 |
+   *
+   * **`drifted` 不能当成 `exact`**——那会让"引用已过期"静默消失。
+   *
+   * @param {string} memoryId
+   * @returns {{ state: 'exact' | 'drifted' | 'missing', doc_id: string, title?: string, passage?: { path: string[], text: string, line: number }, memory_id: string } | undefined}
+   */
+  resolveSource(memoryId) {
+    this.open()
+    const record = this.#findById(memoryId)
+    if (record === undefined) return undefined
+    const docId = String(record.source_doc ?? '')
+    if (docId.length === 0) return undefined
+
+    // 锚点在 frontmatter 里是**扁平化的字符串**，这里解回对象。
+    const anchor = typeof record.source_anchor === 'string'
+      ? parseAnchor(record.source_anchor)
+      : /** @type {Record<string, any>} */ (record.source_anchor ?? {})
+    const doc = this.docs.read(docId)
+    if (doc === undefined) return { state: 'missing', doc_id: docId, memory_id: memoryId }
+
+    if (anchor.hash === undefined || String(anchor.hash).length === 0) {
+      // 有文档但没有锚点：整份文档就是来源，状态按"章节级"给 exact。
+      return { state: 'exact', doc_id: docId, title: doc.title, memory_id: memoryId }
+    }
+
+    const resolved = this.docs.resolve({
+      path: Array.isArray(anchor.path) ? anchor.path : [],
+      hash: String(anchor.hash),
+      ...(anchor.line === undefined ? {} : { line: Number(anchor.line) }),
+      doc: docId,
+    })
+    return {
+      state: resolved.state,
+      doc_id: docId,
+      title: doc.title,
+      ...(resolved.passage === undefined ? {} : { passage: resolved.passage }),
+      memory_id: memoryId,
+    }
+  }
+
+  /**
+   * 列出索引某份文档的全部记忆（记忆是文档的索引卡片）。
+   *
+   * @param {string} docId
+   * @returns {{ memory_id: string, kind: string, body: string, facets: string[], anchor_state: string }[]}
+   */
+  memoriesForDoc(docId) {
+    this.open()
+    /** @type {{ memory_id: string, kind: string, body: string, facets: string[], anchor_state: string }[]} */
+    const out = []
+    let records
+    try {
+      records = this.store.scan().records
+    } catch (error) {
+      this.#degrade('memories-for-doc', error)
+      return []
+    }
+    for (const record of records) {
+      if (String(record.source_doc ?? '') !== docId) continue
+      if (String(record.status ?? 'active') !== 'active') continue
+      const resolved = this.resolveSource(String(record.memory_id))
+      out.push({
+        memory_id: String(record.memory_id),
+        kind: String(record.kind ?? 'fact'),
+        body: String(record.body ?? ''),
+        facets: Array.isArray(record.facets) ? record.facets.map(String) : [],
+        anchor_state: resolved?.state ?? 'missing',
+      })
+    }
+    return out.sort((a, b) => (a.memory_id < b.memory_id ? -1 : 1))
+  }
+
   /**
    * 取分类引擎（惰性构建，索引变更后失效）。
    *
@@ -904,6 +1075,10 @@ export class MemoryService {
       body: request.body,
       // 形态档：调用方给了就用给的（LLM 修正后的档位），否则确定性初判。
       ...shapeOf(request),
+      // 来源位点：指向文档层的某一段。缺省时这两个字段不出现（独立记忆）。
+      ...sourceOf(request),
+      // 指向这份文档的记忆（记忆是文档的索引卡片）。由 linkDocument 维护。
+      indexes_doc: undefined,
     }
   }
 
@@ -930,6 +1105,8 @@ export class MemoryService {
       body: request.body,
       // 正文变了，形态档必须重算——否则"把短句改成长文"之后注入预算还按短的算。
       ...shapeOf(request),
+      // 来源位点跟着正文一起走（更新一条记忆时可能换了指向的位置）。
+      ...sourceOf(request),
     }
   }
 
@@ -1056,6 +1233,74 @@ function shapeOf(request) {
   const shape = classifyShape(request.body)
   return { length_tier: shape.length, structure_tier: shape.structure, body_tokens: shape.tokens }
 }
+
+/**
+ * 造记录的**来源位点**字段。
+ *
+ * 记忆是文档的索引卡片：它指向文档里的某一段。模型需要细节时按这个
+ * 锚点去翻（被动注入只给卡片，主动路径才读书正文）。
+ *
+ * 没有来源是**合法状态**：独立记忆（"用户偏好简洁回答"这类）不属于
+ * 任何文档。这时两个字段都不出现，而不是填 `null`——空值会让
+ * "这条没有来源"与"来源丢了"难以区分。
+ *
+ * ## 锚点被**扁平化**成一行字符串
+ *
+ * frontmatter 是严格 YAML 子集，刻意不支持嵌套对象（那会让解析器
+ * 变复杂，而复杂解析器的错误更难查）。所以锚点存成紧凑的单行格式：
+ *
+ * ```
+ * 章节路径 › 子章节 ‖ 16位哈希 ‖ 行号
+ * ```
+ *
+ * 用 `‖`（双竖线）与 `›`（单右书名号）作分隔符：它们在路径与标题里
+ * 几乎不可能出现，避免转义问题。
+ *
+ * @param {{ source_doc?: string, source_anchor?: object }} request
+ * @returns {Record<string, unknown>}
+ */
+function sourceOf(request) {
+  if (typeof request.source_doc !== 'string' || request.source_doc.length === 0) return {}
+  const anchor = request.source_anchor
+  if (anchor === undefined || anchor === null) return { source_doc: request.source_doc }
+  return {
+    source_doc: request.source_doc,
+    source_anchor: formatAnchor(/** @type {Record<string, any>} */ (anchor)),
+  }
+}
+
+/**
+ * 把锚点对象编码成 frontmatter 能存的一行。
+ *
+ * @param {{ path?: string[], hash?: string, line?: number }} anchor
+ * @returns {string}
+ */
+export function formatAnchor(anchor) {
+  const path = Array.isArray(anchor.path) ? anchor.path.map(String).join(' › ') : ''
+  const hash = String(anchor.hash ?? '')
+  const line = anchor.line === undefined ? '' : String(anchor.line)
+  return `${path} ‖ ${hash} ‖ ${line}`
+}
+
+/**
+ * 把 frontmatter 里的一行锚点解回对象。
+ *
+ * @param {string} value
+ * @returns {{ doc?: string, path: string[], hash: string, line?: number }}
+ */
+export function parseAnchor(value) {
+  const parts = String(value ?? '').split(' ‖ ')
+  const path = parts[0] === undefined || parts[0].trim().length === 0 ? [] : parts[0].split(' › ').map((segment) => segment.trim())
+  const hash = (parts[1] ?? '').trim()
+  const lineText = (parts[2] ?? '').trim()
+  return {
+    path,
+    hash,
+    ...(lineText.length === 0 ? {} : { line: Number(lineText) }),
+  }
+}
+
+
 /**
  * 内容哈希 —— 身份的一部分。
  *

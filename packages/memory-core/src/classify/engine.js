@@ -53,9 +53,28 @@ export class ClassificationEngine {
    * @param {{ memory_id: string, facets: string[] }[]} observations
    * @returns {ClassificationEngine}
    */
-  static build(observations) {
+  /**
+   * 从观测构建引擎。
+   *
+   * @param {{ memory_id: string, facets: string[] }[]} observations
+   * @param {object} [options]
+   * @param {Map<string, string>} [options.merges]
+   *   归并映射（源原子 → 目标原子）。来自记忆库里的 `ns:merge` 记忆，
+   *   由 LLM 整理产生。应用之后**同义的原子会收敛成同一个**，
+   *   概念数因此不会随长尾原子线性膨胀。
+   * @returns {ClassificationEngine}
+   */
+  static build(observations, options = {}) {
     const engine = new ClassificationEngine()
-    for (const observation of observations) engine.insert(observation.memory_id, observation.facets)
+    const merges = options.merges
+    for (const observation of observations) {
+      // 归并在建格**之前**做：否则同义的原子会先各自造出概念，
+      // 之后即使合并，那些"只包含一条"的概念也已经进了格。
+      const facets = merges === undefined || merges.size === 0
+        ? observation.facets
+        : applyMerges(observation.facets, merges)
+      engine.insert(observation.memory_id, facets)
+    }
     return engine
   }
 

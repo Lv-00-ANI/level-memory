@@ -170,3 +170,84 @@ describe('suggestedBudget：按实际大小分配注入预算', () => {
     assert.equal(suggestedBudget('unknown'), suggestedBudget('long'))
   })
 })
+
+// ══════════════════════════════════════════════════════════════════
+// 与注入编译器的配合：长文本不再吃掉整段配额
+// ══════════════════════════════════════════════════════════════════
+
+describe('注入预算：长条目不挤掉短条目', () => {
+  test('截短保留开头，并加省略号', async () => {
+    const { truncateForBudget } = await import('../../src/inject/compiler.js')
+    const line = '这是一段很长的配置说明。'.repeat(50)
+    const shortened = truncateForBudget(line, 40)
+    assert.ok(shortened.length < line.length)
+    assert.ok(shortened.startsWith('这是一段很长的配置说明'), 'the head must survive')
+    assert.ok(shortened.endsWith('…'), 'truncation must be visible')
+  })
+
+  test('在预算之内时不截断', async () => {
+    const { truncateForBudget } = await import('../../src/inject/compiler.js')
+    const line = '构建用 pnpm'
+    assert.equal(truncateForBudget(line, 100), line)
+  })
+
+  test('截断后的 token 数不超过预算', async () => {
+    const { truncateForBudget, estimateTokens } = await import('../../src/inject/compiler.js')
+    const line = '长文本内容。'.repeat(200)
+    for (const budget of [20, 50, 120]) {
+      const shortened = truncateForBudget(line, budget)
+      assert.ok(
+        estimateTokens(shortened) <= budget,
+        `truncated to ${estimateTokens(shortened)} tokens but the budget was ${budget}`,
+      )
+    }
+  })
+
+  test('fillSegment 按 cap 截短长条目而不是整条丢弃', async () => {
+    const { fillSegment } = await import('../../src/inject/compiler.js')
+    const longBody = '构建配置的关键约定。'.repeat(80)
+    const result = fillSegment({
+      id: 'S1',
+      owner: 'memory',
+      stability: 'stable',
+      budget: 200,
+      items: [
+        {
+          memory_id: 'mem_long',
+          candidate: { version: 1, body: longBody, kind: 'fact', length_tier: 'long' },
+          cap: 40,
+        },
+      ],
+    })
+    // 长条目被截短后仍然**进入**了段：首几行往往最有用。
+    assert.equal(result.segment.items.length, 1, 'a long item must still be injected (truncated)')
+    assert.deepEqual(result.truncated, ['mem_long'])
+    assert.ok(result.segment.tokens <= 200)
+  })
+
+  test('短条目能进，长条目被截短后也能进（关键：短的不被挤掉）', async () => {
+    const { fillSegment } = await import('../../src/inject/compiler.js')
+    const longBody = '一段很长的配置说明。'.repeat(100)
+    const result = fillSegment({
+      id: 'S1',
+      owner: 'memory',
+      stability: 'stable',
+      budget: 260,
+      items: [
+        {
+          memory_id: 'mem_long',
+          candidate: { version: 1, body: longBody, kind: 'fact', length_tier: 'long' },
+          cap: 512,
+        },
+        {
+          memory_id: 'mem_short',
+          candidate: { version: 1, body: '构建用 pnpm', kind: 'fact', length_tier: 'short' },
+          cap: 96,
+        },
+      ],
+    })
+    const ids = result.segment.items.map((item) => item.memory_id)
+    assert.ok(ids.includes('mem_short'), 'the short, precise item must not be crowded out by the long one')
+    assert.ok(result.segment.tokens <= 260)
+  })
+})
