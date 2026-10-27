@@ -1,4 +1,4 @@
-# @level0000x/memory-mcp
+﻿# @level0000x/memory-mcp
 
 把 [level-memory 统一后端](#)暴露成**独立 MCP 服务**：任何支持 Model Context Protocol 的客户端（DSH、Claude Code、Cursor…）都能用它读写同一批记忆。
 
@@ -9,6 +9,7 @@
 | 形态 | Cordis 插件，进程内 | MCP 服务，stdio |
 | 写 prompt 段 | ✅ P / S0 / S1 / SLOT | ❌ 只有 `initialize.instructions` |
 | 看见 usage（缓存观测） | ✅ | ❌ |
+| hook 注入 | ✅（框架无此通道，走 prompt 段） | ❌ |
 | 自动抽取记忆 | ✅ | ❌ 只能显式 `memory_write` |
 | 工具调用 | ✅ | ✅ |
 | 数据目录 | 同一个 | 同一个 |
@@ -72,7 +73,7 @@ node bin/cli.js uninstall dsh --profile web --apply
 2. **业务错误是 `isError: true` 的工具结果**，不是 JSON-RPC 错误——前者模型能读到原因。
 3. **工具表构造后冻结**：动态增删会让 prompt 前缀从第一个变化的 schema token 起失效。
 
-## doctor 八项
+## doctor 九项
 
 | 项 | 查什么 |
 |---|---|
@@ -81,6 +82,7 @@ node bin/cli.js uninstall dsh --profile web --apply
 | `entry-file` | **入口脚本真实存在** |
 | `manifest` | 清单与产物一致 |
 | `degraded` | 做不到的能力被列出 |
+| `server-contract` | **对照宿主契约**：`serverName` 合法、instructions 不超字节上限、没有虚报能力 |
 | `mcp-handshake` | 进程内握手 + 工具清单非空 |
 | `file-parse` | 产物能被真实 YAML 解析（需外部解析器） |
 | `dump-config` | 宿主组合树里有它（需外部 CLI） |

@@ -1,4 +1,4 @@
-﻿/**
+/**
  * doctor —— 安装后的自检：逐项验证"装上去是不是真的能用"。
  *
  * ## 为什么需要 doctor
@@ -150,7 +150,50 @@ export async function runDoctor(options) {
     ),
   )
 
-  // ── 5. mcp-handshake ──
+  // ── 5. server-contract ──
+  //
+  // 对照 `dsh-mcp-client` 的真实字段约束，抓"我们自己的声明与实际契约不符"。
+  //
+  // 这一项来自一次真实的虚报：profile 里 `hookContext: true` 是从别的项目
+  // 照抄的，而 DSH 根本没有 hook 机制。只查"profile 合法"会给它一个假的 pass。
+  // 现在把宿主契约里的硬约束单独列出来验：
+  //   - `serverName` 必须匹配 `[A-Za-z0-9_-]{1,32}`（超长/非法字符 → 装不上）
+  //   - `instructions` 的 UTF-8 字节数不得超过 `maxInstructionBytes`
+  //     （dsh-mcp-client 文档明确写"超出时连接失败"）
+  //   - 声明为 `true` 的通道必须是本前端真的实现了的
+  {
+    /** @type {string[]} */
+    const problems = []
+
+    const serverName = String(options.profile?.entry?.serverName ?? '')
+    if (!/^[A-Za-z0-9_-]{1,32}$/.test(serverName)) {
+      problems.push(`entry.serverName ${JSON.stringify(serverName)} does not match [A-Za-z0-9_-]{1,32}`)
+    }
+
+    const instructions = buildInstructions()
+    const bytes = Buffer.byteLength(instructions, 'utf8')
+    const limit = Number(options.profile?.defaults?.maxInstructionBytes ?? 32768)
+    if (bytes > limit) {
+      problems.push(`instructions are ${bytes} bytes, over the host limit of ${limit}; the connection would fail`)
+    }
+
+    // 声明为真的通道必须是我们真实现了的。目前只有这三条。
+    const channels = options.profile?.capabilities?.channels ?? {}
+    const IMPLEMENTED = new Set(['tools', 'instructions', 'resources'])
+    for (const [name, value] of Object.entries(channels)) {
+      if (value === true && !IMPLEMENTED.has(name)) {
+        problems.push(`channel "${name}" is declared available but this frontend implements no such channel`)
+      }
+    }
+
+    checks.push(
+      problems.length === 0
+        ? check('server-contract', 'pass', `serverName ok; instructions ${bytes}/${limit} bytes; no fictional channels`)
+        : check('server-contract', 'fail', problems.join('; ')),
+    )
+  }
+
+  // ── 6. mcp-handshake ──
   if (typeof options.handshake !== 'function') {
     checks.push(check('mcp-handshake', 'skip', 'no in-process handshake probe supplied'))
   } else {

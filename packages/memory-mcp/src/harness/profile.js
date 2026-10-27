@@ -191,6 +191,24 @@ export function loadProfile(path) {
  * 与 `harnesses/dsh/profile.json` 保持一致；内建一份的理由是
  * "不装配置文件也能跑"——那是最低门槛的可用性。
  *
+ * ## 能力位全部经源码核对（不是照抄别的项目）
+ *
+ * 依据：`@deepseek-ai/dsh-mcp-client@0.2.1-rc.3` 的 README 与当前 asar 解包。
+ *
+ * | 能力 | 值 | 依据 |
+ * |---|---|---|
+ * | `tools` | ✅ | MCP 工具注册到 `ctx.tools`，命名 `mcp__<server>__<tool>` |
+ * | `instructions` | ✅ | "服务器指令作为字面文本加入已记录的系统提示词" |
+ * | `resources` | ✅ | 随附 `mcp-resources` 提供发现与读取 |
+ * | `systemPromptSegment` | ❌ | 外部服务无法写宿主的系统提示段；只有 instructions 这一条通道 |
+ * | `projection` | ❌ | 同上 |
+ * | `hookContext` | ❌ | **DSH 没有 hook 机制**（全量包名里没有 `*hook*`） |
+ * | `cacheUsage` | ❌ | MCP 协议不透出 provider 用量 |
+ *
+ * 早期版本曾把 `hookContext` 写成 `true`（从其它项目照抄）。那是**空头承诺**：
+ * DSH 根本没有可用的钩子通道，声明它能做只是让 doctor 报出一个假的 pass。
+ * 现在改为 `false`，与"不静默降级、不虚报能力"的纪律一致。
+ *
  * @type {Record<string, any>}
  */
 export const DSH_PROFILE = Object.freeze({
@@ -208,9 +226,12 @@ export const DSH_PROFILE = Object.freeze({
       resources: true,
       systemPromptSegment: false,
       projection: false,
-      hookContext: true,
+      // DSH 无 hook 通道 —— 见上方能力核对表。
+      hookContext: false,
       cacheUsage: false,
     },
+    // serverName 的规则直接来自 dsh-mcp-client 的字段表：
+    // `[A-Za-z0-9_-]{1,32}`。工具名上限 64 是我们自己的约束（模型更易读）。
     toolNaming: { pattern: 'mcp__{server}__{tool}', maxLen: 64, charset: '[A-Za-z0-9_-]' },
     envPolicy: { scrub: ['/(KEY|PASSWORD|SECRET|TOKEN)/i', '/^DSH_/'], allow: ['MEMORY_HOME'] },
     lifecycle: 'plugin-managed',
@@ -225,6 +246,8 @@ export const DSH_PROFILE = Object.freeze({
   defaults: {
     transport: 'stdio',
     toolCallTimeoutMs: 60000,
+    // 取自 dsh-mcp-client 的 `maxInstructionBytes` 默认值：超出会让**连接失败**，
+    // 所以我们的 instructions 必须远小于它（有测试守着）。
     maxInstructionBytes: 32768,
     maxInjectTokens: 800,
   },

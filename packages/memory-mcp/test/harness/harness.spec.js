@@ -486,11 +486,21 @@ describe('runDoctor：七项检查，skip 与 fail 必须分开', () => {
     assert.equal(result.checks.find((item) => item.name === 'dump-config')?.status, 'skip')
   })
 
-  test('八项检查都在', async () => {
+  test('九项检查都在', async () => {
     const target = installedTarget()
     const result = await runDoctor({ profile: DSH_PROFILE, targetPath: target })
     const names = result.checks.map((item) => item.name).sort()
-    assert.deepEqual(names, ['degraded', 'dump-config', 'entry-file', 'file-parse', 'manifest', 'mcp-handshake', 'profile', 'target'])
+    assert.deepEqual(names, [
+      'degraded',
+      'dump-config',
+      'entry-file',
+      'file-parse',
+      'manifest',
+      'mcp-handshake',
+      'profile',
+      'server-contract',
+      'target',
+    ])
   })
 })
 
@@ -557,5 +567,83 @@ describe('entry-file：装了一个指向不存在文件的服务，必须被发
   test('extractServerEntry 对没有 args 的文本返回 undefined（不抛错）', async () => {
     const { extractServerEntry } = await import('../../src/harness/doctor.js')
     assert.equal(extractServerEntry('config:\n  other: 1\n'), undefined)
+  })
+})
+
+describe('server-contract：抓"虚报能力"', () => {
+  /** 造一个已安装的目标文件。 */
+  function installedTarget() {
+    const target = join(dir, 'cordis.patch.yml')
+    const entry = join(dir, 'server.js')
+    writeFileSync(entry, '// entry\n', 'utf8')
+    install({
+      targetPath: target,
+      patchContent: emitCordisPatch({
+        profile: DSH_PROFILE,
+        serverEntry: entry,
+        nodeBinary: 'node.exe',
+        home: 'data',
+      }).content,
+    })
+    return target
+  }
+
+  test('内建 profile 通过（能力声明与实现一致）', async () => {
+    const target = installedTarget()
+    const result = await runDoctor({ profile: DSH_PROFILE, targetPath: target })
+    const item = result.checks.find((entry) => entry.name === 'server-contract')
+    assert.equal(item?.status, 'pass', item?.detail)
+  })
+
+  test('DSH 没有 hook 通道，profile 必须声明 false', () => {
+    // 这条断言钉住一个具体的历史缺陷：早期 profile 把 hookContext 写成 true，
+    // 那是从别的项目照抄的空头承诺。
+    assert.equal(DSH_PROFILE.capabilities.channels.hookContext, false)
+  })
+
+  test('虚报 hookContext=true 会被抓出来', async () => {
+    const target = installedTarget()
+    const profile = structuredClone(DSH_PROFILE)
+    profile.capabilities.channels.hookContext = true
+    const result = await runDoctor({ profile, targetPath: target })
+    const item = result.checks.find((entry) => entry.name === 'server-contract')
+    assert.equal(item?.status, 'fail')
+    assert.match(String(item?.detail), /hookContext/)
+    assert.equal(result.ok, false)
+  })
+
+  test('serverName 超出 32 字符会被抓出来', async () => {
+    const target = installedTarget()
+    const profile = structuredClone(DSH_PROFILE)
+    profile.entry.serverName = 'a'.repeat(33)
+    const result = await runDoctor({ profile, targetPath: target })
+    const item = result.checks.find((entry) => entry.name === 'server-contract')
+    assert.equal(item?.status, 'fail')
+    assert.match(String(item?.detail), /serverName/)
+  })
+
+  test('instructions 超出字节上限会被抓出来（会导致连接失败）', async () => {
+    const target = installedTarget()
+    const profile = structuredClone(DSH_PROFILE)
+    profile.defaults.maxInstructionBytes = 10
+    const result = await runDoctor({ profile, targetPath: target })
+    const item = result.checks.find((entry) => entry.name === 'server-contract')
+    assert.equal(item?.status, 'fail')
+    assert.match(String(item?.detail), /over the host limit/)
+  })
+
+
+})
+
+describe('内建 profile 与 profile.json 不得漂移', () => {
+  test('两份定义逐字段一致', async () => {
+    // 内建常量（不装配置也能跑）与磁盘上的 profile.json（可被用户改）是同一份
+    // 语义的两个载体。它们一旦漂移，用户改的是 A、跑的是 B —— 最典型的静默失效。
+    const { readFileSync } = await import('node:fs')
+    const { fileURLToPath } = await import('node:url')
+    const { dirname, join } = await import('node:path')
+    const here = dirname(fileURLToPath(import.meta.url))
+    const file = JSON.parse(readFileSync(join(here, '..', '..', 'harnesses', 'dsh', 'profile.json'), 'utf8'))
+    assert.deepEqual(file, JSON.parse(JSON.stringify(DSH_PROFILE)))
   })
 })

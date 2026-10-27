@@ -1,0 +1,57 @@
+{
+  "schemaVersion": 1,
+  "id": "dsh",
+  "displayName": "DeepSeek-Harness",
+  "tier": "T2",
+  "match": {
+    "versionRange": ">=0.2.0-rc.1 <0.3.0",
+    "homeEnv": "DSH_HOME"
+  },
+  "capabilities": {
+    "discovery": "cordis-patch",
+    "transport": ["stdio", "streamable-http"],
+    "channels": {
+      "tools": true,
+      "instructions": "mcp-server-instructions",
+      "resources": true,
+      "systemPromptSegment": false,
+      "projection": false,
+      "hookContext": false,
+      "cacheUsage": false
+    },
+    "toolNaming": {
+      "pattern": "mcp__{server}__{tool}",
+      "maxLen": 64,
+      "charset": "[A-Za-z0-9_-]"
+    },
+    "envPolicy": {
+      "scrub": ["/(KEY|PASSWORD|SECRET|TOKEN)/i", "/^DSH_/"],
+      "allow": ["MEMORY_HOME"]
+    },
+    "lifecycle": "plugin-managed",
+    "verification": ["dump-config", "mcp-handshake"]
+  },
+  "targets": [
+    { "scope": "profile", "path": "profiles/{profile}/cordis.patch.yml" },
+    { "scope": "global", "path": "cordis.patch.yml" }
+  ],
+  "entry": {
+    "plugin": "@deepseek-ai/dsh-mcp-client",
+    "id": "memory-mcp",
+    "serverName": "memory"
+  },
+  "instructions": {
+    "profile": "dsh",
+    "includeProviderGuidance": true
+  },
+  "defaults": {
+    "transport": "stdio",
+    "toolCallTimeoutMs": 60000,
+    "maxInstructionBytes": 32768,
+    "maxInjectTokens": 800
+  },
+  "verify": {
+    "dumpConfig": true,
+    "handshake": true
+  }
+}
