@@ -122,10 +122,34 @@ const REGISTRY_RE = /\b([UR]-(?:CAP|ERR|PROM|TST|FIX|SEC|P2|ATTR|ESC|HIST|VEC|DE
 const registered = new Set()
 for (const match of registryText.matchAll(REGISTRY_RE)) registered.add(match[1])
 
+/**
+ * 清单里**已划掉**（`~~` 包裹）的 ID，即"已完成"的项。
+ *
+ * ## 为什么这个集合必须有
+ *
+ * 第一版只查「标记的 ID 在不在清单里」。于是出现了一个漏洞：
+ * 某一项写完了、清单里划掉了，但代码里那个 `@unimplemented` 标记忘了删。
+ *
+ * 那个标记于是变成一句**谎话**：它说"这里未实现"，而事实上已经实现了。
+ * 而检查会照样通过 —— 因为 ID 确实还在清单里（只是被划掉了）。
+ *
+ * 自检时正是这么发现两处（`U-PROM-03`、`U-SEC-01`）：清单说已修，
+ * 代码里还挂着"未实现"。这类陈旧注释比没有注释更糟，因为它会让
+ * 后来的维护者以为这里有坑，或者反过来——以为这里有 TODO 所以不用管。
+ *
+ * @type {Set<string>}
+ */
+const completed = new Set()
+for (const match of registryText.matchAll(/~~\s*`([UR]-[A-Z0-9]+-\d{2})`\s*~~/g)) {
+  completed.add(match[1])
+}
+
 // ── 3. 对账 ──
 
 const orphans = [...found.entries()].filter(([id]) => !registered.has(id))
 const pending = [...registered].filter((id) => !found.has(id))
+/** 标记还在、但清单说这项已经完成 —— 陈旧标记。 */
+const stale = [...found.entries()].filter(([id]) => completed.has(id))
 
 console.log('')
 console.log('=== 未完成项对账 ===')
@@ -137,8 +161,9 @@ console.log('')
 if (found.size > 0) {
   console.log('--- 代码里的标记 ---')
   for (const [id, list] of [...found.entries()].sort()) {
-    const mark = registered.has(id) ? '✓' : '✗'
-    console.log(`  ${mark} ${id.padEnd(14)} ${list[0].kind.padEnd(14)} ${list[0].file}:${list[0].line}`)
+    const mark = completed.has(id) ? '!' : registered.has(id) ? '✓' : '✗'
+    const note = completed.has(id) ? '  ← 清单说这项已完成，标记该删了' : ''
+    console.log(`  ${mark} ${id.padEnd(14)} ${list[0].kind.padEnd(14)} ${list[0].file}:${list[0].line}${note}`)
     for (const extra of list.slice(1)) console.log(`    ${' '.repeat(15)} ${extra.file}:${extra.line}`)
   }
   console.log('')
@@ -152,6 +177,19 @@ if (orphans.length > 0) {
   console.error('')
   console.error('修法：把这些 ID 登记到 docs/未完成清单.md，或删掉标记。')
   console.error('规则：允许存在未完成项，不允许存在无 ID 的未完成项。')
+  process.exit(1)
+}
+
+if (stale.length > 0) {
+  console.error('--- 陈旧标记（清单说已完成，代码里还挂着）---')
+  for (const [id, list] of stale) {
+    console.error(`  ${id}  @ ${list[0].file}:${list[0].line}`)
+  }
+  console.error('')
+  console.error('这类标记比没有标记更糟：它说"这里未实现"，而事实上已经实现了，')
+  console.error('后来的人会照着它去查一个不存在的坑。')
+  console.error('')
+  console.error('修法：把标记换成一句"已修（<哪个提交>）：现在怎么做的"。')
   process.exit(1)
 }
 

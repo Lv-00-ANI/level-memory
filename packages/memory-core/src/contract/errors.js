@@ -65,8 +65,12 @@ export const ERR = Object.freeze({
   /** 并发写冲突（另一个写者持有锁）。 */
   // @unimplemented(U-ERR-06) 无文件锁实现；与 U-CAP-03（文档并发写）一起处理或删除
   LOCKED: 'E_LOCKED',
-  /** 版本冲突（乐观并发：提交时的 version 与库里不符）。 */
-  // @unimplemented(U-PROM-03) 承诺了但未实现：docs/store.js 只做原子写，无版本校验
+  /**
+   * 版本冲突（乐观并发：提交时的 version 与库里不符）。
+   *
+   * 已修（P1-3）：`docs/store.js` 的 `#write` 现在做版本校验，不符就抛这个码
+   * 且什么都不写。调用方也可以主动传 `expected_version` 做长窗口校验。
+   */
   VERSION_CONFLICT: 'E_VERSION_CONFLICT',
 
   // ── 环境（fatal 类）──────────────────────────────────────────

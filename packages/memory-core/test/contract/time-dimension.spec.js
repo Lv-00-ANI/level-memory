@@ -180,7 +180,14 @@ describe('迁移：老库升级要能加上这三列', () => {
     }
   })
 
-  test('版本更新不会刷新 believed_at（它记的是"第一次确信"）', () => {
+  test('版本更新不会刷新 believed_at', () => {
+    // **注意这条测试是被谁保证的**：不是 SQL 的 COALESCE，而是 `#nextVersion`
+    // 里的 `...existing` —— 它把旧记录的 believed_at 一起带过去了。
+    //
+    // 这是变异测试纠正过来的结论。我原来把 COALESCE 当作守这条的机制，
+    // 于是把 COALESCE 改成 `believed_at = excluded.believed_at` 之后，
+    // 这条测试**照样通过**（13 pass / 0 fail）—— 说明它测的是另一条路径。
+    // 真正守 COALESCE 的是下面那条测试。
     const id = write({ valid_from: '2026-01-01' })
     const first = service.get(id)?.believed_at
 
@@ -201,6 +208,41 @@ describe('迁移：老库升级要能加上这三列', () => {
       first,
       'believed_at must not be refreshed by an update — otherwise it degenerates into updated_at',
     )
+  })
+
+  test('索引 upsert 时若记录没带 believed_at，保留行里已有的值（这条才是守 COALESCE 的）', () => {
+    // 真实场景：`migrate.js` 与 `supersede` 路径会拿一份"不完整的"记录去
+    // upsert。若 SQL 直接写 `excluded.believed_at`，那一列会被抹成 NULL ——
+    // 而 believed_at 抹掉之后没有任何地方能重建它（它是"我们何时第一次确信"，
+    // 不是可以从别处推出来的）。
+    const id = write({ valid_from: '2026-01-01' })
+    const original = service.get(id)?.believed_at
+    assert.equal(typeof original, 'string')
+
+    // 直接调索引层，故意不给 believed_at。
+    const row = /** @type {any} */ (service.index.get(id))
+    const { believed_at: _dropped, ...withoutBelievedAt } = row
+    // **必须换一个 updated_at**。
+    //
+    // 绑定时有一条兜底：`nullableText(record.believed_at) ?? record.updated_at`。
+    // 所以若原样带着旧的 updated_at，变异（去掉 COALESCE）就看不出来 —— 
+    // 我第一次写这条测试就是这么写的，变异测试照样 0 fail。
+    //
+    // 换成更新的 updated_at 才构成判别条件：
+    //   有 COALESCE  -> 保留 original（第一次确信的时刻）
+    //   无 COALESCE  -> 变成新的 updated_at（退化成 updated_at）
+    service.index.upsert(
+      { ...withoutBelievedAt, status: 'superseded', updated_at: '2026-11-01T00:00:00.000Z' },
+      0,
+    )
+
+    const after = /** @type {any} */ (service.index.get(id))
+    assert.equal(
+      after.believed_at,
+      original,
+      'an upsert that omits believed_at must not null it out — nothing else can rebuild that value',
+    )
+    assert.equal(after.status, 'superseded', 'sanity: the upsert did happen')
   })
 })
 
