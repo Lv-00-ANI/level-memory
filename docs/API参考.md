@@ -880,6 +880,46 @@ service    唯一编排层（两个前端只认它）
 | `summarizeTurn(input)` | 生成一轮摘要，双写记忆与时间线 |
 | `recentDigests({ limit })` | 取最近的若干条摘要（按时间升序） |
 
+### 读取与遗忘
+
+| 方法 | 说明 |
+|---|---|
+| `get(memoryId)` | 按 id 读一条（含正文与状态） |
+| `forget(memoryId, { reason })` | 墓碑化：正文保留、状态 `tombstoned`、退出索引 |
+
+**`get` 的返回里带三个时间字段**，语义不同、不可互相替代：
+
+| 字段 | 回答 | 缺省 |
+|---|---|---|
+| `valid_from` | 这条**事实**从什么时候开始为真 | 缺字段 = 未声明 |
+| `valid_until` | 到什么时候不再为真 | 缺字段 = 未声明（不是"永久有效"） |
+| `believed_at` | **我们**什么时候知道它 | 写入时刻，由系统给 |
+
+一条 2020 年的事实今天才记下来，`valid_from` 是 2020、`believed_at` 是今天。
+用 `created_at` 顶替前者会说"它今年才成立"，那是错的。
+
+`write(request)` 接受 `valid_from` / `valid_until`（`YYYY-MM-DD` 或 ISO 时间戳）。
+`valid_until` 早于 `valid_from` 会被拒；空串与 `null` 都当"未声明"。
+
+**`believed_at` 不接受调用方声明** —— 它是系统的记账，不是声明。
+版本更新也不会刷新它（否则会退化成 `updated_at`）。
+
+`forget` 的顺序是「先改 frontmatter，再删索引行」。反过来的话中途失败会得到
+"索引没了但状态还是 active"，而**任何从 markdown 重建索引的动作都会把它复活**。
+
+### 运维读数
+
+| 读数 | 位置 | 说明 |
+|---|---|---|
+| `stats().scopeKey` | `MemoryService` | 工作区键是别名还是明文（`mode` + `state`） |
+| `slot.budgetState` | 插件的 `memory_stats` | `under` / `exact` / `over` / `unknown` |
+| `slot.remainingExact` | 同上 | 可为负；`remaining` 夹过 0，分不清 exact 与 over |
+| `writeGate.uncertainty` | 同上 | 判定有多确定（`certain`/`probable`/`unsure`/`unknown`） |
+| `tokenEstimate.mode` | 同上 | `meter` / `host` / `conservative` |
+
+`scopeKey` 报 `degraded` 时看 `existingMemories`：那是"现在用新路径查不到"的条数。
+处置方式见 [排障手册](排障手册.md) 的「某个新读数看着不对」。
+
 ## 可复用的纯函数
 
 这些都是无副作用、可单独测试的：
