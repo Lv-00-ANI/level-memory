@@ -40,6 +40,13 @@ export const INVARIANTS = Object.freeze({
   I3: 'harness-owns-recent-history',
   /** I4 P 段零漂移：P 段内容在会话内恒定。 */
   I4: 'pinned-prefix-stable',
+  /**
+   * I4b 段文本里不得出现**连续变化**的时间量。
+   *
+   * 这是铁律二的机械形式。它与 I4 的区别：I4 管"同一个会话内不许变"，
+   * I4b 管"连变化都不许出现"——因为只要出现，I4 就不可能成立。
+   */
+  I4b: 'no-volatile-time',
   /** I5 槽内顺序稳定：同一集合的排序结果确定。 */
   I5: 'slot-order-stable',
   /** I6 不静默降级：任何降级都要留痕。 */
@@ -283,4 +290,75 @@ function shortHash(text) {
     hash = Math.imul(hash, 16777619)
   }
   return (hash >>> 0).toString(16).padStart(8, '0')
+}
+
+// ══════════════════════════════════════════════════════════════════
+// I4b：段文本里不得出现连续变化的时间量
+// ══════════════════════════════════════════════════════════════════
+
+/**
+ * 「连续变化的时间量」的形态。
+ *
+ * ## 为什么不能只写「禁止时间」
+ *
+ * 铁律二的原文是「渲染里禁止出现时钟、轮次、随机数」。那句话**方向对，
+ * 判据不够精确**——它分不清下面两类：
+ *
+ * | 形态 | 例子 | 每轮是否变 | 该不该禁 |
+ * |---|---|---|---|
+ * | **连续变化** | `elapsed: 1847ms` / `2026-10-27T23:31:07` | 每轮都变 | **绝对禁止** |
+ * | **离散档位** | `改动：刚刚 / 几分钟前 / 今天` | 极少变 | 允许，但要标注理由 |
+ *
+ * 离散档位是**可以接受**的：它落在有限集合里，大多数轮次字节不变。
+ * 连续的毫秒/秒级时间戳则每轮必变，等于每轮都在制造漂移。
+ *
+ * 所以判据修正为：**禁止连续变化的时间量；要表达时间就离散化成有限档位，
+ * 并在代码里注明为什么这点信息值得那点漂移。**
+ *
+ * ## 这些正则抓什么
+ *
+ * 只抓「机械可判」的形态。自然语言里的含糊时间（"昨天"）抓不到，也不该抓——
+ * 那是内容，不是脚手架。
+ */
+export const VOLATILE_TIME_PATTERNS = Object.freeze([
+  /** ISO 8601 带时刻（精确到分钟就够致命了）。 */
+  { label: 'iso-datetime', pattern: '\\d{4}-\\d{2}-\\d{2}[T ]\\d{2}:\\d{2}' },
+  /** 13 位毫秒时间戳（约 2001-09 ~ 2286）。 */
+  { label: 'epoch-ms', pattern: '\\b1[6-9]\\d{11}\\b' },
+  /** 显式耗时：`1234ms` / `耗时 12 秒` / `1.5s`。 */
+  { label: 'elapsed', pattern: '\\b\\d+(?:\\.\\d+)?\\s*(?:ms|毫秒|秒|s)\\b' },
+  /** 相对时间：`3 分钟前` / `3 minutes ago`。 */
+  {
+    label: 'relative',
+    pattern: '(?:\\d+\\s*(?:分钟|小时|天|秒)(?:前|以前)|\\b\\d+\\s*(?:minutes?|hours?|days?|seconds?)\\s+ago\\b)',
+  },
+  /** 时钟时刻：`23:31` / `23:31:07`。**排除** `192.168.1.100:8080` 这类（前面有数字点）。 */
+  { label: 'clock', pattern: '(?<![\\d.])\\b(?:[01]?\\d|2[0-3]):[0-5]\\d(?::[0-5]\\d)?\\b' },
+  /** 轮次：`第 5 轮` / `turn 5`。轮号每轮必变，与时钟同理。 */
+  { label: 'turn-number', pattern: '(?:第\\s*\\d+\\s*轮|\\bturn\\s+\\d+\\b)' },
+])
+
+/**
+ * 检查一段**段文本**里是否出现连续变化的时间量（I4b）。
+ *
+ * 只该用在「我们自己生成的脚手架」上，不要用在记忆正文上——
+ * 记忆正文里的日期是内容，它变不变取决于记忆是否被改写，不是渲染的错。
+ *
+ * @param {string} text
+ * @returns {{ check: 'I4b', ok: boolean, violations: { label: string, match: string }[] }}
+ */
+export function checkNoVolatileTime(text) {
+  const value = String(text ?? '')
+  /** @type {{ label: string, match: string }[]} */
+  const violations = []
+
+  for (const rule of VOLATILE_TIME_PATTERNS) {
+    // 每次新建实例：带 g 的正则有状态（lastIndex），复用会漏掉前半段。
+    const probe = new RegExp(rule.pattern, 'gu')
+    for (const match of value.matchAll(probe)) {
+      violations.push({ label: rule.label, match: match[0] })
+    }
+  }
+
+  return { check: 'I4b', ok: violations.length === 0, violations }
 }

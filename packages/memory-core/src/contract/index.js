@@ -50,6 +50,8 @@ export {
   checkNoSilentDegradation,
   checkAttribution,
   checkPlan,
+  VOLATILE_TIME_PATTERNS,
+  checkNoVolatileTime,
 } from './invariant.js'
 
 export { byteLength, describeWindow, sliceUtf8, truncateUtf8 } from './bytes.js'

@@ -16,6 +16,7 @@ import {
   checkAttribution,
   checkHarnessOwnership,
   checkNoSilentDegradation,
+  checkNoVolatileTime,
   checkPinnedPrefixStable,
   checkPlan,
   checkPrefixMonotonic,
@@ -283,6 +284,30 @@ describe('checkPlan：一次性跑完可离线检查的不变式', () => {
   })
 
   test('不变式编号表稳定 —— 外部文档按编号引用', () => {
-    assert.deepEqual(Object.keys(INVARIANTS).sort(), ['I1', 'I2', 'I3', 'I4', 'I5', 'I6', 'I7', 'I8'])
+    // 这条测试的用途不是"证明编号没变"，而是**让加编号变成一个显式动作**。
+    //
+    // 外部文档（设计文档、缺陷记录、PHILOSOPHY）都按编号引用这些不变式，
+    // 悄悄加一个会让那些引用失去对应物。所以新增不变式必须同时改这里——
+    // 那一下"顺手改测试"的动作，就是提醒你去补文档的时机。
+    //
+    // I4b 是 2026-10-27 加的：铁律二原来的判据不够精确（分不清"连续变化的
+    // 时间量"与"离散档位"），I4b 把它机械化。见 PHILOSOPHY §2.3.1。
+    assert.deepEqual(Object.keys(INVARIANTS).sort(), [
+      'I1',
+      'I2',
+      'I3',
+      'I4',
+      'I4b',
+      'I5',
+      'I6',
+      'I7',
+      'I8',
+    ])
+  })
+
+  test('I4b 有对应的检查函数', () => {
+    assert.equal(typeof checkNoVolatileTime, 'function')
+    assert.equal(checkNoVolatileTime('构建一律使用 pnpm').ok, true)
+    assert.equal(checkNoVolatileTime('耗时 1847ms').ok, false)
   })
 })

@@ -62,6 +62,8 @@ export {
   checkNoSilentDegradation,
   checkAttribution,
   checkPlan,
+  VOLATILE_TIME_PATTERNS,
+  checkNoVolatileTime,
   byteLength,
   describeWindow,
   sliceUtf8,
