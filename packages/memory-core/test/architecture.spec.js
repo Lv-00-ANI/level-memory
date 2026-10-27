@@ -206,7 +206,7 @@ describe('core 不认识任何前端', () => {
 describe('模块清单：文档声明的模块必须真实存在', () => {
   test('设计里声明的模块目录都在', () => {
     // 与设计文档对齐：P0 的五层 + P1 的 classify/retrieve + 后续轮次的 shape/docs。
-    const expected = ['contract', 'content', 'gate', 'inject', 'index', 'log', 'classify', 'retrieve', 'shape', 'docs']
+    const expected = ['contract', 'content', 'gate', 'inject', 'index', 'log', 'classify', 'retrieve', 'shape', 'docs', 'digest']
     const actual = new Set(SOURCE_FILES.map(topModule))
     for (const name of expected) {
       assert.ok(actual.has(name), `module "${name}" must exist under src/`)

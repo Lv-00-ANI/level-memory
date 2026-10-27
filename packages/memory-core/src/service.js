@@ -36,6 +36,7 @@ import { normalizeFacets, normalizeWriteRequest } from './contract/types.js'
 import { MemoryStore } from './content/store.js'
 import { evaluateWrite, gateAuditRecord } from './gate/write.js'
 import { compileInjectionPlan } from './inject/compiler.js'
+import { collectPassages, selectPassages } from './inject/passages.js'
 import { ClassificationEngine } from './classify/engine.js'
 import { MemoryIndex, candidateIdFor } from './index/sqlite.js'
 import { SessionLogManager } from './log/git-log.js'
@@ -44,6 +45,8 @@ import { classifyShape } from './shape/classify.js'
 import { DEFAULT_ALIASES } from './classify/atoms.js'
 import { ALIAS_FACET, aliasesFromRecords, mergeAliases, toPhraseIndex } from './classify/aliases.js'
 import { DocStore } from './docs/store.js'
+import { hashPassage } from './docs/anchor.js'
+import { DIGEST_FACET, TIMELINE_TITLE, renderTimelineEntry, summarizeTurn as summarizeTurnImpl } from './digest/summary.js'
 import { reviseForWrite } from './shape/revise.js'
 
 /**
@@ -853,6 +856,245 @@ export class MemoryService {
       })
     }
     return out.sort((a, b) => (a.memory_id < b.memory_id ? -1 : 1))
+  }
+
+  // ══════════════════════════════════════════════════════════════════
+  // 每轮摘要
+  // ══════════════════════════════════════════════════════════════════
+
+  /**
+   * 生成一轮摘要并**双写**：记忆（可被检索）+ 时间线文档（有顺序）。
+   *
+   * ## 为什么要双写
+   *
+   * | 落点 | 用途 |
+   * |---|---|
+   * | 记忆（`kind: event` + `ns:digest`） | 被查询命中："上次我们讨论过什么" |
+   * | 时间线文档（`doc_timeline`，一个摘要一个片段） | 按时间顺序通读 |
+   *
+   * 只存记忆会丢时间线；只存文档则无法被查询命中。
+   *
+   * ## 没有模型时
+   *
+   * 返回 `{ skipped: true, degraded: 'no-model' }`，**不写任何东西**。
+   * 不写空摘要——那会在时间线里留下一堆"无内容"，比没有更糟。
+   *
+   * @param {object} input
+   * @param {number} input.turn
+   * @param {string} input.user 用户发言。
+   * @param {string} input.assistant 助手发言。
+   * @param {readonly string[]} [input.tools]
+   * @param {string} [input.session] 会话 id（进记忆的 scope_key）。
+   * @param {(prompt: string, options: { timeoutMs: number }) => Promise<string>} [input.complete]
+   * @param {number} [input.timeoutMs]
+   * @returns {Promise<{ summary: string, skipped: boolean, memory_id?: string, doc_id?: string, version?: number, degraded?: string }>}
+   */
+  async summarizeTurn(input) {
+    this.open()
+
+    const result = await summarizeTurnImpl({
+      turn: input.turn,
+      user: input.user,
+      assistant: input.assistant,
+      ...(input.tools === undefined ? {} : { tools: input.tools }),
+      ...(input.complete === undefined ? {} : { complete: input.complete }),
+      ...(input.timeoutMs === undefined ? {} : { timeoutMs: input.timeoutMs }),
+    })
+
+    if (result.skipped) {
+      // 没有摘要不是"成功"：如实带回原因，由调用方决定要不要记降级。
+      return { summary: '', skipped: true, ...(result.degraded === undefined ? {} : { degraded: result.degraded }) }
+    }
+
+    const when = this.now()
+
+    // ① 时间线文档：先准备好，这样摘要记忆可以在**一次写入**里就带上来源。
+    //
+    // 早期是"先写记忆、再补关联"，那要二次写同一个文件，还要重建索引——
+    // 绕，而且中间失败会留下一个没有来源的记忆。先备文档就没有这个问题。
+    const timeline = this.#ensureTimeline()
+    const entry = renderTimelineEntry({ turn: input.turn, summary: result.summary, when })
+
+    // 追加到时间线（拿到它的版本，也确定这条摘要落在哪个片段）。
+    const mutated = this.docs.mutate({
+      doc_id: timeline.doc_id,
+      operation: 'append',
+      payload: { text: entry },
+      actor: 'system',
+    })
+
+    // ② 记忆：让摘要能被查询命中。来源位点指向刚追加的那个片段。
+    const written = this.write(
+      {
+        body: result.summary,
+        kind: 'task_state',
+        facets: [DIGEST_FACET],
+        scope: input.session === undefined ? 'global' : 'session',
+        ...(input.session === undefined ? {} : { scope_key: input.session }),
+        source_doc: timeline.doc_id,
+        source_anchor: { path: [], hash: hashPassage(entry), line: undefined },
+        // 摘要是系统生成的，不该被闸门当成"用户随口说的话"来判。
+        bypassGate: true,
+      },
+      { turn: input.turn, ...(input.session === undefined ? {} : { session: input.session }) },
+    )
+
+    return {
+      summary: result.summary,
+      skipped: false,
+      ...(written.memory_id === undefined ? {} : { memory_id: written.memory_id }),
+      doc_id: timeline.doc_id,
+      version: mutated.version,
+    }
+  }
+
+  /**
+   * **级联注入**：查询 → 记忆 → 文档片段 → LLM 取舍。
+   *
+   * 这是设计里那条完整管线的实现。三段各司其职：
+   *
+   * | 段 | 做什么 | 成本 |
+   * |---|---|---|
+   * | ① 检索记忆 | 现有 lexical / fca / exact | 本地、免费、毫秒级 |
+   * | ② 映射片段 | 命中记忆的 `source_anchor` → 片段，去重 | 本地、免费 |
+   * | ③ LLM 取舍 | 看「片段 + 上下文」挑选与排序 | 一次模型调用 |
+   *
+   * 返回的 `passages` 已经是**可以注入的最终形态**：按顺序、在预算内。
+   *
+   * ## 与 `compile()` 的关系
+   *
+   * `compile()` 注入的是**记忆卡片**（一条条短句），它简单、稳定、
+   * 缓存友好。`compileCascade()` 注入的是**文档片段**（几段话），
+   * 信息量大但占用预算多。
+   *
+   * 两者都保留：卡片适合"提醒有这件事"，片段适合"给出这件事的细节"。
+   *
+   * @param {object} input
+   * @param {string} input.query 这一轮的查询。
+   * @param {readonly string[]} [input.context] 最近几轮（旧→新），交给模型判断相关性。
+   * @param {number} [input.budgetTokens] 片段正文的预算。
+   * @param {number} [input.k] 检索记忆的条数。
+   * @param {readonly { scope: string, scope_key: string }[]} [input.scopes]
+   * @param {boolean} [input.includeSensitive]
+   * @param {number} [input.maxPassages]
+   * @param {(prompt: string, options: { timeoutMs: number }) => Promise<string>} [input.complete]
+   * @param {number} [input.timeoutMs]
+   * @returns {Promise<{
+   *   passages: { doc_id: string, title: string, path: string[], text: string, state: string, memory_ids: string[] }[],
+   *   memories: { memory_id: string, rank: number }[],
+   *   tokens: number,
+   *   selected: boolean,
+   *   channels: string[],
+   *   degradations: string[],
+   * }>}
+   */
+  async compileCascade(input) {
+    this.open()
+
+    /** @type {string[]} */
+    const degradations = []
+
+    // ── ① 检索记忆（本地、免费）──
+    const recalled = this.recall({
+      query: input.query,
+      k: input.k ?? 12,
+      ...(input.scopes === undefined ? {} : { scopes: input.scopes }),
+      ...(input.includeSensitive === undefined ? {} : { includeSensitive: input.includeSensitive }),
+    })
+
+    const memories = recalled.candidates.map((candidate, index) => ({
+      memory_id: String(candidate.memory_id),
+      rank: index + 1,
+    }))
+
+    // ── ② 映射到文档片段（本地、免费）──
+    const passages = collectPassages({
+      hits: memories,
+      resolve: (memoryId) => this.resolveSource(memoryId),
+    })
+
+    if (passages.length === 0) {
+      // 没有片段不是错误：可能是这些记忆都没有文档来源（独立记忆）。
+      return {
+        passages: [],
+        memories,
+        tokens: 0,
+        selected: false,
+        channels: recalled.channels,
+        degradations,
+      }
+    }
+
+    // ── ③ LLM 取舍（一次模型调用）──
+    const selection = await selectPassages({
+      query: input.query,
+      ...(input.context === undefined ? {} : { context: input.context }),
+      passages,
+      ...(input.budgetTokens === undefined ? {} : { budgetTokens: input.budgetTokens }),
+      ...(input.maxPassages === undefined ? {} : { maxPassages: input.maxPassages }),
+      ...(input.complete === undefined ? {} : { complete: input.complete }),
+      ...(input.timeoutMs === undefined ? {} : { timeoutMs: input.timeoutMs }),
+    })
+
+    if (selection.degraded !== undefined) {
+      degradations.push(selection.degraded)
+      this.#degrade('cascade-select', new Error(selection.degraded))
+    }
+
+    return {
+      passages: selection.passages,
+      memories,
+      tokens: selection.tokens,
+      selected: selection.selected,
+      channels: recalled.channels,
+      degradations,
+    }
+  }
+
+  /**
+   * 取（或创建）时间线文档。
+   *
+   * @returns {{ doc_id: string }}
+   */
+  #ensureTimeline() {
+    const existing = this.docs.list().find((doc) => doc.title === TIMELINE_TITLE)
+    if (existing !== undefined) return { doc_id: existing.doc_id }
+    const created = this.docs.create({
+      title: TIMELINE_TITLE,
+      body: '按时间顺序的每轮摘要。一个摘要一个片段。\n',
+    })
+    return { doc_id: created.doc_id }
+  }
+
+  /**
+   * 读时间线文档里最近的若干条摘要。
+   *
+   * 这是"模型能看到更前面的摘要"的入口。
+   *
+   * @param {object} [options]
+   * @param {number} [options.limit] 最多几条（从最新往回取）。
+   * @returns {{ turn: number, summary: string, when: string }[]} 按时间升序。
+   */
+  recentDigests(options = {}) {
+    this.open()
+    const timeline = this.docs.list().find((doc) => doc.title === TIMELINE_TITLE)
+    if (timeline === undefined) return []
+    const doc = this.docs.read(timeline.doc_id)
+    if (doc === undefined) return []
+
+    /** @type {{ turn: number, summary: string, when: string }[]} */
+    const digests = []
+    for (const passage of doc.passages) {
+      // 片段格式：`**第 N 轮** · 时间` 换行后接正文（单换行，同一段落）。
+      const head = /^\*\*第 (\d+) 轮\*\*(?: · ([^\n]+))?\n([\s\S]*)$/u.exec(passage.text.trim())
+      if (head === null) continue
+      const summary = (head[3] ?? '').trim()
+      if (summary.length === 0) continue
+      digests.push({ turn: Number(head[1]), when: head[2] ?? '', summary })
+    }
+    digests.sort((a, b) => a.turn - b.turn)
+    const limit = options.limit ?? digests.length
+    return limit >= digests.length ? digests : digests.slice(digests.length - limit)
   }
 
   /**

@@ -203,6 +203,28 @@ export {
   supersedeSection,
 } from './docs/store.js'
 
+// ── 每轮摘要与时间线 ──
+export {
+  DIGEST_FACET,
+  DIGEST_MAX_TOKENS,
+  TIMELINE_TITLE,
+  buildDigestPrompt,
+  parseDigest,
+  renderTimelineEntry,
+  summarizeTurn,
+} from './digest/summary.js'
+
+// ── 级联注入（第 ③ 段：片段取舍）──
+export {
+  MAX_PASSAGES,
+  buildPassagePrompt,
+  collectPassages,
+  parsePassageSelection,
+  selectPassages,
+} from './inject/passages.js'
+
+// ── 跨语言等价类 ──
+export { buildSynonymIndex, formsOf, mentionsAnyForm } from './classify/synonyms.js'
 // ── 服务层（两个前端唯一的入口）──
 export {
   CHANNEL_WEIGHTS,

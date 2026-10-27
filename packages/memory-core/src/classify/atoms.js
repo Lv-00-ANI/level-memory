@@ -1,3 +1,4 @@
+import { buildSynonymIndex, formsOf, mentionsAnyForm } from './synonyms.js'
 /**
  * 属性原子 —— FCA 的唯一自由输入（对应源设计的 `obs`）。
  *
@@ -370,16 +371,39 @@ export function atomsMentionedIn(text, vocabulary, aliases = DEFAULT_ALIASES) {
   // 别名展开出的值，参与"值命中"这一档。
   const aliasValues = new Set(expandAliases(haystack, aliases))
 
+  // **跨语言**：一个值的已知形式不止它自己，还包括所有指向它的说法。
+  //
+  // 这是为了修一个实测出来的问题：`DEFAULT_ALIASES` 的目标值全是英文
+  // （`build`/`pnpm`/`test`），而 facets 可能写成中文（`domain:构建`）。
+  // 只按"值等于 build"去找，中文值永远命中不了。
+  //
+  // 现在 `domain:构建` 的 forms 里包含 `构建`、`打包`、`编译`、`build`，
+  // 无论值写成哪种语言，只要查询提到了任一形式就算命中。
+  const synonyms = buildSynonymIndex(/** @type {any} */ (aliases))
+
   /** @type {string[]} */
   const matched = []
   for (const atom of vocabulary) {
     const value = valueOf(atom)
     if (value.length === 0) continue
+    // ① 整原子命中（`domain:build` 这类带命名空间的写法）。
     if (mentionsValue(haystack, atom)) {
       matched.push(atom)
       continue
     }
-    if (mentionsValue(haystack, value) || aliasValues.has(value)) matched.push(atom)
+    // ② 值本身命中。
+    if (mentionsValue(haystack, value)) {
+      matched.push(atom)
+      continue
+    }
+    // ③ 别名展开命中（值在查询的说法里）。
+    if (aliasValues.has(value)) {
+      matched.push(atom)
+      continue
+    }
+    // ④ 跨语言：查询提到了这个值的任一形式。
+    const forms = formsOf(value, synonyms)
+    if (forms.length > 1 && mentionsAnyForm(haystack, forms)) matched.push(atom)
   }
   return matched.sort()
 }
