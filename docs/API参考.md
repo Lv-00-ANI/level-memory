@@ -1,9 +1,22 @@
-﻿# API 参考
+# API 参考
 
 > 面向**改这个插件的人**：每个模块导出了什么、它们之间的契约是什么、
 > 可复用的纯函数在哪。
 
 如果你只是想用这个插件，看 [README](../README.md) 就够了。
+
+## 这份文档覆盖哪一层
+
+本项目有三个包：
+
+| 包 | 是什么 | 本文覆盖？ |
+|---|---|---|
+| `packages/dsh-level-memory` | DSH 原生插件（**前端 A**） | ✅ 本文主体 |
+| `packages/memory-mcp` | 独立 MCP 服务（**前端 B**） | 见 `packages/memory-mcp/README.md` |
+| `packages/memory-core` | 两个前端共用的**后端** | 见文末「后端（memory-core）」一节 |
+
+下文的 `contracts/` `core/` `backend/` `host/` `features/` 都是**插件内部**的
+目录。后端的分层完全不同，另起一节讲。
 
 ---
 
@@ -278,7 +291,7 @@ CV 是相对量，可检测下限随 μ 缩小。μ=5000 时 `CV_low=0.05` 对�
 - `negligibleMissRatio`：缺失比例可忽略时，绝对波动超带仍视为相对稳定
 - `minHitRatio`：命中率低于底线时，无论波动多小都不判 NORMAL
 
-只有一条时会瞎掉一个方向——详见 [缺陷记录 14、15](../packages/dsh-memory/docs/缺陷记录.md)。
+只有一条时会瞎掉一个方向——详见 [缺陷记录 14、15](../packages/dsh-level-memory/docs/缺陷记录.md)。
 
 ### `value.js` —— 价值模型
 
@@ -781,3 +794,159 @@ console.log(result.digest === again.digest)  // true
 
 store.close()
 ```
+
+---
+
+# 后端（`memory-core`）
+
+上面全部是**插件内部**的 API。这一节讲两个前端共用的后端。
+
+## 为什么后端单独一层
+
+插件和 MCP 服务是两种完全不同的宿主形态：
+
+| | 插件 | MCP 服务 |
+|---|---|---|
+| 注入通道 | 能写 prompt 段（P/S0/S1/SLOT） | 只有 `initialize.instructions` |
+| 看见 usage | ✅ | ❌ |
+| 自动抽取 | ✅ 按轮次 | ❌ 只能显式调用 |
+
+但它们要**读写同一批记忆**。把那批逻辑各写一遍必然分叉，所以抽成
+`memory-core`，两个前端只做"搬通道"。
+
+**依赖方向**：两个前端 → core，core **不认识**任何前端
+（由 `memory-core/test/architecture.spec.js` 守护）。
+
+## 后端的分层
+
+```
+contract   纯类型 / 常量 / 纯函数（不 import 任何东西）
+   ▲
+content    markdown 真相 + 原子写 + 版本
+index      node:sqlite 派生索引（可丢弃重建）
+log        每会话 Git 事件日志
+shape      内容形态档 + LLM 写入修正
+classify   FCA 分类 + 别名记忆 + 词汇归并 + 跨语言等价类
+retrieve   特征哈希向量（默认不接入召回）
+docs       文档层：结构化正文 + 锚点 + 三种封闭操作
+digest     每轮摘要 + 时间线
+gate       写入四态闸门
+inject     段装配 + 预算 + 降级 + 片段取舍
+   ▲
+service    唯一编排层（两个前端只认它）
+```
+
+## `MemoryService` —— 唯一的入口
+
+### 写入
+
+| 方法 | 说明 |
+|---|---|
+| `write(request, context)` | 同步写入（不含模型调用） |
+| `writeAsync(request, context)` | 异步写入，**先 LLM 修正、后闸门** |
+
+`writeAsync` 的顺序是刻意的：修正能去噪、影响判定，但**闸门仍是最终裁决**。
+模型没有表达"不要写这条"的字段。
+
+### 检索与注入
+
+| 方法 | 说明 |
+|---|---|
+| `recall(request)` | 四通道召回（lexical / fca / exact / vector） |
+| `compile(request)` | 编译注入计划（**记忆卡片**） |
+| `compileCascade(request)` | **级联**：记忆 → 文档片段 → LLM 取舍 |
+
+`compile` 与 `compileCascade` 都保留：卡片适合"提醒有这件事"，
+片段适合"给出这件事的细节"。
+
+### 文档
+
+| 方法 | 说明 |
+|---|---|
+| `createDoc({ title, body })` | 创建文档 |
+| `mutateDoc({ doc_id, operation, payload })` | 增量修改 |
+| `listDocs()` / `readDoc(id)` | 列举 / 读取 |
+| `resolveSource(memoryId)` | 一条记忆指向哪个片段（含状态） |
+| `memoriesForDoc(docId)` | 哪些记忆索引这份文档 |
+
+**`mutateDoc` 的 `operation` 只有三种**：`append` / `annotate` / `supersede`。
+传 `delete` 或 `replace` 直接抛 `E_INVALID_ENUM`——这是**结构上不可能删除**，
+不是靠模型自觉。
+
+### 摘要
+
+| 方法 | 说明 |
+|---|---|
+| `summarizeTurn(input)` | 生成一轮摘要，双写记忆与时间线 |
+| `recentDigests({ limit })` | 取最近的若干条摘要（按时间升序） |
+
+## 可复用的纯函数
+
+这些都是无副作用、可单独测试的：
+
+### 形态档（`shape/classify.js`）
+
+```js
+classifyShape('- 用 pnpm\n- 不写 npm')
+// { length: 'short', structure: 'formatted', tokens: 14 }
+suggestedBudget('long')   // 512
+```
+
+### 锚点（`docs/anchor.js`）
+
+```js
+splitPassages(markdown)   // [{ path, text, line, ordinal }]
+createAnchor({ doc, path, text })
+resolveAnchor(anchor, passages)
+// { state: 'exact' | 'superseded' | 'drifted' | 'missing', passage }
+```
+
+### 别名与等价类（`classify/aliases.js`、`classify/synonyms.js`）
+
+```js
+parseAliasBody('pnpm ← 包管理器 | 装依赖')   // { target: 'pnpm', phrases: [...] }
+mergeAliases(DEFAULT_ALIASES, fromRecords)  // 目标 → 说法[]
+formsOf('构建', buildSynonymIndex(DEFAULT_ALIASES))
+// ['build', '打包', '构建', '编译']  —— 同一等价类的全部形式
+```
+
+### 片段取舍（`inject/passages.js`）
+
+```js
+collectPassages({ hits, resolve })   // 去重、按最好名次排序
+parsePassageSelection('[3, 1]', 10)  // [2, 0]
+```
+
+### 摘要（`digest/summary.js`）
+
+```js
+parseDigest('摘要：修复了 lockfile 冲突')
+// { summary: '修复了 lockfile 冲突', skipped: false }
+renderTimelineEntry({ turn: 3, summary: '...' })
+```
+
+## 三条容易踩的契约
+
+**1. `source_anchor` 在 frontmatter 里是字符串，不是对象。**
+
+frontmatter 是严格 YAML 子集，刻意不支持嵌套。锚点被扁平化成
+`章节 › 子章节 ‖ 哈希 ‖ 行号`，用 `formatAnchor` / `parseAnchor` 转换。
+
+**2. 摘要的 `kind` 是 `task_state`，不是新增类型。**
+
+摘要的语义是"到这一轮为止状态如何"，它会被后续轮次取代——
+这正是 `task_state` 的生命周期。新增一种 `kind` 会污染生命周期模型。
+
+**3. 时间线片段的标题与正文之间不能空行。**
+
+段落级切片把空行当段落边界。空行会把一条摘要切成两个片段。
+
+## 导出核对
+
+`memory-core` 有 164 个公开导出。改导出后跑：
+
+```bash
+node packages/memory-core/scripts/check-exports.mjs
+```
+
+它按模块分组断言每个名字真实存在——防止"导出名写错但测试发现不了"。

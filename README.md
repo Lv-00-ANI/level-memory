@@ -1,4 +1,4 @@
-﻿# dsh-level-memory
+# dsh-level-memory
 
 > 给 \[DeepSeek-Harness](https://github.com/deepseek-ai/deepseek-harness) 的\*\*缓存感知记忆系统\*\*。
 >
@@ -49,7 +49,8 @@
 
 |文档|读它做什么|
 |-|-|
-|[docs/运行行为.md](docs/运行行为.md)|**装完之后到底发生什么**——按时间顺序的实际行为|
+|[docs/运行行为.md](docs/运行行为.md)|**装完之后到底发生什么**——按时间顺序的实际行为（插件本体）|
+|[docs/文档层与片段注入.md](docs/文档层与片段注入.md)|**第二轮新增能力**：文档层、片段注入、每轮摘要、LLM 修正|
 |[PHILOSOPHY.md](PHILOSOPHY.md)|**为什么这样设计**——五条核心判断与它们的取舍|
 |[00-设计/后端统一与MCP双前端设计-v1.0.md](00-设计/后端统一与MCP双前端设计-v1.0.md)|**架构基础**：一个后端两个前端、六个关键决策、分期实施登记|
 |[00-设计/文档层与片段级注入设计-v1.0.md](00-设计/文档层与片段级注入设计-v1.0.md)|**当前形态**：文档层、片段级注入、锚点、形态档、LLM 写入修正、别名存成记忆|
@@ -58,7 +59,7 @@
 |[docs/本地向量召回配置指南.md](docs/本地向量召回配置指南.md)|语义召回怎么配（模型由你提供）|
 |[docs/排障手册.md](docs/排障手册.md)|症状 → 原因 → 动作|
 |[docs/API参考.md](docs/API参考.md)|面向改代码的人：模块契约与可复用纯函数|
-|[packages/dsh-level-memory/docs/缺陷记录.md](packages/dsh-level-memory/docs/缺陷记录.md)|已修缺陷的形态与教训（45 个）|
+|[packages/dsh-level-memory/docs/缺陷记录.md](packages/dsh-level-memory/docs/缺陷记录.md)|已修缺陷的形态与教训（53 个）|
 
 \---
 
@@ -390,7 +391,7 @@ npm run smoke:host        # 需要 DSH_BIN 或 PATH 上有 dsh；找不到则明
 改代码前请读：
 
 1. [PHILOSOPHY.md §8](PHILOSOPHY.md#八如果你要改这个项目) — 三条硬规则
-2. [docs/缺陷记录.md](packages/dsh-level-memory/docs/缺陷记录.md) — 20 个曾经踩过的坑，
+2. [docs/缺陷记录.md](packages/dsh-level-memory/docs/缺陷记录.md) — 53 个曾经踩过的坑，
 形态高度可复现
 
 提交前跑全量测试。**测试失败时先判断是实现错了还是测试错了**——本项目里
