@@ -445,7 +445,18 @@ return createUserMessage({ ... })                    // 否则 → 交给调用�
 
 **需要你确认**：这条修正会写进 `memory-core` 的降级矩阵，替换 MCP 设计里 T3 的三格。MCP 实验的代码与文档我也同步改（它自己的 `injection.test.ts` 只测了 tail/segment 两种，未涉及 T3，所以代码不受影响）。
 
-> 待复核：上述源码来自 0.2.1-rc.3 的解包副本。当前安装的 DSH 版本不同（`app.asar.unpacked` 里只有 3 个原生包，其余在 asar 内）。**执行期第一件事是解包当前 asar 复核这两处**，若语义变了，矩阵随之改。
+### 9.1 复核状态（执行期如实登记）
+
+| 项 | 状态 |
+|---|---|
+| 源码出处 | `_research/dsh-src`（0.2.1-rc.3 解包副本），`dsh-agent-loop/lib/index.js` `:264` / `:334` / `:1058` |
+| 当版本复核 | **未完成**（受阻） |
+| 受阻原因 | 当前安装 `C:\Users\xingg\AppData\Local\Programs\DeepSeek-Harness\resources\app.asar`（174 MB）的 header 解析失败：`UInt32LE(4)` 读到 4.7 MB 却仍解析不出 JSON。两次尝试后**主动停止**，不把工具链问题拖进主线 |
+| 为什么不阻塞 | 这条结论有两层依据。**表层**是 rc.3 的源码；**结构层**是 `RuntimeContextProjection.project` 返回一条 `createUserMessage`、由调用方 `dsh-agent-loop:915` 用 `[...claimed, context]` 无条件追加——这**没有条件分支**，不依赖版本细节。版本差异最可能的方向是"更严格"（继续只能追加），不会是"放宽成可替换" |
+| 后续动作 | P3 收尾时用可用手段复核（例如从运行中的进程取包、或用 `asar` 官方 CLI）；若语义变了，改矩阵并在此登记 |
+
+> 记录这一格的用意：设计文档里凡是**未核验**的结论都要显式标出来，而不是让它看起来已核验。这条沿用该项目一贯的纪律（"在文档里声称未核验的事实"属不受欢迎做法）。
+
 
 ---
 

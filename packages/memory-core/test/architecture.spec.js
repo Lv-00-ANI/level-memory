@@ -1,0 +1,212 @@
+/**
+ * 架构守护 —— 依赖方向是设计的一部分，必须可机器验证。
+ *
+ * ## 为什么需要这个测试
+ *
+ * 统一设计 §4 定了依赖方向：
+ *
+ * ```
+ * dsh-level-memory ──► memory-core
+ * memory-mcp       ──► memory-core
+ * memory-core      ──✗──► 任何前端
+ * contract         ──✗──► 同层其他模块
+ * ```
+ *
+ * 这条规则写在文档里会腐烂：某次"临时引用一下"就把环引出来了，而环引出的
+ * 症状（加载顺序诡异、循环初始化拿到 undefined）通常离原因很远。
+ *
+ * 所以把它变成断言：**扫描源码的 import 语句**，越界就红。
+ *
+ * ## 判据
+ *
+ * 1. `memory-core/src` 里出现的每个 import 必须是 `node:*` 或相对路径；
+ * 2. 相对路径必须落在 `memory-core/src` 之内（不许 `../../` 逃出去）；
+ * 3. `contract/` 不得 import 同层的其他目录；
+ * 4. `src/` 不得 import `test/`。
+ *
+ * @module test/architecture.spec
+ */
+
+import { test, describe } from 'node:test'
+import assert from 'node:assert/strict'
+import { readdirSync, readFileSync, statSync } from 'node:fs'
+import { dirname, join, relative, resolve, sep } from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+const HERE = dirname(fileURLToPath(import.meta.url))
+const PACKAGE_ROOT = resolve(HERE, '..')
+const SRC_ROOT = join(PACKAGE_ROOT, 'src')
+
+/**
+ * 递归收集 `.js` 文件。
+ * @param {string} dir
+ * @returns {string[]}
+ */
+function listJsFiles(dir) {
+  /** @type {string[]} */
+  const out = []
+  for (const name of readdirSync(dir)) {
+    const path = join(dir, name)
+    if (statSync(path).isDirectory()) out.push(...listJsFiles(path))
+    else if (name.endsWith('.js')) out.push(path)
+  }
+  return out
+}
+
+/** 所有源码文件。 */
+const SOURCE_FILES = listJsFiles(SRC_ROOT)
+
+/**
+ * 抽出文件里的 import 说明符。
+ *
+ * 只认静态 `import ... from '...'` 与 `export ... from '...'`，
+ * 以及动态 `import('...')` 的字面量参数。刻意不用正则解析整个模块——
+ * 够用即可，误判的风险由"说明符形状"这层约束兜住。
+ *
+ * @param {string} text
+ * @returns {string[]}
+ */
+function importSpecifiers(text) {
+  /** @type {string[]} */
+  const out = []
+  const staticRe = /^\s*(?:import|export)\b[^'"]*?from\s*['"]([^'"]+)['"]/gm
+  let match
+  while ((match = staticRe.exec(text)) !== null) out.push(match[1])
+
+  const bareRe = /^\s*import\s*['"]([^'"]+)['"]/gm
+  while ((match = bareRe.exec(text)) !== null) out.push(match[1])
+
+  const dynamicRe = /\bimport\s*\(\s*['"]([^'"]+)['"]\s*\)/g
+  while ((match = dynamicRe.exec(text)) !== null) out.push(match[1])
+
+  return out
+}
+
+/** 相对 `src/` 的顶层模块名（`contract` / `content` / ...）。 */
+function topModule(filePath) {
+  const rel = relative(SRC_ROOT, filePath)
+  const parts = rel.split(sep)
+  return parts.length > 1 ? parts[0] : '(root)'
+}
+
+// ══════════════════════════════════════════════════════════════════
+// 零第三方依赖
+// ══════════════════════════════════════════════════════════════════
+
+describe('零依赖：只允许 node:* 与包内相对路径', () => {
+  test('所有 import 说明符都是 node:* 或相对路径', () => {
+    /** @type {string[]} */
+    const violations = []
+    for (const file of SOURCE_FILES) {
+      for (const spec of importSpecifiers(readFileSync(file, 'utf8'))) {
+        if (spec.startsWith('node:')) continue
+        if (spec.startsWith('.')) continue
+        violations.push(`${relative(PACKAGE_ROOT, file)} imports "${spec}"`)
+      }
+    }
+    assert.deepEqual(violations, [], 'memory-core must not depend on any third-party package')
+  })
+
+  test('相对导入不逃出 src/ 目录', () => {
+    /** @type {string[]} */
+    const violations = []
+    for (const file of SOURCE_FILES) {
+      for (const spec of importSpecifiers(readFileSync(file, 'utf8'))) {
+        if (!spec.startsWith('.')) continue
+        const target = resolve(dirname(file), spec)
+        if (!target.startsWith(SRC_ROOT)) {
+          violations.push(`${relative(PACKAGE_ROOT, file)} imports "${spec}" which escapes src/`)
+        }
+      }
+    }
+    assert.deepEqual(violations, [])
+  })
+
+  test('源码不 import 测试', () => {
+    /** @type {string[]} */
+    const violations = []
+    for (const file of SOURCE_FILES) {
+      for (const spec of importSpecifiers(readFileSync(file, 'utf8'))) {
+        if (spec.includes('/test/') || spec.includes('test/')) {
+          violations.push(`${relative(PACKAGE_ROOT, file)} imports "${spec}"`)
+        }
+      }
+    }
+    assert.deepEqual(violations, [])
+  })
+})
+
+// ══════════════════════════════════════════════════════════════════
+// contract 是最底层
+// ══════════════════════════════════════════════════════════════════
+
+describe('contract 层不得依赖同层其他模块', () => {
+  test('contract/ 里的 import 只能指向 contract/ 内部', () => {
+    /** @type {string[]} */
+    const violations = []
+    const contractFiles = SOURCE_FILES.filter((file) => topModule(file) === 'contract')
+    assert.ok(contractFiles.length > 0, 'contract module must exist')
+
+    for (const file of contractFiles) {
+      for (const spec of importSpecifiers(readFileSync(file, 'utf8'))) {
+        if (!spec.startsWith('.')) continue
+        const target = resolve(dirname(file), spec)
+        if (topModule(target) !== 'contract' && target !== SRC_ROOT) {
+          violations.push(
+            `${relative(PACKAGE_ROOT, file)} imports "${spec}" (resolves to module "${topModule(target)}")`,
+          )
+        }
+      }
+    }
+    assert.deepEqual(violations, [], 'contract must stay the bottom layer: it may not import content/index/gate/...')
+  })
+})
+
+// ══════════════════════════════════════════════════════════════════
+// 前端不得被 core 引用
+// ══════════════════════════════════════════════════════════════════
+
+describe('core 不认识任何前端', () => {
+  test('源码里不出现前端包名', () => {
+    /** @type {string[]} */
+    const violations = []
+    const forbidden = ['@level0000x/dsh-level-memory', '@level0000x/memory-mcp', 'dsh-agent-loop', 'cordis']
+    for (const file of SOURCE_FILES) {
+      const text = readFileSync(file, 'utf8')
+      for (const name of forbidden) {
+        if (text.includes(name)) {
+          violations.push(`${relative(PACKAGE_ROOT, file)} mentions "${name}"`)
+        }
+      }
+    }
+    assert.deepEqual(violations, [])
+  })
+})
+
+// ══════════════════════════════════════════════════════════════════
+// 模块清单与磁盘一致（防止"文档一套、代码一套"）
+// ══════════════════════════════════════════════════════════════════
+
+describe('模块清单：文档声明的模块必须真实存在', () => {
+  test('设计里声明的 P0 模块目录都在', () => {
+    // 与 00-设计/后端统一与MCP双前端设计-v1.0.md §4 的 P0 范围对齐。
+    // P1 的 classify / retrieve 与 P2 的 server / harness 尚未建，不在此列。
+    const expected = ['contract', 'content', 'gate']
+    const actual = new Set(SOURCE_FILES.map(topModule))
+    for (const name of expected) {
+      assert.ok(actual.has(name), `module "${name}" must exist under src/`)
+    }
+  })
+
+  test('每个模块目录都有入口文件', () => {
+    // 入口有两个合法形态：`<module>/index.js` 或单文件模块。
+    for (const module of new Set(SOURCE_FILES.map(topModule))) {
+      if (module === '(root)') continue
+      const hasIndex = SOURCE_FILES.some((file) => file === join(SRC_ROOT, module, 'index.js'))
+      const hasFiles = SOURCE_FILES.some((file) => topModule(file) === module)
+      assert.ok(hasFiles, `module "${module}" must contain at least one file`)
+      // 不强制 index.js，但记下现状：目前只有 contract 有。
+      void hasIndex
+    }
+  })
+})

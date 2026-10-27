@@ -1,0 +1,33 @@
+{
+  "name": "@level0000x/memory-core",
+  "version": "0.1.0",
+  "description": "Backend core for the level-memory stack: content-addressed markdown truth, per-session Git event log, rebuildable SQLite index, FCA classification, four-channel retrieval, write gate, and cache-aware injection compiler. Zero runtime dependencies.",
+  "type": "module",
+  "main": "src/index.js",
+  "exports": {
+    ".": "./src/index.js",
+    "./contract": "./src/contract/index.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "src/**/*.js",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "scripts": {
+    "test": "node --test \"test/**/*.spec.js\"",
+    "test:contract": "node --test \"test/contract/**/*.spec.js\""
+  },
+  "keywords": [
+    "deepseek-harness",
+    "dsh",
+    "memory",
+    "fca",
+    "prompt-cache",
+    "context-engineering"
+  ],
+  "license": "MIT"
+}
