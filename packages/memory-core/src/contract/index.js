@@ -53,3 +53,11 @@ export {
 } from './invariant.js'
 
 export { byteLength, describeWindow, sliceUtf8, truncateUtf8 } from './bytes.js'
+
+export {
+  SCOPE_ALIAS_PREFIX,
+  createScopeKeyAliaser,
+  isScopeKeyAlias,
+  sameScopeAlias,
+  scopeKeyAlias,
+} from './scope-key.js'

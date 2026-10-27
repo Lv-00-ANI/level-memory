@@ -931,11 +931,77 @@ P3 之后用户追加了一轮结构性改动，独立成篇：
 | P1-3 | 并发写校验（`VERSION_CONFLICT`） | ✅ **已实施**（见 §15.8） |
 | P1-4 | `memory_get` 体积上限（4KB + `truncated` + `offset`） | ✅ **已实施**（见 §15.9） |
 | P1-5 | `rTakeover` 两个缺陷 | ✅ **已实施**（见 §15.10） |
-| P1-6 | `scope_key` HMAC 别名 | 待实施 |
+| P1-6 | `scope_key` HMAC 别名 | ✅ **已实施**（见 §15.11；顺带修了查询侧不规范化的静默缺陷） |
 | P1-7 | `interpolate: false` 封口测试 | 待实施 |
 | P2 | 见 `U-P2-01` ~ `U-P2-10` | 待实施 |
 
 逐项明细与触发条件见 [docs/未完成清单.md](../docs/未完成清单.md)。
+
+### 15.11 P1-6 实施登记：作用域键的不可逆别名（附带修掉一个更严重的缺陷）
+
+#### 先说那个更严重的：查询侧没规范化 scope_key
+
+`normalizeWriteRequest` → `normalizeScopeKey` 会把 `C:\Work\Project` 变成
+`c:/work/project`（统一斜杠、小写、去末尾斜杠）；而 `recall()` 原来**原样透传**。
+
+后果：同一份工作区，写进去是一个键、查出来是另一个键——
+**记忆静默不可见，两边都不报错**。
+
+触发条件很具体：Windows 上 `session.header.cwd` 是 `C:\Users\alice\proj`，
+写路径规范化、查询不规范化 → 查不到。这是本项目最怕的失效形态：
+不崩、不报警、只是查不到。
+
+修法是在**唯一入口**规范化（`recall()` 里映射一次），而不是在四个 SQL
+参数构造点各修一次。回归测试 `test/contract/scope-normalization.spec.js`。
+
+#### 别名本身
+
+`workspace` 的 `scope_key` 是工作区绝对路径，会落进 sqlite 的
+`memory.scope_key` 列与 markdown frontmatter（存储真相）。导出记忆库、
+分享 `$DSH_HOME`、贴一段 frontmatter 都会泄露用户目录结构。
+
+```
+alias = 'sc_' + HMAC-SHA256(key, 'dsh-scope-v1\0' + normalizedKey)[0..32]
+key   = <home>/.scope-key（32 字节随机，0600，**不随记忆库导出**）
+```
+
+**为什么 HMAC 而不是裸哈希**：路径取值空间小（用户名、常见目录名都能猜），
+裸 SHA-256 可被字典反查。HMAC 需要 key，而 key 不导出。
+
+五条设计细节：
+
+| 细节 | 为什么 |
+|---|---|
+| 只作用于 `workspace` | `session` 键是会话 id，不含路径，别名化只会让排障更难 |
+| 幂等 | 已经是别名的值不再哈希，否则同一工作区会分叉成两个作用域 |
+| 建立在规范化**之后** | 否则同一路径的不同写法得到不同别名 |
+| 空键原样返回 | `global` 作用域没有键 |
+| `sameScopeAlias` 用 `timingSafeEqual` | 这类比较将来可能涉及密钥校验，现在养成习惯更便宜 |
+
+#### 密钥丢了会怎样（必须诚实）
+
+记忆**不会消失**（行还在、正文还在），但用新路径**查不到**它们——
+表现为"搜索不到"，不是"数据损坏"。
+
+所以**不静默重建**：只有库里还没有任何记忆时才自动生成；否则生成新密钥并把
+这件事记进 `memory_stats.scopeKey`：
+
+```js
+{ mode: 'alias', state: 'degraded', generated: true,
+  existingMemories: 3,
+  reason: '... workspace-scoped recall can no longer find them ...' }
+```
+
+#### 开关
+
+`scopeKeyAlias: false` 退回明文（排障/迁移用），`memory_stats` 如实报
+`{ mode: 'plain', state: 'ok' }` —— 是用户的选择，不是降级。
+
+#### 最关键的一条测试
+
+「落盘真的不含明文路径」：把 `memories/` 与 sqlite 整个扫一遍（拉丁字节层面），
+断言 `alice` / `secret-client` 一个都不出现。前面所有测试都在测算法，
+这条在测**它真的生效了**。
 
 ### 15.10 P1-5 实施登记：rTakeover 的两个潜伏缺陷
 

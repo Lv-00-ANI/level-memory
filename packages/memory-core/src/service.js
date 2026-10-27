@@ -1,4 +1,4 @@
-/**
+﻿/**
  * 服务层 —— 唯一编排点。
  *
  * ## 为什么要有这一层
@@ -29,9 +29,13 @@
  * @module service
  */
 
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { randomBytes } from 'node:crypto'
 import { createHash } from 'node:crypto'
 
 import { ERR, EXTRACTION_CODES, GATE_CODES, MemoryError } from './contract/errors.js'
+import { normalizeScopeKey } from './contract/types.js'
+import { createScopeKeyAliaser } from './contract/scope-key.js'
 import { normalizeFacets, normalizeWriteRequest } from './contract/types.js'
 import { MemoryStore } from './content/store.js'
 import { evaluateWrite, gateAuditRecord } from './gate/write.js'
@@ -129,6 +133,21 @@ export class MemoryService {
 
     /** @type {boolean} 是否已打开。 */
     this.opened = false
+    /**
+     * 作用域别名器（P1-6）。`null` 表示未启用（配置为明文模式）。
+     *
+     * `undefined` = 还没初始化（惰性，因为要读/写密钥文件）。
+     * @type {{ alias: (scope: string, normalizedKey: string) => string } | null | undefined}
+     */
+    this.scopeAliaser = options.scopeKeyAlias === false ? null : undefined
+    /**
+     * 作用域密钥的状态（进 `memory_stats`）。
+     *
+     * **必须如实报告**：如果密钥是新生成的而库里已有记忆，那些记忆用
+     * 新路径就查不到了 —— 用户必须能看见这件事，而不是只看到"搜不到"。
+     * @type {Record<string, unknown> | undefined}
+     */
+    this.scopeKeyState = undefined
     /** @type {string[]} 降级说明（索引/日志不可用时会积累）。 */
     this.degradations = []
     /** @type {{ action: string, code: string }[]} 闸门四态计数。 */
@@ -318,6 +337,9 @@ export class MemoryService {
       scope: request.scope ?? 'session',
       scope_key: request.scope_key ?? context.session ?? '',
     })
+    // 作用域键别名化（P1-6）：必须在规范化**之后** —— 别名要建立在规范化结果上，
+    // 否则同一路径的不同写法会得到不同别名，记忆就分裂成多个作用域了。
+    normalized.scope_key = this.#aliasScopeKey(normalized.scope, normalized.scope_key)
 
     // ── ② 判重（供闸门决定 MERGE）与观察期查询 ──
     const contentHash = hashContent(normalized)
@@ -469,6 +491,24 @@ export class MemoryService {
     const started = Date.now()
     const k = Math.max(1, Math.min(50, request.k ?? 8))
     const includeSensitive = request.includeSensitive === true
+    /**
+     * **查询侧的 scope_key 也必须规范化。**
+     *
+     * 写路径经过 `normalizeWriteRequest` → `normalizeScopeKey`，会把
+     * `C:\\Work\\Project` 变成 `c:/work/project`；而这里原来是原样透传。
+     * 于是同一份工作区在 Windows 上写进去是一个键、查出来是另一个键——
+     * **记忆静默不可见**，而两边都没有报错。
+     *
+     * 这是本项目最怕的失效形态：不崩、不报警、只是查不到。
+     * 修法是在唯一入口处规范化，而不是在四个 SQL 参数构造点各修一次。
+     */
+    const scopes =
+      request.scopes === undefined
+        ? undefined
+        : request.scopes.map((entry) => ({
+            scope: entry.scope,
+            scope_key: this.#aliasScopeKey(entry.scope, normalizeScopeKey(entry.scope, entry.scope_key)),
+          }))
 
     /** @type {Map<string, { memory_id: string, ranks: Record<string, number> }>} */
     const hits = new Map()
@@ -486,7 +526,7 @@ export class MemoryService {
     if (typeof request.query === 'string' && request.query.trim().length > 0) {
       const lexical = this.index.searchLexical(request.query, {
         limit: k * 4,
-        ...(request.scopes === undefined ? {} : { scopes: request.scopes }),
+        ...(scopes === undefined ? {} : { scopes }),
         includeSensitive,
       })
       if (lexical.length > 0) channels.push('lexical')
@@ -501,7 +541,7 @@ export class MemoryService {
     if (conceptIds.length > 0) {
       const fca = this.index.searchConcepts(conceptIds, {
         limit: k * 4,
-        ...(request.scopes === undefined ? {} : { scopes: request.scopes }),
+        ...(scopes === undefined ? {} : { scopes }),
         includeSensitive,
       })
       if (fca.length > 0) channels.push('fca')
@@ -532,7 +572,7 @@ export class MemoryService {
     //
     // 想自己验证：`recall({ vectorEnabled: true })`。
     if (request.vectorEnabled === true && typeof request.query === 'string' && request.query.trim().length > 0) {
-      const documents = this.#vectorCandidates(request.scopes, includeSensitive)
+      const documents = this.#vectorCandidates(scopes, includeSensitive)
       if (documents.length > 0) {
         const ranked = this.#embedder().rank(request.query, documents)
         if (ranked.length > 0) channels.push('vector')
@@ -580,6 +620,108 @@ export class MemoryService {
    * @returns {string[]}
    * @private
    */
+  /**
+   * 把作用域键换成不可逆别名（P1-6）。
+   *
+   * `workspace` 的 scope_key 是工作区绝对路径，会落进 sqlite 与 markdown
+   * frontmatter —— 导出记忆库就等于泄露用户的目录结构。别名化把这个
+   * 泄露面关掉，同时保持"同一路径恒得同一别名"（否则记忆会分裂作用域）。
+   *
+   * @param {string} scope
+   * @param {string} normalizedKey
+   * @returns {string}
+   * @private
+   */
+  #aliasScopeKey(scope, normalizedKey) {
+    const aliaser = this.#scopeAliaser()
+    if (aliaser === null) return normalizedKey
+    return aliaser.alias(scope, normalizedKey)
+  }
+
+  /**
+   * 惰性初始化作用域别名器（含密钥文件管理）。
+   *
+   * ## 密钥在哪
+   *
+   * `<home>/.scope-key`，32 字节随机数的十六进制，权限 `0600`。
+   *
+   * 它**不随记忆库导出**：导出的是 memories/ 与 docs/，密钥留在这台机器上。
+   * 所以导出的库对外人不可读，对持有密钥的本机可读。
+   *
+   * ## 密钥丢了会怎样（必须诚实）
+   *
+   * 记忆不会消失（行还在、正文还在），但用新路径**查不到**它们 ——
+   * 表现为"搜索不到"，而不是"数据损坏"。
+   *
+   * 所以这里**不静默重建**：只有在库里还没有任何记忆时才自动生成；
+   * 否则生成新密钥并把这件事记进 `scopeKeyState`，让 `memory_stats`
+   * 能如实说出来。
+   *
+   * @returns {{ alias: (scope: string, normalizedKey: string) => string } | null}
+   * @private
+   */
+  #scopeAliaser() {
+    if (this.scopeAliaser !== undefined) return this.scopeAliaser
+    try {
+      const keyPath = `${this.home}/.scope-key`
+      let hex = null
+      let generated = false
+      if (existsSync(keyPath)) {
+        hex = readFileSync(keyPath, 'utf8').trim()
+        if (!/^[0-9a-f]{64}$/.test(hex)) {
+          this.#degrade(
+            'scope-key',
+            new Error('the scope key file is malformed; scope keys fall back to plain paths'),
+          )
+          this.scopeAliaser = null
+          this.scopeKeyState = { mode: 'plain', reason: 'the scope key file is malformed' }
+          return null
+        }
+      } else {
+        hex = randomBytes(32).toString('hex')
+        generated = true
+        mkdirSync(this.home, { recursive: true })
+        writeFileSync(keyPath, hex, { encoding: 'utf8', mode: 0o600 })
+      }
+
+      const aliaser = createScopeKeyAliaser({ key: Buffer.from(hex, 'hex') })
+      this.scopeAliaser = aliaser
+
+      // 新生成密钥 + 库里已有记忆 = 那些记忆一律处于"孤儿"状态。
+      // 这正是必须让用户看见的事，而不是只表现为"搜不到"。
+      let existing = 0
+      try {
+        existing = this.store.scan().records.length
+      } catch {
+        existing = 0
+      }
+      this.scopeKeyState = {
+        mode: 'alias',
+        workspaceOnly: true,
+        generated,
+        existingMemories: existing,
+        ...(generated && existing > 0
+          ? {
+              state: 'degraded',
+              reason:
+                'the scope key was (re)generated while memories already exist; those memories stay readable by id but ' +
+                'workspace-scoped recall can no longer find them, because their scope keys were derived from a different key',
+            }
+          : { state: 'ok' }),
+      }
+      return aliaser
+    } catch (error) {
+      this.#degrade('scope-alias', error)
+      this.scopeAliaser = null
+      this.scopeKeyState = {
+        mode: 'plain',
+        state: 'degraded',
+        reason: 'the scope key could not be prepared; scope keys fall back to plain paths',
+      }
+      return null
+    }
+  }
+
   #resolveConcepts(request) {
     // 显式指定：直接用（调用方知道自己在找什么）。
     if (Array.isArray(request.conceptIds) && request.conceptIds.length > 0) {
@@ -1248,7 +1390,40 @@ export class MemoryService {
       extraction: this.lastExtraction ?? { code: EXTRACTION_CODES.NO_NEW_CONTENT },
       turnsSinceWrite: this.turnsSinceWrite,
       degradations: [...this.degradations],
+      /**
+       * 作用域键的别名化状态（P1-6）。
+       *
+       * **这个字段存在的理由与 `tokenEstimate` 一样：读数不许含糊。**
+       * 用户需要知道：工作区路径是明文落盘还是别名落盘；密钥是不是
+       * 新生成的（那意味着旧记忆查不到了），还是从一开始就在。
+       */
+      scopeKey: this.#scopeKeyDescription(),
     }
+  }
+
+  /**
+   * 描述作用域键的别名化状态 —— 会**触发**密钥的惰性初始化。
+   *
+   * 为什么故意在这里触发：`memory_stats` 是用户唯一能看见这件事的地方。
+   * 如果它只读缓存，那么"密钥是新生成的"要等到第一次写入才暴露 ——
+   * 而那时用户已经在困惑"为什么搜不到旧记忆"了。
+   *
+   * @returns {Record<string, unknown>}
+   * @private
+   */
+  #scopeKeyDescription() {
+    try {
+      this.#scopeAliaser()
+    } catch {
+      // 状态由 #scopeAliaser 自己写进 scopeKeyState。
+    }
+    if (this.scopeKeyState !== undefined) return this.scopeKeyState
+    // 别名器被**显式关掉**（配置 `scopeKeyAlias: false`）：这是用户的选择，
+    // 不是降级 —— 如实说"明文模式"，不要说"未知"。
+    if (this.scopeAliaser === null) {
+      return { mode: 'plain', state: 'ok', reason: 'aliasing disabled by configuration' }
+    }
+    return { mode: 'alias', state: 'unknown' }
   }
 
   /**

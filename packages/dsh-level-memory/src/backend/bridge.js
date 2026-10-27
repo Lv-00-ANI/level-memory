@@ -1,4 +1,4 @@
-/**
+﻿/**
  * 桥接层 —— 把 `memory-core` 适配成插件现有的接口形状。
  *
  * ## 为什么是"桥"而不是"替换"
@@ -138,6 +138,8 @@ export class CoreBackedService {
       home: options.home,
       ...(options.log === undefined ? {} : { log: options.log }),
       ...(options.now === undefined ? {} : { now: options.now }),
+      // 作用域键别名（P1-6）：false 时退回明文，供排障与迁移使用。
+      ...(options.scopeKeyAlias === undefined ? {} : { scopeKeyAlias: options.scopeKeyAlias }),
     })
     /** @type {unknown} 最近一次闸门判定（与插件同名字段）。 */
     this.lastGate = null

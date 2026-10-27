@@ -66,6 +66,11 @@ export {
   describeWindow,
   sliceUtf8,
   truncateUtf8,
+  SCOPE_ALIAS_PREFIX,
+  createScopeKeyAliaser,
+  isScopeKeyAlias,
+  sameScopeAlias,
+  scopeKeyAlias,
 } from './contract/index.js'
 
 // ── 内容层 ──
