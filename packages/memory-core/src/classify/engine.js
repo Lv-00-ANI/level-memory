@@ -312,6 +312,75 @@ export class ClassificationEngine {
   }
 
   /**
+   * 用**向量相似度**给概念出候选 —— 补 FCA 的结构性缺陷。
+   *
+   * ## 为什么需要它
+   *
+   * `matchText()` 的路线是"自由文本 → 命中的词表原子 → 概念"。
+   * 它有一个硬限制：**查询里必须出现词表里的词**。
+   *
+   * 实测反例：问"装依赖要用哪个包管理器"时，题面里既没有 `pnpm`、
+   * 也没有 `build`，`matchText()` 返回空，fca 通道整个不启用。
+   * 别名表（`DEFAULT_ALIASES`）能补一部分，但它是**人工维护的受控映射**，
+   * 永远覆盖不全——每加一个说法就要改一次代码。
+   *
+   * 这个方法换一个角度：不问"查询里有没有词表词"，而问
+   * "**查询和哪个概念的描述听起来最像**"。概念的内涵是几个原子
+   * （`domain:build`、`tool:pnpm`），把它们拼成一段文本，用
+   * 特征哈希算与查询的相似度——语义仍然没有，但**词形**层面的相近
+   * 能被捕捉到（"包管理器"与 `tool:pnpm` 里的 `pnpm` 共享 bigram 的机会
+   * 比整句匹配大得多）。
+   *
+   * ## 它在架构里的位置
+   *
+   * 向量**不参与排序**，只影响"看哪些概念"。噪声被概念粒度过滤：
+   * 一个错误的候选概念，只有当它的外延里真有东西时才会带来噪声，
+   * 而且它在概念匹配里的名次靠后，展开的后代也有限。
+   *
+   * 这比"向量直接进 RRF"安全得多——实测后者会把 top1 从 91.7% 拉到 87.5%。
+   *
+   * @param {string} text 查询文本。
+   * @param {import('../retrieve/vector.js').HashEmbedder} embedder
+   * @param {object} [options]
+   * @param {number} [options.limit] 最多返回几个概念。
+   * @param {number} [options.floor] 余弦死区。
+   * @returns {{ conceptId: string, similarity: number, intent: string[] }[]}
+   */
+  matchByVector(text, embedder, options = {}) {
+    const query = String(text ?? '').trim()
+    if (query.length === 0) return []
+    if (this.concepts.size === 0) return []
+
+    const limit = options.limit ?? 3
+    const floor = options.floor ?? embedder.floor
+
+    // 概念的内涵 → 用于比较的文本。
+    //
+    // 为什么把原子拆成"值和命名空间两部分"再拼：`tool:pnpm` 直接拼进文本时，
+    // bigram 切分会得到 `to`、`oo`、`ol`、`l:` 这类无意义的碎片，把信号稀释。
+    // 用空格分隔并把值放在前面（`pnpm tool`），让值主导匹配。
+    const documents = [...this.concepts.values()].map((concept) => ({
+      memory_id: concept.id,
+      text: concept.intent.map((atom) => {
+        const separator = atom.indexOf(':')
+        return separator > 0 ? `${atom.slice(separator + 1)} ${atom.slice(0, separator)}` : atom
+      }).join(' '),
+      intent: concept.intent,
+    }))
+
+    const ranked = embedder.rank(query, documents)
+    return ranked
+      .filter((entry) => entry.cosine > floor)
+      .slice(0, limit)
+      .map((entry) => ({
+        conceptId: entry.memory_id,
+        similarity: entry.cosine,
+        intent: documents.find((document) => document.memory_id === entry.memory_id)?.intent ?? [],
+      }))
+  }
+
+
+  /**
    * 给概念起名（人读用，不参与身份）。
    *
    * @param {string} id

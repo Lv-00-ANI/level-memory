@@ -39,11 +39,12 @@ import { compileInjectionPlan } from './inject/compiler.js'
 import { ClassificationEngine } from './classify/engine.js'
 import { MemoryIndex, candidateIdFor } from './index/sqlite.js'
 import { SessionLogManager } from './log/git-log.js'
+import { HashEmbedder } from './retrieve/vector.js'
 
 /**
  * 检索策略版本。改了路由/融合规则就升版本，便于对比不同算法的读数。
  */
-export const STRATEGY_VERSION = '1.1.0'
+export const STRATEGY_VERSION = '1.2.0'
 
 /**
  * 通道权重 —— 融合时各通道的分量。
@@ -122,12 +123,33 @@ export class MemoryService {
     /**
      * 分类引擎（惰性构建）。
      *
-     * undefined = 还没建；
-ull = 构建失败（已降级）。
-     * 写入新记忆后要置回 undefined，否则新加的 facets 不会进格。
+     * `undefined` = 还没建；`null` = 构建失败（已降级）。
+     * 写入新记忆后要置回 `undefined`，否则新加的 facets 不会进格。
      * @type {ClassificationEngine | null | undefined}
      */
     this.classifier = undefined
+    /**
+     * 特征哈希的维度。
+     *
+     * 256 是折中：再小碰撞变多、噪声变大；再大收益递减（稀疏向量本身
+     * 已经足够区分短文本）。
+     * @type {number}
+     */
+    this.vectorDim = 256
+    /**
+     * 概念路由的余弦死区。
+     *
+     * 比文档相似度的死区（0.25）高：概念的内涵只有几个原子，
+     * 与查询的余弦天然偏高，用同样的死区会让几乎每个概念都被选中。
+     * 这个值由 eval/ 实测确定（见设计文档）。
+     * @type {number}
+     */
+    this.conceptRouterFloor = 0.5
+    /**
+     * 特征哈希 embedder（惰性构建）。
+     * @type {HashEmbedder | undefined}
+     */
+    this.embedder = undefined
   }
 
   /**
@@ -355,6 +377,39 @@ ull = 构建失败（已降级）。
       for (const hit of fca) record(hit.memory_id, 'fca', hit.rank)
     }
 
+    // ── vector 通道（**默认关闭**，见下方实测证据）──
+    //
+    // 特征哈希的余弦相似度。它**不是**语义模型（见 `retrieve/vector.js`），
+    // 提供的是与 lexical / fca 都不同的第三个口径：词元分布的相似程度。
+    //
+    // ## 为什么默认关闭
+    //
+    // 在 `eval/recall-zh-24-v0` 上实测：
+    //
+    // | 配置 | top1 |
+    // |---|---|
+    // | 关闭 vector（默认） | **91.7%（22/24）** |
+    // | 开启 vector（死区 0.25） | 87.5%（21/24） |
+    //
+    // 开启后通道命中 11 题，但 top1 **下降 4.2 个百分点**——它引入的噪声
+    // 多于信号。根本原因在标定数据里写得很清楚：正确文档的余弦中位数
+    // （0.229）只比无关文档的 p99（0.215）高 0.014，两条分布几乎重叠。
+    //
+    // 所以这个通道**实现保留、默认不启用**：
+    // - 保留是因为它给将来的真向量留好了接口（换掉 `#embedder()` 即可）；
+    // - 不启用是因为一个会让读数变差的通道没有资格默认打开。
+    //
+    // 想自己验证：`recall({ vectorEnabled: true })`。
+    if (request.vectorEnabled === true && typeof request.query === 'string' && request.query.trim().length > 0) {
+      const documents = this.#vectorCandidates(request.scopes, includeSensitive)
+      if (documents.length > 0) {
+        const ranked = this.#embedder().rank(request.query, documents)
+        if (ranked.length > 0) channels.push('vector')
+        // 只把前 k*4 喂进融合：特征哈希的长尾噪声大。
+        for (const hit of ranked.slice(0, k * 4)) record(hit.memory_id, 'vector', hit.rank)
+      }
+    }
+
     // 融合：RRF 口径（名次可比，分数不可比）。
     const candidates = [...hits.values()]
       .map((hit) => {
@@ -403,18 +458,84 @@ ull = 构建失败（已降级）。
     const classifier = this.#classifier()
     if (classifier === null) return []
 
-    // 自动路由：取最匹配的若干个概念，并展开各自的后代。
+    // ── 概念来源两条腿 ──
     //
-    // 为什么展开后代：`domain:build` 与 `domain:build, tool:pnpm` 是父子关系，
-    // 查"构建相关"时更具体的那些概念也该被算进来。取前 3 个匹配是为了
-    // 避免一次查询把大半个格都算进外延（那会让 fca 通道失去区分度）。
-    const matches = classifier.matchText(request.query).slice(0, 3)
+    // 1. **词表路由**（`matchText`）：查询里出现词表原子 → 概念。精确，但
+    //    查询词不在词表里就完全失效（这是 FCA 的结构性缺陷）。
+    // 2. **向量路由**（`matchByVector`）：把查询与每个概念的内涵描述比相似度。
+    //    不要求出现词表原词，能补上第 1 条的缺口。
+    //
+    // 两者**并集**：词表命中优先（精确），向量补充（宽松）。
+    // `conceptRouting` 可关掉第 2 条，供评测做"有没有它"的对照。
+    //
+    // 为什么不展开向量的后代：向量已经是宽松匹配了，再展开后代会让
+    // 外延过大、fca 通道失去区分度。词表命中的概念才展开后代
+    // （那是精确的"这一类"语义）。
+    const wordMatches = classifier.matchText(request.query)
+
     /** @type {Set<string>} */
     const expanded = new Set()
-    for (const match of matches) {
+    for (const match of wordMatches.slice(0, 3)) {
       for (const id of classifier.subtree(match.conceptId)) expanded.add(id)
     }
+
+    if (request.conceptRouting !== 'lexical-only') {
+      const vectorMatches = classifier.matchByVector(request.query, this.#embedder(), {
+        limit: 3,
+        // 概念的描述很短（几个原子），与查询的余弦天然偏高；
+        // 用一个**比文档相似度更高**的死区，避免几乎每个概念都被选上。
+        floor: this.conceptRouterFloor,
+      })
+      for (const match of vectorMatches) expanded.add(match.conceptId)
+    }
+
     return [...expanded].sort()
+  }
+
+  /**
+   * 取（并缓存）特征哈希 embedder。
+   *
+   * @returns {HashEmbedder}
+   */
+  #embedder() {
+    if (this.embedder === undefined) this.embedder = new HashEmbedder({ dim: this.vectorDim })
+    return this.embedder
+  }
+
+  /**
+   * 取出向量通道的候选文档。
+   *
+   * 为什么不复用索引里的行：特征哈希需要**正文**，而索引只存 token 计数与
+   * 派生字段。正文必须回 markdown 读——这也符合 K1（正文在文件里）。
+   *
+   * 规模提示：候选集是"作用域内全部 active 记忆"。万级以上时这里会变慢，
+   * 那时应当把向量持久化进索引。当前规模（数千条以内）够用。
+   *
+   * @param {{ scope: string, scope_key: string }[] | undefined} scopes
+   * @param {boolean} includeSensitive
+   * @returns {{ memory_id: string, text: string }[]}
+   */
+  #vectorCandidates(scopes, includeSensitive) {
+    /** @type {{ memory_id: string, text: string }[]} */
+    const documents = []
+    try {
+      for (const record of this.store.scan().records) {
+        if (String(record.status ?? 'active') !== 'active') continue
+        if (includeSensitive !== true && record.sensitive === true) continue
+        if (scopes !== undefined && scopes.length > 0) {
+          const scope = String(record.scope ?? 'session')
+          const key = String(record.scope_key ?? '')
+          if (!scopes.some((entry) => entry.scope === scope && entry.scope_key === key)) continue
+        }
+        const text = String(record.body ?? '')
+        if (text.length === 0) continue
+        documents.push({ memory_id: String(record.memory_id), text })
+      }
+    } catch (error) {
+      // 读不出来只是少一个通道，不影响其他通道。
+      this.#degrade('vector-candidates', error)
+    }
+    return documents
   }
 
   /**

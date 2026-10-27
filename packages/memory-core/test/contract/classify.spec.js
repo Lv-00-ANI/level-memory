@@ -54,9 +54,22 @@ describe('原子：受控词表', () => {
   test('非法字符被拒', () => {
     // 注意 `Domain:build` 归一化后会变成 `domain:build`（小写化），
     // 所以它**不**是非法输入——归一化在解析之前发生。
-    // 真正的非法是归一化之后仍不合语法的，比如中文或以数字开头的命名空间。
+    // 真正的非法是归一化之后仍不合语法的。
     assert.throws(() => parseAtom('1domain:build'), /invalid facet namespace/)
-    assert.throws(() => parseAtom('domain:构建'), /invalid facet value/)
+    // normalizeAtom 会把空白折叠成连字符，所以 `domain:two words` 其实合法。
+    // 真正会被拒的是含冒号（atom 的分隔符）或以连字符开头的值。
+    assert.throws(() => parseAtom('domain:a:b'), /invalid facet value/)
+    assert.throws(() => parseAtom('domain: build'), /invalid facet value/)
+  })
+
+  test('中文值受支持（跨语言别名的前提）', () => {
+    // 早期 VALUE_RE 只允许 ASCII，中文属性值不可用。
+    // 放开后同一件事可以有中文标签，特征哈希才有可能在中文查询与
+    // 中文标签之间看到共享的 bigram（英文标识符与中文句子词元零重合）。
+    const parsed = parseAtom('domain:构建')
+    assert.equal(parsed.namespace, 'domain')
+    assert.equal(parsed.value, '构建')
+    assert.equal(parsed.atom, 'domain:构建')
   })
 
   test('归一化：trim + 小写 + 空白转连字符', () => {

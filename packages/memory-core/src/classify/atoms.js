@@ -37,8 +37,76 @@ export const DEFAULT_NAMESPACES = Object.freeze([
 
 /** 命名空间语法：小写字母开头，允许数字与连字符。 */
 const NAMESPACE_RE = /^[a-z][a-z0-9-]*$/
-/** 值语法：小写字母或数字开头，允许点/下划线/连字符。 */
-const VALUE_RE = /^[a-z0-9][a-z0-9._-]*$/
+/**
+ * 概念内涵 → 用于向量比较的文本。
+ *
+ * ## 为什么需要这个函数
+ *
+ * 向量路由（`ClassificationEngine.matchByVector`）拿查询去和每个概念的
+ * 内涵比相似度。直拼 `domain:build tool:pnpm` 有两个问题：
+ *
+ * 1. bigram 切分会得到 `do`、`om`、`ai`、`n:` 这类碎片，稀释信号；
+ * 2. **跨语言零重合**——中文查询与英文属性值的余弦恒为 0（实测）。
+ *
+ * 所以这里做两件事：
+ * - 把值与命名空间分开（值在前），让值主导匹配；
+ * - **展开中文别名**：`tool:pnpm` 的描述里补上"包管理器 安装依赖"等中文说法，
+ *   让中文查询能在词元层面撞上。
+ *
+ * 第 2 条正是"让向量辅助 FCA"能工作的关键：向量只认词元重合，
+ * 所以必须先把中文说法放进概念的描述里。
+ *
+ * @param {readonly string[]} intent 概念内涵（原子列表）。
+ * @param {Readonly<Record<string, readonly string[]>>} [aliases]
+ * @returns {string}
+ */
+export function intentToText(intent, aliases = DEFAULT_ALIASES) {
+  // 反向索引：值 → 提到它的中文说法。
+  /** @type {Map<string, string[]>} */
+  const reverse = new Map()
+  for (const [phrase, targets] of Object.entries(aliases)) {
+    for (const target of targets) {
+      const bucket = reverse.get(target)
+      if (bucket === undefined) reverse.set(target, [phrase])
+      else bucket.push(phrase)
+    }
+  }
+
+  /** @type {string[]} */
+  const parts = []
+  for (const atom of intent) {
+    const separator = atom.indexOf(':')
+    const namespace = separator > 0 ? atom.slice(0, separator) : ''
+    const value = separator > 0 ? atom.slice(separator + 1) : atom
+    // 值在前、命名空间在后：让值的词元更早出现。
+    parts.push(namespace.length > 0 ? `${value} ${namespace}` : value)
+    // 补上中文说法（有的话）。
+    const phrases = reverse.get(value)
+    if (phrases !== undefined && phrases.length > 0) parts.push(phrases.join(' '))
+  }
+  return parts.join(' ')
+}
+
+/**
+ * 值语法：任何文字（含中文）+ 数字 + 点/下划线/连字符。
+ *
+ * ## 为什么要放开到 Unicode
+ *
+ * 早期只允许 `[a-z0-9._-]`，于是 `domain:构建` 被拒——**中文属性值不可用**。
+ * 而实测发现了一件更根本的事：查询是中文句子时，与英文属性值
+ * （`domain:build`）的**词元零重合**，特征哈希的余弦恒为 0，
+ * 向量路由完全失效。
+ *
+ * 支持中文值之后，同一件事可以有中文标签（`domain:构建`），
+ * 向量就能在中文查询与中文标签之间看到共享的 bigram
+ * （实测：`"构建相关的约定"` vs `"构建 领域"` 余弦 0.289，
+ * 而 vs `"build domain"` 是 0.000）。
+ *
+ * 允许的字符：字母（任何文字）、数字、点、下划线、连字符。
+ * 刻意**不允许**空格、冒号、逗号——那些是 atom 语法的分隔符，
+ * 放进去会让 `domain:a b` 这类值在序列化时产生歧义。
+ */
+const VALUE_RE = /^[\p{L}\p{N}][\p{L}\p{N}._-]*$/u
 
 /**
  * 别名表 —— 把口语词映射到原子值。
@@ -180,7 +248,11 @@ export function parseAtom(raw, namespaces = DEFAULT_NAMESPACES) {
     throw new TypeError(`invalid facet namespace ${JSON.stringify(namespace)}: lowercase a-z, 0-9, -`)
   }
   if (!VALUE_RE.test(value)) {
-    throw new TypeError(`invalid facet value ${JSON.stringify(value)}: lowercase a-z, 0-9, . _ -`)
+    // 值允许任何文字（含中文），但不允许空白/冒号/逗号等分隔符。
+    throw new TypeError(
+      `invalid facet value ${JSON.stringify(value)}: must start with a letter or digit and contain only letters, digits, ".", "_" or "-" ` +
+        '(no spaces, colons or commas)',
+    )
   }
   if (atom.length > MAX_ATOM_LENGTH) {
     throw new TypeError(`facet atom too long (${atom.length} > ${MAX_ATOM_LENGTH})`)
