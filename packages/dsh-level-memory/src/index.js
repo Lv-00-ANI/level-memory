@@ -1,4 +1,4 @@
-﻿/**
+/**
  * 插件入口 —— 把记忆门面绑定到 DSH 的真实扩展点。
  *
  * ## 这一层的职责：只做绑定，不做决策
@@ -265,6 +265,29 @@ export function apply(ctx, config) {
       facade.tokenizer = tokenizer
     }
     facade.start()
+
+    // ── 双轨：按需挂载统一后端 ──
+    //
+    // `memory.core = 'next'` 时才做，且**不阻塞**插件启动：
+    // 动态解析 core 需要 await，而 apply() 必须是同步可返回的
+    // （Loader 不等一个插件 apply 完成才继续装配）。
+    //
+    // 失败时保留 legacy 并记一条降级 —— 用户能接受"用的是旧后端"，
+    // 不能接受"记忆功能整个消失且不提示"（实测报告缺陷 42/44 的教训）。
+    if (facade.backendPreference === 'next') {
+      void import('./backend/bridge.js')
+        .then((bridge) => facade.attachCoreBackend(bridge))
+        .then((result) => {
+          if (result.ok && result.backend === 'next') {
+            log('info', 'dsh-level-memory switched to the unified backend (memory-core)')
+          } else if (result.reason !== undefined) {
+            log('warn', `dsh-level-memory kept the legacy backend: ${result.reason}`)
+          }
+        })
+        .catch((error) => {
+          log('warn', 'dsh-level-memory could not attach the unified backend; keeping legacy', error)
+        })
+    }
   } catch (error) {
     // 门面起不来：不注册任何东西，但也不抛出——宿主继续运行。
     reportStartupFailure(facade?.dataDir ?? defaultDataDir(), 'facade-start', error, log)

@@ -1,4 +1,4 @@
-/**
+﻿/**
  * 记忆服务门面 —— 把 config / backend / 观测 / 审计串成一个可用的对象。
  *
  * 本文件**不接触任何 `@deepseek-ai/*` 运行时包**，只是一层组合。真正的宿主
@@ -73,6 +73,38 @@ export class MemoryFacade {
     this.store = null
     /** @type {MemoryService | null} */
     this.memory = null
+    /**
+     * 后端偏好（配置里的 `memory.core`）。
+     *
+     * **这是派生值，不是缓存值**：每次读都从当前配置算。
+     *
+     * 早期的写法是在 `start()` 里快照一次，结果用户热改配置后（1 秒生效）
+     * 这个字段仍是旧值，"改了开关不起作用"且没有任何提示——静默失效最难查。
+     * 现在用 getter，热重载后立刻反映真实偏好。
+     * @type {'legacy' | 'next'}
+     */
+    Object.defineProperty(this, 'backendPreference', {
+      enumerable: true,
+      get: () => {
+        try {
+          const memoryConfig = /** @type {Record<string, unknown>} */ (this.config.load().memory ?? {})
+          return memoryConfig.core === 'next' ? 'next' : 'legacy'
+        } catch {
+          // 配置读不出来时按默认走，不让一个诊断字段把启动搞崩。
+          return 'legacy'
+        }
+      },
+    })
+    /**
+     * 实际在用的后端。`'legacy'` | `'next'` | `'none'`（都没起来）。
+     * @type {'legacy' | 'next' | 'none'}
+     */
+    this.backend = 'none'
+    /**
+     * core 后端实例（`CoreBackedService`），未启用时是 `null`。
+     * @type {any}
+     */
+    this.core = null
     /** @type {Auditor | null} */
     this.auditor = null
     /** @type {Z2Observer} */
@@ -478,6 +510,65 @@ export class MemoryFacade {
    * 启动：读配置、开库、建审计。
    * @returns {void}
    */
+  /**
+   * 挂载统一后端（`memory.core = 'next'` 时由 index.js 在 start 之后调用）。
+   *
+   * ## 为什么是"之后"而不是"在 start 里"
+   *
+   * `start()` 是同步的，而 core 的动态解析是 `await import(...)`。
+   * 把 start 改成异步会影响所有现有调用点（含 549 项测试），
+   * 那正是"为了新功能改动稳定接口"的典型代价。所以拆成两步：
+   * start 先按 legacy 起（保证插件立即可用），随后异步尝试挂 core，
+   * 成功就切换、失败就保留 legacy 并记一条降级。
+   *
+   * ## 失败时绝不回滚成"没有后端"
+   *
+   * 即使 core 起来了、随后出错，也保留 legacy —— 理由是实测报告的教训：
+   * 用户能接受"用的是旧后端"，不能接受"记忆功能整个消失且不提示"。
+   *
+   * @param {{ resolveCoreModule: () => Promise<any> }} loader 解析器（测试可注入）。
+   * @returns {Promise<{ ok: boolean, backend: string, reason?: string }>}
+   */
+  async attachCoreBackend(loader) {
+    // `backendPreference` 是派生值（见构造函数里的 getter），所以这里直接读
+    // 就能拿到热重载后的最新偏好，不需要再手动同步。
+    if (this.backendPreference !== 'next') {
+      return { ok: true, backend: this.backend, reason: 'memory.core is legacy; core backend not requested' }
+    }
+
+    try {
+      const resolved = await loader.resolveCoreModule()
+      if (resolved === null || resolved === undefined || 'error' in resolved) {
+        const reason = resolved?.error ?? 'unknown resolution failure'
+        this.startupWarnings.push({
+          name: 'backend:core',
+          state: 'unavailable',
+          reason: `memory.core is "next" but memory-core cannot be resolved: ${reason}`,
+        })
+        return { ok: false, backend: this.backend, reason }
+      }
+
+      const { CoreBackedService } = await import('../backend/bridge.js')
+      const service = new CoreBackedService({
+        home: this.dataDir,
+        CoreModule: resolved.module,
+        log: this.log,
+      })
+      service.open()
+      this.core = service
+      this.backend = 'next'
+      return { ok: true, backend: 'next' }
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error)
+      this.startupWarnings.push({
+        name: 'backend:core',
+        state: 'degraded',
+        reason: `memory.core is "next" but the core backend failed to start; keeping the legacy backend: ${reason}`,
+      })
+      return { ok: false, backend: this.backend, reason }
+    }
+  }
+
   start() {
     const config = this.config.load()
     this.config.watch()
@@ -485,11 +576,24 @@ export class MemoryFacade {
     const dbDir = typeof storage.dir === 'string' && storage.dir.length > 0 ? storage.dir : this.dataDir
     const dbPath = join(dbDir, 'memory.db')
 
+    // ── 后端选择（双轨开关）──
+    //
+    // 统一设计 §12：P0 完成后先双轨一段时间。legacy 路径原样保留，
+    // next 路径走 `@level0000x/memory-core`。
+    //
+    // 刻意**同步地**在这里决定：core 的动态解析是 async，而 start() 是同步的。
+    // 所以 core 的接入放在 `attachCoreBackend()`（异步，由 index.js 在 start 后
+    // 调一次）。这里只读开关并记下意图，失败时保留 legacy ——
+    // 理由同实测报告：宁可少一个后端，也不能让插件起不来。
+
+
     try {
       this.store = new SqliteStore({ path: dbPath }).open()
       this.memory = new MemoryService({ store: this.store })
+      this.backend = 'legacy'
     } catch (error) {
       // 数据库打不开不是致命错误：记忆功能降级为不可用，插件仍应让宿主继续运行。
+      this.backend = 'none'
       this.startupWarnings.push({
         name: 'backend',
         state: 'unavailable',

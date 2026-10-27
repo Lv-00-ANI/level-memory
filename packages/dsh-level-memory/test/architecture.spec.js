@@ -1,4 +1,4 @@
-﻿/**
+/**
  * 架构约束测试 —— 用可执行的方式守住依赖方向。
  *
  * ## 为什么需要它
@@ -92,6 +92,21 @@ const LAYERS = {
   host: ['contracts/', 'core/', 'backend/', 'features/', 'host/'],
 }
 
+/**
+ * 允许的**本项目自有**包（不是第三方依赖）。
+ *
+ * 统一设计 §4 的依赖方向是 `dsh-level-memory ──► memory-core`：
+ * core 是我们自己的后端包，前端引用它是设计要求的，不是"引入外部依赖"。
+ *
+ * 白名单刻意只列这一个，并逐个写明理由 —— 白名单一旦能被随手加项，
+ * "零外部依赖"这条约束就等于不存在了。
+ */
+const OWN_PACKAGES = Object.freeze({
+  '@level0000x/memory-core':
+    'our own backend core; the unified design (§4) makes the plugin a frontend over it. ' +
+    'Resolved dynamically so a missing core degrades to the legacy backend instead of failing the plugin load.',
+})
+
 describe('依赖方向', () => {
   for (const [layer, allowed] of Object.entries(LAYERS)) {
     test(`${layer} 层只 import 允许的模块`, () => {
@@ -102,6 +117,7 @@ describe('依赖方向', () => {
         for (const source of importsOf(file)) {
           if (source.startsWith('node:')) continue
           if (!source.startsWith('.')) {
+            if (source in OWN_PACKAGES) continue
             violations.push(`${relative(ROOT, file).replaceAll('\\', '/')} imports external package "${source}"`)
             continue
           }

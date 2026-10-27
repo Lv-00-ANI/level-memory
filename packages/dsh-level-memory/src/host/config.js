@@ -52,7 +52,7 @@ import { dirname, join, resolve } from 'node:path'
  *
  * 静默改写用户配置比不升级更糟——那是把"我们改了主意"伪装成"你的选择"。
  */
-export const CURRENT_CONFIG_VERSION = 2
+export const CURRENT_CONFIG_VERSION = 3
 
 /**
  * 每次升版本时的默认值变更清单。
@@ -73,6 +73,20 @@ export const CONFIG_MIGRATIONS = Object.freeze([
       { path: 'recall.llmRerank', was: undefined, now: true, why: '没有向量档时用会话模型做语义精排' },
       { path: 'memory.isolation', was: undefined, now: 'session', why: '默认按会话隔离记忆' },
       { path: 'memory.consolidateEveryTurns', was: undefined, now: 50, why: 'AI 整理记忆库默认开启' },
+    ],
+  },
+  {
+    from: 2,
+    to: 3,
+    changes: [
+      {
+        path: 'memory.core',
+        was: undefined,
+        now: 'legacy',
+        why:
+          '新增后端双轨开关：legacy（插件自带 memory.db）或 next（统一后端 memory-core，markdown 为真相）。' +
+          '默认仍是 legacy —— 切换到 next 前请先跑 scripts/migrate-legacy.mjs（默认 dry-run）。',
+      },
     ],
   },
 ])
@@ -183,6 +197,22 @@ export const DEFAULT_CONFIG = Object.freeze({
      * 并把 `KIND_POLICY` 的按类型默认作用域重新交还给各类型。
      */
     isolation: 'session',
+    /**
+     * 后端实现选择（双轨开关）。
+     *
+     * - `legacy`（默认）：插件自带的后端，`memory.db` 单文件。
+     * - `next`：统一后端 `@level0000x/memory-core`（markdown 为真相 + 派生索引 +
+     *   Git 事件日志）。
+     *
+     * **为什么默认仍是 legacy**：统一设计 §12 的回滚策略要求"P0 完成后先双轨
+     * 一段时间"。插件的 549 项测试是行为基线，直接换实现会让这批测试大面积
+     * 变红，而"红了"与"行为真的坏了"在那一堆失败里分不清。
+     *
+     * 切到 `next` 前请先跑 `scripts/migrate-legacy.mjs`（默认 dry-run）。
+     * 两个后端的数据目录不同，互不覆盖：legacy 用 `memory.db`，
+     * next 用 `memories/` + `index.sqlite` + `log/`。
+     */
+    core: 'legacy',
     /** 记忆库整理的间隔（轮）。 */
     consolidateEveryTurns: 50,
     /** 达到多少条活跃记忆才值得整理。 */
@@ -802,6 +832,16 @@ export function validate(config, issues) {
     })
     memoryConfig.isolation = 'session'
   }
+  // `memory.core`：双轨开关。取值只允许这两个，写错就报错并回退 legacy。
+  if (!['legacy', 'next'].includes(memoryConfig.core)) {
+    issues.push({
+      level: 'error',
+      path: 'memory.core',
+      message: "expected 'legacy' or 'next'",
+      received: memoryConfig.core,
+    })
+    memoryConfig.core = 'legacy'
+  }
   memoryConfig.consolidateEveryTurns = num(
     'memory.consolidateEveryTurns',
     memoryConfig.consolidateEveryTurns,
@@ -1008,13 +1048,19 @@ function isPlainObject(value) {
  * @returns {string}
  */
 export function renderTemplate() {
+  // `version` 必须引用常量，不能写字面量。
+  //
+  // 这里是硬编码 `2` 而 `CURRENT_CONFIG_VERSION` 已经涨到 3，
+  // 于是"刚生成的模板"立刻被判成旧版本、给出升级提示 ——
+  // 一个用户完全无法理解的自相矛盾。字面量和常量迟早会漂移，
+  // 所以模板里的版本号只允许有一个来源。
   return `# dsh-level-memory 配置
 #
 # 改这个文件**不需要重载插件**：约 1 秒内自动生效。
 # 每次成功重载前会把旧文件备份为 config.yaml.bak。
 # 校验失败的字段会降级为默认值，并在 memory_stats 工具输出里报告。
 
-version: 2
+version: ${CURRENT_CONFIG_VERSION}
 
 storage:
   # 留空 = 使用 $DSH_HOME/storages/dsh-level-memory
@@ -1083,6 +1129,16 @@ recall:
 memory:
   # 会话隔离。session（默认）= 记忆只在本会话可见；workspace = 按工作目录共享。
   isolation: session
+  # 后端实现（双轨开关）。
+  #   legacy = 插件自带后端，单文件 memory.db（默认，行为与本版一致）
+  #   next   = 统一后端 memory-core：markdown 为真相 + 派生索引 + Git 事件日志
+  #
+  # 切到 next 之前请先跑：
+  #   node packages/memory-core/scripts/migrate-legacy.mjs            # dry-run，只报账
+  #   node packages/memory-core/scripts/migrate-legacy.mjs --apply    # 真正迁移
+  # 两个后端的数据目录不同，互不覆盖：legacy 用 memory.db，
+  # next 用 memories/ + index.sqlite + log/。
+  core: legacy
   # AI 整理记忆库：把"换了个说法的同一件事"合并成一条。只合并，不删除。
   # 两个条件都满足才跑：间隔够长，且活跃记忆够多。
   consolidateEveryTurns: 50
