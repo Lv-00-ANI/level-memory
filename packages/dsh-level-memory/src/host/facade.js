@@ -9,7 +9,7 @@
  */
 
 import { join } from 'node:path'
-import { FEATURE_NAMES } from '../contracts/index.js'
+import { ExtractionCode, FEATURE_NAMES } from '../contracts/index.js'
 import { MemoryService } from '../backend/service.js'
 import { SqliteStore } from '../backend/sqlite.js'
 import { InjectionSlot } from '../core/slot.js'
@@ -1572,7 +1572,7 @@ export class MemoryFacade {
         turn: this.turn,
         path: 'none',
         stored: 0,
-        code: 'extractor-inactive',
+        code: ExtractionCode.EXTRACTOR_INACTIVE,
         reason: 'the extractor is not active: llmExtraction is disabled, or no routed model is available',
       })
     }
@@ -1586,7 +1586,7 @@ export class MemoryFacade {
         turn: this.turn,
         path: 'none',
         stored: 0,
-        code: 'no-new-content',
+        code: ExtractionCode.NO_NEW_CONTENT,
         reason: 'nothing new has arrived since the last extraction pass',
       })
     }
@@ -1601,7 +1601,7 @@ export class MemoryFacade {
         turn: this.turn,
         path: 'none',
         stored: 0,
-        code: 'no-signal',
+        code: ExtractionCode.NO_SIGNAL,
         gated: true,
         reason: verdict.reason,
         hint: 'the free signal gate found no instruction, decision, pitfall, fact or task-state pattern; this is the normal case for chat that carries no durable content',
@@ -1621,7 +1621,11 @@ export class MemoryFacade {
         stored: result.stored,
         signals: verdict.kinds,
         // 三种"跑了但没写成"要能分辨：模型认为没有可记的 / 被写入闸门拒了 / 正常写入。
-        code: wrote ? 'written' : (result.path === 'none' ? 'gate-rejected' : 'model-found-nothing'),
+        code: wrote
+          ? ExtractionCode.WRITTEN
+          : result.path === 'none'
+            ? ExtractionCode.GATE_REJECTED
+            : ExtractionCode.MODEL_FOUND_NOTHING,
         ...(result.reason === undefined ? {} : { reason: result.reason }),
       })
       if (wrote) {
@@ -1651,7 +1655,7 @@ export class MemoryFacade {
         turn: this.turn,
         path: 'none',
         stored: 0,
-        code: 'error',
+        code: ExtractionCode.ERROR,
         reason: error instanceof Error ? error.message : String(error),
       })
     }

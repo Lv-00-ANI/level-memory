@@ -163,3 +163,56 @@ export function isMemoryStatus(value) {
 export function isRecallable(status) {
   return /** @type {readonly string[]} */ (RECALLABLE_STATUSES).includes(status)
 }
+
+/**
+ * 抽取结果的**状态码**（`memory_stats.extraction.last.code`）。
+ *
+ * ## 为什么这里有一份，core 里也有一份
+ *
+ * 插件的 legacy 后端（`host/facade.js`）**不依赖** `@level0000x/memory-core`——
+ * core 对本插件是**可选**的（只有 `backend/bridge.js` 用动态 import 接它）。
+ * 所以 legacy 路径需要自己的声明。
+ *
+ * ## 两份必须一致
+ *
+ * core 的 `EXTRACTION_CODES` 与这张表是同一语义的两个载体。
+ * `test/contracts/extraction-codes.spec.js` 有一条断言逐值比对，
+ * **任何一边改了而另一边没跟上，测试会红**。
+ *
+ * 这是"允许复制但必须钉住"的标准处理（见缺陷记录里"同一语义两处实现"
+ * 那一条）。替代方案是让 legacy 路径也依赖 core——那会破坏"core 可选"，
+ * 代价更大。
+ *
+ * ## 值的形状
+ *
+ * 每个值都**独特到一眼能认出它来自抽取状态**（带连字符的英文短语），
+ * 不用 `'error'` 这种通用词——否则机械检查无法把它和日志级别区分开。
+ */
+export const ExtractionCode = /** @type {const} */ ({
+  /** 真的写入了。 */
+  WRITTEN: 'written',
+  /** 模型跑过，认为没有值得记的。 */
+  MODEL_FOUND_NOTHING: 'model-found-nothing',
+  /** 模型给出了条目，但全被闸门拒/延后。 */
+  GATE_REJECTED: 'gate-rejected',
+  /** 免费闸门判定本轮没有可记信号（常态）。 */
+  NO_SIGNAL: 'no-signal',
+  /** 自上次抽取以来没有新内容。 */
+  NO_NEW_CONTENT: 'no-new-content',
+  /** 抽取能力未激活（关掉了 / 无可用模型）。 */
+  EXTRACTOR_INACTIVE: 'extractor-inactive',
+  /** 抽取过程抛错。 */
+  ERROR: 'extraction-error',
+})
+
+/** 全部抽取状态码的稳定枚举。 */
+export const EXTRACTION_CODES = /** @type {const} */ ([
+  ExtractionCode.WRITTEN,
+  ExtractionCode.MODEL_FOUND_NOTHING,
+  ExtractionCode.GATE_REJECTED,
+  ExtractionCode.NO_SIGNAL,
+  ExtractionCode.NO_NEW_CONTENT,
+  ExtractionCode.EXTRACTOR_INACTIVE,
+  ExtractionCode.ERROR,
+])
+

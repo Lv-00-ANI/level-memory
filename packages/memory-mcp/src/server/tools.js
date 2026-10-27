@@ -23,7 +23,29 @@
 
 import { createHash } from 'node:crypto'
 
-
+/**
+ * 本地错误码常量。
+ *
+ * ## 为什么复制而不是 import core 的
+ *
+ * 工具表必须能在 **core 尚未解析出来时** 就被构造——那是 `doctor` 与
+ * 参数校验单测的前提（见下面 `ToolArgsError` 的说明）。所以这里不能
+ * 静态依赖 `@level0000x/memory-core`。
+ *
+ * ## 代价与守卫
+ *
+ * 代价是同一语义有两份定义。所以 `test/tools-contract.spec.js` 有一条
+ * 断言：**本表的每个值必须与 core 的 `ERR` 对应项逐字相等**。
+ * 那一份是真源，这一份是镜像；镜像漂移会被测试抓住。
+ *
+ * 这正是"同一语义两处实现"的标准处理方式：**允许复制，但必须有一条
+ * 测试把两份钉在一起**（缺陷记录里那条教训）。
+ */
+export const LOCAL_ERROR_CODES = Object.freeze({
+  INVALID_REQUEST: 'E_INVALID_REQUEST',
+  NOT_FOUND: 'E_NOT_FOUND',
+  CONCEPT_NOT_FOUND: 'E_CONCEPT_NOT_FOUND',
+})
 
 /**
  * 参数错误 —— 带稳定错误码，协议层会把它转成 `isError: true` 的结果。
@@ -35,7 +57,7 @@ class ToolArgsError extends Error {
   constructor(message) {
     super(message)
     this.name = 'ToolArgsError'
-    this.code = 'E_INVALID_REQUEST'
+    this.code = LOCAL_ERROR_CODES.INVALID_REQUEST
   }
 }
 
@@ -58,7 +80,7 @@ function argError(message) {
  * @param {string} [code]
  * @returns {ToolArgsError}
  */
-function notFound(message, code = 'E_NOT_FOUND') {
+function notFound(message, code = LOCAL_ERROR_CODES.NOT_FOUND) {
   const error = new ToolArgsError(message)
   error.code = code
   return error
@@ -405,7 +427,7 @@ export function buildTools(service, options) {
         }
         if (concept !== undefined) {
           const found = engine.get(concept)
-          if (found === undefined) throw notFound(`no concept with id ${concept}`, 'E_CONCEPT_NOT_FOUND')
+          if (found === undefined) throw notFound(`no concept with id ${concept}`, LOCAL_ERROR_CODES.CONCEPT_NOT_FOUND)
           return {
             available: true,
             concept: { id: found.id, intent: found.intent, label: found.label ?? null },

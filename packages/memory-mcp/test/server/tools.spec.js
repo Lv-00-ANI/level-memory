@@ -15,7 +15,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import { resolveCoreModule } from '../../src/core-module.js'
-import { buildTools } from '../../src/server/tools.js'
+import { LOCAL_ERROR_CODES, buildTools } from '../../src/server/tools.js'
 
 /** @type {any} */
 let core
@@ -127,6 +127,39 @@ describe('算法一致性：tools.js 的 conceptIdOf 必须等于 core 的', () 
       const byConcept = await search.handler({ concept: 'domain:build,tool:pnpm' })
       assert.ok(byConcept.hits.length > 0, 'concept lookup must find the memory (algorithm mismatch would return empty)')
       assert.equal(byConcept.hits[0].memory_id, result.memory_id)
+    } finally {
+      context.cleanup()
+    }
+  })
+})
+
+describe('错误码一致性：tools.js 的 LOCAL_ERROR_CODES 必须等于 core 的 ERR', () => {
+  test('每个本地码都与 core 的对应项逐字相同', async (t) => {
+    if (core === undefined) return t.skip('memory-core unavailable')
+    /** @type {string[]} */
+    const mismatches = []
+    for (const [key, value] of Object.entries(LOCAL_ERROR_CODES)) {
+      const coreValue = core.ERR[key]
+      if (coreValue !== value) {
+        mismatches.push(`${key}: 本地 "${value}" ≠ core "${String(coreValue)}"`)
+      }
+    }
+    assert.deepEqual(mismatches, [], `\n  ${mismatches.join('\n  ')}\n`)
+  })
+
+  test('本地表非空（防止空表让上一条测试永远绿）', () => {
+    assert.ok(Object.keys(LOCAL_ERROR_CODES).length >= 3)
+  })
+
+  test('工具抛出的错误用的是这些码，不是裸字符串', async () => {
+    const context = setup()
+    try {
+      const write = context.tool('memory_write')
+      // 缺必填参数 → ToolArgsError，code 必须是本地表里的 INVALID_REQUEST。
+      await assert.rejects(
+        () => write.handler({}),
+        (error) => /** @type {any} */ (error).code === LOCAL_ERROR_CODES.INVALID_REQUEST,
+      )
     } finally {
       context.cleanup()
     }

@@ -35,6 +35,7 @@
  * @module digest/summary
  */
 
+import { EXTRACTION_CODES } from '../contract/errors.js'
 import { estimateTokens } from '../inject/compiler.js'
 
 /** 时间线文档的固定标题。 */
@@ -187,7 +188,7 @@ export async function summarizeTurn(input) {
   try {
     const parsed = parseDigest(text)
     return parsed.skipped
-      ? { summary: '', skipped: true, degraded: 'model-found-nothing' }
+      ? { summary: '', skipped: true, degraded: EXTRACTION_CODES.MODEL_FOUND_NOTHING }
       : { summary: parsed.summary, skipped: false }
   } catch (error) {
     return { summary: '', skipped: true, degraded: `digest-invalid: ${error instanceof Error ? error.message : String(error)}` }

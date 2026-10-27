@@ -102,7 +102,17 @@ export const GATE_CODES = Object.freeze({
   DROPPED_CREDENTIAL: 'gate-drop-credential',
   /** 以问句形式出现，是询问不是陈述。 */
   DROPPED_QUESTION: 'gate-drop-question',
-  /** 观察期结束仍未复现。 */
+  /**
+   * 观察期结束仍未复现。
+   *
+   * @unimplemented(U-CAP-04) **core 没有实现 defer 过期清理**：
+   * `purgeDeferred` 只存在于插件的 legacy 后端（`backend/sqlite.js`），
+   * 而且它写审计时用的是硬编码的 `decision: 'PURGE'`，没使用这个码。
+   *
+   * 所以 `next` 路径（走 core）的观察期候选**永不清理**——这是真的缺口，
+   * 不是"声明多余"。补法：把 `purgeCandidates` 移进 core，清理时用这个码
+   * 写审计。见 `docs/未完成清单.md` 的 `U-CAP-04`。
+   */
   DROPPED_DEFER_EXPIRED: 'gate-drop-defer-expired',
 })
 
@@ -125,8 +135,15 @@ export const EXTRACTION_CODES = Object.freeze({
   NO_NEW_CONTENT: 'no-new-content',
   /** 抽取能力未激活（关掉了 / 无可用模型）。 */
   EXTRACTOR_INACTIVE: 'extractor-inactive',
-  /** 抽取过程抛错。 */
-  ERROR: 'error',
+  /**
+   * 抽取过程抛错。
+   *
+   * 值从 `'error'` 改成 `'extraction-error'`：`'error'` 是个通用词
+   * （日志级别、配置状态都在用它），既容易和别处的语义混淆，
+   * 也让「码值不得以裸字符串出现」这条机械检查无法区分。
+   * 码值应当**独特到一眼能认出它来自哪张表**。
+   */
+  ERROR: 'extraction-error',
 })
 
 /**
