@@ -1,0 +1,564 @@
+# 后端统一与 MCP 双前端设计 v1.0
+
+> 状态：**待审**（2026-10-27）。这份文档要先被批准，再动代码。
+>
+> 输入：
+> - `packages/dsh-level-memory/` —— 已实现的 DSH 原生插件（JS · 13,632 行 / 47 文件 / 549 测试）
+> - `后端设计测试/记忆mcp/memory-mcp/` —— 后端设计实验（TS · 6,492 行 / 40 文件 / **83 测试**）
+> - `00-设计/Harness 记忆系统与日志.docx` —— 源设计（下称 **S 设计**）
+> - `00-设计/缓存感知的记忆注入架构_v6.0.md` —— 源设计（下称 **I 设计**）
+>
+> 已核验（本轮实跑，不是引用）：
+> - MCP 实验的测试套件：**83 passed / 0 failed**（`node --test --test-isolation=none "tests/*.test.ts"`）。
+>   其中 `git-log` 的分支合并用例原本失败，已修——**是测试期望写错，不是产品缺陷**（见 §2.4）。
+> - DSH 的段更新语义：`dsh-agent-loop/lib/index.js` 的
+>   `SystemPromptProjection.project`（`:264-296`）与 `RuntimeContextProjection.project`
+>   （`:334-350`）；`inHistory` 的来源在同文件 `:1058`。版本：0.2.1-rc.3 解包源码。
+>   这条**修正**了 MCP 设计的一个假设，见 §9。
+
+---
+
+## 1. 这份文档要解决什么
+
+三个问题，一个答案：
+
+| 问题 | 现状 |
+|---|---|
+| 后端要"完善"到什么形态？ | MCP 实验给了一套更完整的存储/分类/审计，插件给了一套更好的注入与写入治理。**两套都要，且必须是一套。** |
+| 插件能不能同时做成独立 MCP？ | 能。但**不能**让插件改成"MCP 客户端"——那会丢掉它唯一不可替代的能力（写 prompt 段）。见 §5 K6。 |
+| 先写代码还是先定架构？ | 先定架构。MCP 实验的 `AGENTS.md` 自己写着："先写实现再补设计（本项目已因此返工两次）"。 |
+
+**一句话结论：一个后端库 + 两个前端。后端取两者并集，不取交集。**
+
+---
+
+## 2. 现状盘点
+
+### 2.1 对照表
+
+| 维度 | `dsh-level-memory`（插件） | `memory-mcp`（MCP 实验） |
+|---|---|---|
+| 语言 / 构建 | 纯 ESM JS + JSDoc，无构建 | TS，靠 Node 类型擦除直接跑 |
+| 规模 | 13,632 行 / 47 文件 / **549 测试** | 6,492 行 / 40 文件 / **83 测试** |
+| 存储真相 | **sqlite 单文件**（含正文） | **markdown + frontmatter**（真相）+ sqlite（派生索引） |
+| 版本 | `rev` 单调 + 取代链 `superseded_by` | `version` 1..n + `*.v<N>.md` 并存 |
+| 历史 | 无跨会话历史；审计是哈希链 | **每会话一个 Git DAG**（append / fork / merge / checkout） |
+| 分类 | 5 个 `kind`（生命周期用） | **FCA** `facets` + `gaze`（检索用） |
+| 检索 | FTS5 + 中文 bigram，可选向量、可选 LLM 精排 | **四通道 + RRF + 保留槽位**（exact / fca / lexical / vector） |
+| 注入 | 4 个 prompt 贡献（section + 3 context）+ 槽 + 价值模型 + 预算 + I1–I8 | 段模型 + 算子 + **降级矩阵** + 审计回放 |
+| 缓存感知 | **Z2 观测器**：块粒度、命中率底线、状态机 | 无（`cacheUsage` 能力位留空） |
+| 写入治理 | **四态闸门**（ACCEPT/MERGE/DEFER/DROP）+ 遗忘日志 + 整理 + 衰减 | 无（只有 `content_hash` 去重） |
+| 抽取 | **自动**：从会话事件用会话模型抽取（LLM + 规则兜底） | 无（只有 `memory_write` 工具） |
+| 前端形态 | DSH 原生（prompt section/context、`ctx.memory` 缝） | **profile 编译器** → DSH patch / hooks / instructions / manifest + doctor |
+| 互操作 | `ctx.memory` 只读服务缝 | **MCP 协议**：11 工具 + 3 资源 + server instructions |
+| 审计 | 双哈希链（log_h / audit_h），append-only | Git 事件日志 + `injection_event`，**可按 injection_id 回放** |
+
+### 2.2 各自不可替代的地方（这是设计的硬约束）
+
+**插件不可替代的三点：**
+
+1. **能写 prompt 段**。`systemPrompt.section()` / `.context()` 是 T3 能力，MCP 协议没有对应通道。丢掉它 = 从"尾部追加"退化，缓存收益大打折扣（v6.0 实测：同内容放前部命中率 0.254，放尾部 0.836）。
+2. **能看见 usage**。Z2 的全部输入来自 `session/event` 的 `usage` 字段。MCP 服务看不到，所以缓存感知只能在原生前端里做。
+3. **能自动抽取**。抽取需要"会话事件 + 当前路由的模型"。MCP 服务既没有事件流也没有模型凭据。
+
+**MCP 实验不可替代的三点：**
+
+1. **内容可重建**。markdown 是真相、索引可丢弃重建。插件目前"删了 sqlite 就是删了记忆"，这违背 S 设计第一原则。
+2. **历史可回溯**。每会话 Git DAG 支持 fork/merge/checkout；插件的 `rev` 只是单调计数器，没有分支概念。
+3. **分类是结构化的**。FCA 的 `facets` → 闭包 → 概念 → 格，是可计算、可断言、可增量的一致性结构；插件的 `kind` 只是 5 个标签，没有偏序关系可用。
+
+**结论**：并集。两者没有一处是重复劳动。
+
+### 2.3 唯一的真冲突：`kind` 与 `facets` 是不是同一件事
+
+看起来像两个分类系统打架，其实不是（§5 K2）。这是本次设计最重要的判断，写在决策里。
+
+### 2.4 基线核验（本轮实跑，不是引用）
+
+接手前先自己跑一遍，因为"实验成功"不能只凭记录：
+
+```
+node --test --test-isolation=none "tests/*.test.ts"
+→ 首次: tests 82 / pass 81 / fail 1
+→ 修后: tests 83 / pass 83 / fail 0
+```
+
+唯一失败的是 `git-log.test.ts` 的「分支独立 DAG + 双父合并」：期望 5 个可达 commit，实际 3 个。
+
+**根因是测试期望写错，不是产品缺陷**：那条用例给两条分支写了**逐字节相同**的事件序列，于是 commit 对象（空树 + 同一 message + 同一时间戳 + 同一父）完全相同，git 的内容寻址把它们折叠成同一个对象——`head(a) === head(b)`，可达 commit 就是 3 个。两条分支历史完全相同时，合并本来就是 no-op。
+
+**修法**：让两条分支的 payload 可区分（真实场景里分支总会分歧），断言 `parentA !== parentB`；并**另加一条测试把这个前提钉住**——"相同事件 ⇒ 相同 commit ⇒ 合并是 no-op"，防止以后有人往错误方向"修"。
+
+这条值得记的原因：它是**内容寻址的正确行为**，而正确行为被写成错误期望，是很容易发生的方向性错误。
+
+---
+
+## 3. 目标架构
+
+```
+┌─────────────────────────── 前端 A：DSH 原生插件（T3）───────────────────────────┐
+│  prompt 4 贡献 · ctx.memory 缝 · 会话事件采集 · LLM/规则抽取 · Z2 观测           │
+└──────────────────────────────────┬──────────────────────────────────────────────┘
+                                   │ 进程内 import（同一进程，无协议开销）
+┌──────────────────────────────────▼──────────────────────────────────────────────┐
+│                      memory-core（零依赖 · 纯 ESM JS）                            │
+│                                                                                 │
+│  contract  统一数据模型 + 错误码 + 不变式                                        │
+│  content   markdown + frontmatter + 原子写 + 版本文件                            │
+│  log       每会话 Git DAG（事件放 commit message）                               │
+│  index     node:sqlite：属性 / FTS5 / 向量 / 哈希 / token / log / 概念 / 审计     │
+│  classify  FCA：facets → 闭包 → 概念 → 格 → α 商（增量、顺序无关）                │
+│  retrieve  四通道 + RRF + 保留槽位                                              │
+│  gate      写入四态闸门 + 遗忘日志 + 观察期                                     │
+│  inject    段装配 + 预算 + 算子 + 降级 + 审计回放                                │
+└──────────────────────────────────▲──────────────────────────────────────────────┘
+                                   │ MCP 协议（stdio JSON-RPC，外部客户端用）
+┌──────────────────────────────────┴──────────────────────────────────────────────┐
+│                     前端 B：memory-mcp（T2/T1，独立可分发）                       │
+│  11 工具 · 3 资源 · server instructions · hook CLI · profile 编译器 + doctor     │
+└─────────────────────────────────────────────────────────────────────────────────┘
+```
+
+### 3.1 为什么插件不走 MCP
+
+插件和 core 在**同一进程**。走 stdio MCP 要付：进程 spawned、JSON 序列化、每轮往返延迟、以及**丢掉 prompt 段通道**。前三个是可接受的工程代价，第四个是能力缺失。
+
+所以：**MCP 是"外部前端"的契约，进程内前端直接 import core。** 这条修正了 MCP 实验 ADR-01 的表述（它当时只有外部前端这个场景）。
+
+### 3.2 两个前端共享什么
+
+共享 **core 的全部逻辑**，不共享"通道"。前端只做三件事：
+
+1. 把 core 产出的 `InjectionPlan` 落到自己的通道；
+2. 把本通道能看到的事实（usage / 会话事件 / 路由）回灌给 core；
+3. 声明自己的能力（`channels` 位），core 据此选算子或降级。
+
+这一条是 MCP 实验 §5.2 的 8 轴能力模型 + §4.6.3 降级矩阵，原样继承。
+
+---
+
+## 4. 包结构
+
+```
+packages/
+├── memory-core/                 @level0000x/memory-core     后端（零依赖 / 纯 ESM JS）
+│   ├── src/contract/            统一模型、错误码、不变式
+│   ├── src/content/             markdown、frontmatter、原子写、版本
+│   ├── src/log/                 每会话 Git DAG
+│   ├── src/index/               node:sqlite 索引（可丢弃重建）
+│   ├── src/classify/            FCA 引擎
+│   ├── src/retrieve/            四通道 + RRF
+│   ├── src/gate/                写入闸门
+│   ├── src/inject/              注入编译器 + 审计
+│   └── src/cli/                 init / rebuild / migrate / status
+├── dsh-level-memory/            @level0000x/dsh-level-memory  前端 A（T3）
+│   └── src/                     prompt 贡献、缝、抽取、Z2、宿主绑定
+└── memory-mcp/                  @level0000x/memory-mcp        前端 B（T2/T1）
+    └── src/                     MCP server、工具、资源、profile 编译器、doctor、hook CLI
+```
+
+**依赖方向（测试守护，违反即红）：**
+
+```
+dsh-level-memory ──► memory-core
+memory-mcp       ──► memory-core
+memory-core      ──✗──► 任何前端
+memory-core/contract ──✗──► content/log/index/classify/retrieve/gate/inject
+```
+
+`memory-core` 只允许 `node:*` 与相对导入。这条沿用 MCP 实验 `architecture.test.ts` 的做法，扩到三个包。
+
+---
+
+## 5. 六个关键决策
+
+每条都写「理由 / 代价 / 被否的方案」。
+
+### K1：存储真相 = markdown + Git；sqlite 是可丢弃的派生索引
+
+- **理由**：S 设计第一原则（内容纯文本、索引可重建）。当前插件删了 `memory.db` 就丢记忆，这是**不可接受的单点**。MCP 实验已实现"索引 rebuild 后结果一致"，83 测试里有重建用例。
+- **代价**：写路径变慢。MCP 实验实测每条记忆 2 次 `git` spawn，是写路径的主要成本。缓解：写文件与写索引同步完成、Git 事件**异步批量**提交（可配置 `logMount=sync|batch|off`），`memory_write` 只等文件+索引。
+- **被否**：`sqlite-only`（现状，不可重建）；`markdown-only`（检索太慢，10k 条 FTS 需索引）。
+
+### K2：`kind` 与 `facets` 正交，都要
+
+这是本次设计最关键的判断。两者**不是**两个分类系统在打架：
+
+| | `kind` | `facets` |
+|---|---|---|
+| 回答什么 | 这条记忆**是什么性质的陈述** | 这条记忆**关于什么** |
+| 取值 | 5 个闭集（fact / preference / decision / pitfall / task_state） | 受控属性原子（`domain:k8s`、`task:debug`…） |
+| 谁消费 | **生命周期**：衰减半衰期、取代策略、约束强度、注入优先级 | **检索**：FCA 概念定位、概念子树过滤 |
+| 来自 | 抽取时判定（模型或规则） | 抽取时判定 + 后续可 `gaze` 调整 |
+| 缺失时 | 不可能缺（必填） | **合法缺失** = 要素（`gaze=none`） |
+
+一条"构建用 pnpm"是 `kind=fact` + `facets=[domain:build, tool:pnpm]`。一条"别用 npm"是 `kind=preference` + `facets=[domain:build, tool:npm, polarity:negative]`。
+
+**合并成一套会丢什么**：如果只用 `kind`，检索没有偏序可用（"所有关于构建的记忆"无从表达）；如果只用 `facets`，衰减与取代没有策略依据（一条 preference 与一条 task_state 的寿命完全不同，那是 `kind` 的知识）。
+
+- **代价**：抽取要同时产出两个字段（提示词变长）；迁移时旧数据只有 `kind`（facets 留空 = 要素，合法）。
+- **被否**：只用 FCA（丢生命周期）；只用 kind（丢检索结构）；facets 由 kind 机械推导（信息量为零）。
+
+### K3：缓存感知是**编译器的参数**，core 保持纯
+
+`inject` 模块接受一个可选的 `CacheContext`：
+
+```ts
+type CacheContext = {
+  /** 已学到的缓存块粒度（token）。未知时 undefined。 */
+  blockSize?: number
+  /** 上次请求的尾部边界（token 偏移）。 */
+  boundary?: number
+  /** 最近命中率（0..1）。 */
+  hitRatio?: number
+  /** 观测器状态：NORMAL / LOW_CONFIDENCE / COLD_START / ANOMALY / TTL_EXPIRED */
+  state?: string
+}
+```
+
+- **理由**：Z2 的输入只有原生前端拿得到（`session/event` 的 `usage`）。把它放进 core 会让 core 假装知道它不知道的事。
+- **行为差异**：给了 `CacheContext` → 编译器可以做"块对齐"（把注入尾巴补到块边界，避免半个块失效）；没给 → 保守模式（只保证段内顺序稳定，不做块对齐）。**两种模式都必须正确，只是优化程度不同。**
+- **代价**：core 有一条"优化路径"只在原生前端下走到 → 必须有测试同时覆盖两种模式（MCP 侧的测试就是"无上下文"模式）。
+- **被否**：把 Z2 搬进 core（core 需要宿主事件，破坏零依赖与可测试性）；不做缓存感知（丢掉插件最独特的价值）。
+
+### K4：抽取是**前端能力**，core 只提供写入闸门
+
+- **理由**：抽取需要两个前端专属资源——会话事件流、当前路由的模型凭据。core 两者都没有，也不该有（零依赖 + 本地优先）。
+- **契约**：前端抽取 → 得到 `{ kind, facets?, body, confidence }` → 调 `core.write()`（过闸门）。**抽取的产物与 `memory_write` 工具的产物走同一条写入路径**，闸门对两者一视同仁。
+- **代价**：MCP 前端没有自动抽取（只有显式 `memory_write`）。这是**诚实的缺失**，写进能力表：MCP = 手动/外部抽取，插件 = 自动抽取。若将来 DSH 的 MCP 客户端能透出会话事件，MCP 侧也能补上，但那是 Phase 2。
+- **被否**：把抽取搬进 core（core 要依赖模型 API，破坏零依赖与"不联网"）；MCP 侧假装有自动抽取（静默功能缺失）。
+
+### K5：语言 = 纯 ESM JavaScript + JSDoc，不用 TS 构建
+
+- **理由**：
+  1. 插件已经是 JS + JSDoc，549 测试全绿，`node --check` 可验；**改写语言是纯风险**。
+  2. TS 靠 Node 类型擦除虽可行（MCP 实验已验证），但**发布 npm 包时 `main` 指向 `.ts` 是非标准做法**，任何不跑 Node ≥24 的工具链都会崩。
+  3. 零构建 = `link:` 安装即时生效（插件的开发体验依赖这一点）。
+- **代价**：MCP 实验的 6.5k 行 TS 要**逐模块移植为 JS + JSDoc**（约 40 个文件，机械工作）。类型检查用 `tsc --checkJs`（可选门），不是必需门。
+- **被否**：TS + 构建（引入构建面，违背 C2 零依赖精神）；TS + 类型擦除发布（发布形态非常规）。
+
+### K6：前端与 core 的两种契约
+
+| 前端 | 与 core 的契约 | 理由 |
+|---|---|---|
+| DSH 原生插件 | **进程内 import**（`import { MemoryCore } from '@level0000x/memory-core'`） | 同进程，走 MCP 只有损失没有收益；且 MCP 通道给不了 prompt 段 |
+| MCP 服务 | **MCP 协议**（stdio JSON-RPC） | 外部客户端在别的进程/机器；MCP 是唯一稳定 ABI |
+
+**这条修正 MCP 实验 ADR-01**（"前后端唯一契约是 MCP 协议"）。原文的适用范围是外部前端；进程内前端直接链核心是更优解，理由如上。
+
+---
+
+## 6. 统一数据模型
+
+```ts
+interface MemoryRecord {
+  // ── 身份 ──
+  memory_id: string          // mem_<26 位 ULID>，全局唯一、不可改
+  version: number            // 1..n，只增
+  content_hash: string       // sha256(正文 + 身份字段)
+
+  // ── 生命周期（K2 的 kind 轴）──
+  kind: 'fact' | 'preference' | 'decision' | 'pitfall' | 'task_state'
+  status: 'active' | 'superseded' | 'tombstoned' | 'expired'
+  superseded_by?: string
+  weight: number             // 衰减后的权重（0..1）
+  reinforce_count: number    // 被重复提到的次数（MERGE 结果）
+
+  // ── 检索分类（K2 的 facets 轴）──
+  facets: string[]           // 受控原子；空 = 要素
+  gaze: 'up' | 'none'
+  concept_id?: string        // hash(sorted facets)，派生，不入哈希
+  label?: string             // 人给概念起的名字，不参与身份
+
+  // ── 作用域与归属 ──
+  scope: 'session' | 'workspace' | 'global'
+  scope_key: string
+  source_session?: string
+  source?: Record<string, unknown>   // 抽取器/工具/迁移来源，可追溯
+
+  // ── 元数据 ──
+  pin?: boolean
+  sensitive?: boolean
+  tags: string[]
+  related: string[]
+  created_at: string
+  updated_at: string
+  created_turn: number
+}
+```
+
+**哈希口径**（重要，决定去重与身份）：
+
+- 参与 `content_hash`：正文、`kind`、`facets`、`scope`、`scope_key`
+- **不**参与：`concept_id`、`gaze`、`label`、`weight`、`status`、`reinforce_count`、时间戳
+- 理由：`facets` 变了就是另一条记忆（内涵变了）；`gaze` 只是"目光投没投"，改它不该产生新版本。
+
+**`mem://` 地址格式**：保留插件现有的 `mem://dsh-plugin/<16hex>` 作为 `memory_id` 的**可读别名**（由 `content_hash` 前 16 位派生），这样：
+- 现有 `memory_search` 返回的地址、`ctx.memory` 消费者、审计日志全部继续有效；
+- 内部身份仍是 `memory_id`（ULID），地址只是别名，不参与主键。
+
+> 为什么保留别名而不是直接换主键：外部消费者（含我们自己的审计回放）已经把 `mem://` 当稳定标识用了。换主键等于让所有历史审计断链。
+
+---
+
+## 7. 四条统一路径
+
+### 7.1 写入（唯一入口）
+
+```
+         工具写入            抽取写入            整理写入          迁移写入
+            │                   │                   │                │
+            └───────────────────┴─────────┬─────────┴────────────────┘
+                                          ▼
+                            core.write(request)
+                                          │
+      ① 闸门 evaluateWrite  ──► ACCEPT / MERGE / DEFER / DROP
+      ② facets 非空？闭包 → concept_id（无支持则不建概念，返回 E_NODE）
+      ③ 分配 memory_id / version；计算 content_hash
+      ④ 原子写 markdown（临时文件 + rename）
+      ⑤ Git 事件 append（sync / batch / off 可配）
+      ⑥ 索引 upsert（属性 / FTS / 向量 / 哈希 / token / 概念 / 日志）
+      ⑦ 审计记录（含四态决定 —— 含 DROP，理由见 §7.4）
+```
+
+**纪律**：① 在任何落盘之前；一旦落盘，②–⑦ 任一步失败**不回滚内容**（只降级为"索引陈旧，可 rebuild"）。这条沿用 S 设计 §4.5 与 MCP 实验 §4.8。
+
+### 7.2 检索
+
+四通道 + RRF + 保留槽位（MCP 实验已实现并测过），插件的 `kind` 作为**过滤与加权**参与，不作为通道：
+
+| 通道 | 实现 | 中文怎么办 |
+|---|---|---|
+| `exact` | 内容哈希 / token 哈希 | 无关语言（标识符匹配） |
+| `fca` | 概念外延 + 子树 | facets 是受控词表，与语言无关 |
+| `lexical` | FTS5 `bm25` | **用插件的中文 bigram 分词器**（MCP 实验用的是 `porter unicode61`，中文效果差） |
+| `vector` | 分类内余弦 | 保留插件的 `embeddingLocal` / `embeddingApi` / `llm 精排` 三档作为 provider |
+
+**这是两套实现的直接互补点**：MCP 有四通道骨架但没有中文分词，插件有中文分词但没有多通道。合并方式是替换 `lexical` 通道的 tokenizer，不动 RRF。
+
+### 7.3 注入
+
+core 产出 `InjectionPlan`（段 + 算子 + 降级 + 文本 + cursor），前端落到通道。
+
+段归属（沿用 I 设计）：
+
+| 段 | 内容 | 谁拥有 | 稳定性 |
+|---|---|---|---|
+| P | 记忆引用约定 | memory | static |
+| R | 近期历史 | harness | — |
+| S0 | 会话稳定记忆（pin、项目约定） | memory | session |
+| S1 | 会话内可变召回 | memory | turn |
+| SLOT | 动态注入槽 | memory | ephemeral |
+
+**前端 A（DSH 原生）**：P → `section(order=-900)`；S0/S1/SLOT → `context(order=600/610/620)`。**注意 §9 的修正**：这些段在 DSH 上是 append 语义，所以"替换"退化为"内容不变则不追加"。
+
+**前端 B（MCP）**：P → `initialize.instructions`；S0/S1/SLOT → `TAIL_APPEND`（工具结果）或 hook `additionalContext`。
+
+### 7.4 审计
+
+两套审计**不合并，分层**：
+
+| 层 | 载体 | 回答什么问题 | 保留 |
+|---|---|---|---|
+| 事件层 | Git DAG（每会话） | "这条记忆是哪一步产生的、能否 fork/回滚" | 永久 |
+| 决策层 | `injection_event` + 段内 `memory_id@version` 引用 | "模型当时看到了什么" | 永久 |
+| 链层 | 双哈希链（插件现状） | "审计文件本身有没有被改过" | 永久 |
+
+决策层存**引用**不存正文副本（MCP 实验已实现，`renderInjectionText` 编译与回放共用同一实现 → 字节级一致）。
+
+链层保留的理由：Git DAG 防篡改的是**历史结构**，但审计文件本身可以被删改而不留痕。两者覆盖的威胁不同。
+
+**四态全部进遗忘日志**，包括 `ACCEPT`——这条来自插件的教训（缺陷记录 20/33）：只记拒绝的话，事后无法回答"这条记忆是怎么进来的"。
+
+---
+
+## 8. 保留 vs 重写（逐模块）
+
+避免"重写一切"的冲动，也避免"什么都留着"的懒惰：
+
+| 现有资产 | 处理 | 理由 |
+|---|---|---|
+| 插件 `core/z2.js`（623 行） | **原样搬入** `memory-core` 之外（留在前端 A） | 只有宿主事件能喂它（K3） |
+| 插件 `core/invariants.js` + `host/invariant-monitor.js` | 搬入 core，扩到覆盖新段模型 | I1–I8 是 I 设计的核心 |
+| 插件 `core/slot.js` + `core/value.js` + `core/budget.js` | 搬入 core | 注入的价值/预算模型比 MCP 实验细 |
+| 插件 `core/write-gate.js`（157 行，含 4 缺陷教训） | 搬入 core，`DEFER` 落到候选表 | MCP 实验没有闸门 |
+| 插件 `host/consolidation.js` + `features/decay` | 搬入 core | MCP 实验没有整理与衰减 |
+| 插件 `host/sanitize.js`（脱敏 + 自注入剥离） | 搬入 core | 安全底线，谁写都得过 |
+| 插件 `host/tool-schema.js`（263 行） | 留在前端（两边各一份薄封装） | 是"给某个宿主的工具契约"，不是后端逻辑 |
+| 插件 `host/seam.js` + 4 贡献 + 事件订阅 | 留在前端 A | T3 专属 |
+| 插件 `features/llm-extraction/*` | 留在前端 A | K4：抽取是前端能力 |
+| 插件 `backend/sqlite.js` 的 FTS5 + bigram 分词 | 搬入 core 的 `lexical` 通道 | 中文能力的唯一来源 |
+| MCP 实验的 `classify/*`（627 行） | 移植为 JS，进 core | FCA 是不可替代的分类结构 |
+| MCP 实验的 `log/git-log`（7.5k 行 TS） | 移植为 JS，进 core | 版本层 |
+| MCP 实验的 `retrieve/search`（192 行） | 移植，接入中文分词 | 四通道骨架 |
+| MCP 实验的 `inject/compiler` + `audit` | 移植，并入插件的价值/预算模型 | 两者互补 |
+| MCP 实验的 `harness/*`（1,190 行） | 移植为 JS，进前端 B | profile 编译器 + doctor |
+| MCP 实验的 `server/*`（616 行） | 移植为 JS，进前端 B | MCP 协议层 |
+| MCP 实验的 `cli/*` | 移植，拆分：core CLI + 前端 CLI | 命令归属清晰 |
+
+**净新增工作量估算**：移植约 9,000 行 TS → JS（机械），合并注入/检索/审计（设计工作），前端改造（中等）。**没有一项是从零设计的功能。**
+
+---
+
+## 9. 降级矩阵修正（F1）——必须写进设计的一条实测结论
+
+MCP 设计 §4.6.3 假设 T3（原生插件）能拿到 `system-prompt-segment` 通道，从而支持 `S0_REPLACE` / `S1_REPLACE` / `SLOT_REPLACE`。
+
+**实测结论：在 DSH 上不成立。**
+
+依据（`dsh-agent-loop/lib/index.js`，0.2.1-rc.3 解包源码）：
+
+```js
+// SystemPromptProjection.project(rendered, input)   —— lib/index.js:264
+if (!input.inHistory || input.startsSeries || rendered.length === 0) {
+  // 替换 head 节点、清空后续节点
+} else {
+  if (latest.text === rendered) return []          // 未变 → 不提交
+  return [{ message: createSystemMessage(rendered), intent: { surfaceOp: 'append' } }]  // 变了 → 追加
+}
+
+// RuntimeContextProjection.project(current, sections)  —— lib/index.js:334
+if (this.retained?.text === snapshot) return        // 逐字节相同 → 不追加
+return createUserMessage({ ... })                    // 否则 → 交给调用方追加
+```
+
+而 `inHistory` 来自模型能力：`inHistory: preparedCall?.systemPromptUpdate === "in-history"`（同文件 `:1058`）。
+
+**推论（写进矩阵）**：
+
+| 请求算子 | DSH 实际可达 | 真相 |
+|---|---|---|
+| `TAIL_APPEND`（到运行时快照） | ✅ | 就是现在的 `context()` 路径 |
+| `APPEND_SYSTEM`（到系统提示） | ✅ | `section()`，内容变了就追加一条 system/message |
+| `S0_REPLACE` / `S1_REPLACE` / `SLOT_REPLACE` | ❌ | **没有原地替换通道**；只有"内容不变则不追加" |
+| `RETROACTIVE_INSERT` | ❌ | 需要历史改写，T3 也不给 |
+
+**这条修正为什么重要**：它把"缓存友好"的判据从"能不能替换"改成"**内容能不能保持逐字节不变**"。于是设计上的优化目标变了：
+
+- 不是"设计一个好的替换点"，而是"**让段的文本尽量少变**"；
+- 所以插件当前的做法（S1 不含每轮都变的内容、`includeCurrentRequest` 默认关）是**正确方向**，且现在是**架构级的必然**，不再是"权衡"。
+
+**代价**：段内容变化会永久累积（每变一次多一条消息）。缓解（三条，都已在插件里验证或实现）：
+1. 段文本按"字节不变"设计（去掉每轮变化的成分）；
+2. 槽只追加、只尾部淘汰（I5）；
+3. Z4 溢出时借宿主的 compaction 把累积段收掉（插件已实现"让位于宿主 + 冷却期"）。
+
+**需要你确认**：这条修正会写进 `memory-core` 的降级矩阵，替换 MCP 设计里 T3 的三格。MCP 实验的代码与文档我也同步改（它自己的 `injection.test.ts` 只测了 tail/segment 两种，未涉及 T3，所以代码不受影响）。
+
+> 待复核：上述源码来自 0.2.1-rc.3 的解包副本。当前安装的 DSH 版本不同（`app.asar.unpacked` 里只有 3 个原生包，其余在 asar 内）。**执行期第一件事是解包当前 asar 复核这两处**，若语义变了，矩阵随之改。
+
+---
+
+## 10. 数据落位与迁移
+
+### 10.1 落位
+
+```
+$MEMORY_HOME/                       # 默认按顺序探测：
+├── memories/                       #   1. 显式 --home / MEMORY_HOME
+│   ├── concepts/<label-or-hash>/*.md   # 2. $DSH_HOME/storages/dsh-level-memory（DSH 环境）
+│   ├── index/{fca_lattice.json, memory_registry.jsonl, version_map.jsonl}
+│   └── meta/{schema_version, strategy_version, embedding_model}
+├── log/sessions/<session_id>/      # 每会话 bare Git 仓库
+├── state/{state.json, active-session.json}
+├── index.sqlite                    # 派生索引，可删可重建
+└── harness/<profile-id>/           # 前端 B 的产物
+```
+
+**为什么不直接用 `~/.memory-mcp`**：DSH 用户的数据已经在该目录下有真实记忆，换目录等于"记忆消失"。默认复用，显式覆盖。
+
+### 10.2 迁移（最大风险项）
+
+从插件现状（`memory.db`）迁到新模型：
+
+```
+memory-core migrate --from-sqlite <path> [--dry-run] [--keep-source]
+```
+
+| 步骤 | 做什么 | 失败怎么办 |
+|---|---|---|
+| 1 | 只读打开源库；校验 `SCHEMA_VERSION` | 版本不符 → 拒绝并提示 |
+| 2 | 逐条读取 `memories`；按 `addr` 生成稳定 `memory_id` | 单条失败 → 记入 `migration_failures.jsonl`，继续 |
+| 3 | `kind` 原样保留；`facets = []`（要素，合法）；`gaze = 'none'` | — |
+| 4 | `status` 映射：active→active，superseded→superseded（保留链），tombstoned→tombstoned | — |
+| 5 | `weight` / `reinforce_count` / 时间戳原样保留 | — |
+| 6 | 写 markdown + 建索引 + 建 Git 事件（逐条 `memory.write`） | 索引失败只降级，内容已落盘 |
+| 7 | 输出对账报告：源条数 / 迁入 / 跳过 / 失败 | 报告不匹配 → 非零退出 |
+
+**为什么 `facets` 留空**：从 `body` 推导 facets 需要语义判断（受控词表 + 概念），自动推导会造出**错误的分类**，而错误分类比没有分类更糟（它会污染概念格的偏序）。要素是 D5-c 明确规定的**合法状态**，后续可用 `memory_gaze` 或离线再分类补上。
+
+**幂等**：以 `memory_id` 为键，重跑同一源库不会重复插入。
+**可回滚**：`--keep-source` 默认开；源库只读打开，一个字节都不写。
+
+### 10.3 兼容层
+
+旧 `addr`（`mem://dsh-plugin/<16hex>`）保留为别名（§6）。`ctx.memory` 服务缝的返回结构保持 v1 不变（`recall` / `query` / `budgets` / `stats` / `onChange`），避免破坏已有消费者。
+
+---
+
+## 11. 分期与验收判据
+
+| 期 | 内容 | 验收判据 |
+|---|---|---|
+| **P0** | `memory-core` 骨架（contract + content + log + index + gate + inject，先不做 FCA）；插件改为 import core，**行为不变**；`migrate` | 插件的 549 测试**全部保持绿**（改造不该改行为）；`migrate --dry-run` 在真实库上对账一致；`index rebuild` 后 549 测试仍绿 |
+| **P1** | FCA 分类接入 core（移植 `classify/*`）；`retrieve` 换成四通道 + RRF，`lexical` 用插件的中文 bigram；插件检索行为切到新通道 | `classification` 的 11 条断言（A1–A10）全绿；插件召回在 `mnemon-recall-zh-24` 上**不低于**当前 75.0%（不许退步）；`index rebuild` 幂等 |
+| **P2** | MCP 前端（移植 `server/*` + `harness/*`）；profile 编译器 + doctor；hook CLI | `memory-mcp doctor dsh` 七项（`dump-config` 可 skip）；MCP 握手 + 11 工具全通；两个前端读**同一个** `$MEMORY_HOME` 且互不干扰 |
+| **P3** | 收尾：`ctx.memory` 缝暴露新能力、文档、缺陷记录 | 两个前端的能力表与降级矩阵一致；文档三者（设计/实现/验收）无矛盾 |
+
+**每个 P 的硬门槛**：`npm test` 全绿 + `node --check` 全过 + 文档同步更新。这条沿用 MCP 实验 `AGENTS.md` 的纪律。
+
+---
+
+## 12. 风险与回滚
+
+| 风险 | 影响 | 缓解 |
+|---|---|---|
+| 迁移损坏用户记忆 | **最高**（不可逆） | 源库只读 + dry-run + 幂等 + 对账报告 + `--keep-source` |
+| 插件行为回归 | 高 | 549 测试是基线；P0 的验收判据就是"行为不变" |
+| 双前端写同一 `$MEMORY_HOME` 冲突 | 中 | 单写者锁（`state/state.json` O_EXCL）+ 索引 WAL + 迁移期只允许一个前端启动 |
+| Git spawn 拖慢写路径 | 中 | `logMount=batch`（默认）；写路径只等文件+索引 |
+| 移植 TS→JS 引入静默 bug | 中 | 移植后**用 MCP 实验的 83 条测试跑 JS 版**（测试作为一致性 oracle） |
+| 降级矩阵与真实宿主不符 | 中 | §9 的复核步骤；`doctor` 对比"前端声明的降级"与"后端自报的降级" |
+
+**回滚**：每个 P 结束打 tag；`packages/dsh-level-memory@0.2.x` 保持可安装、可运行（P0 完成后先双轨一段时间，`memory.core: legacy|next` 开关切换）。
+
+---
+
+## 13. 待你拍板
+
+| # | 问题 | 我的建议 | 若你不同意的代价 |
+|---|---|---|---|
+| **Q1** | 存储真相改成 markdown + Git（K1）？写路径会变慢（每条 2 次 git spawn，可用 `logMount=batch` 缓解） | **接受** | 不接受就只能继续 sqlite-only，"删库即删记忆"的单点保留 |
+| **Q2** | `kind` 与 `facets` 正交共存（K2）？ | **接受** | 不接受要选一套，丢掉生命周期或检索结构之一 |
+| **Q3** | core 语言用纯 JS + JSDoc（K5）？代价是移植 6.5k 行 TS | **接受** | 用 TS 则要引入构建，且 npm 发布形态非常规 |
+| **Q4** | 迁移策略：自动迁移 / 只读兼容 / 暂不迁移？ | **自动 + dry-run + 保留源库** | 只读兼容则双存储长期并存；暂不迁移则新模型拿不到旧数据 |
+| **Q5** | 包结构：三个包（core + 2 前端）还是单包多入口？ | **三个包** | 单包会让"前端 B 拖进 DSH 依赖"，违背依赖方向 |
+| **Q6** | §9 的降级矩阵修正（DSH 无原地替换通道）是否接受？ | **接受并改矩阵** | 不接受则设计里会保留一格达不到的"能力"，doctor 会永远报不一致 |
+
+附加确认项（不问就按默认做）：
+
+- 保留 `mem://dsh-plugin/<16hex>` 作为地址别名（不换主键）。
+- `ctx.memory` 服务缝保持只读 + v1 返回结构。
+- MCP 前端**不做**自动抽取（诚实标注为能力缺失，不静默）。
+- `sensitive: true` 的记忆默认不进自动注入（沿用 MCP 设计 §8）。
+
+---
+
+## 附录：与两份源设计的映射
+
+| 源设计条目 | 本设计落点 | 状态 |
+|---|---|---|
+| S 1.1–1.6 六层 | §4 core 模块划分 | 继承 |
+| S 2.2 一会话一 Git 仓库 | §4.1 `log/sessions/<id>` | 继承 |
+| S 2.3 日志格式 / 2.4 写入路径 | §7.1 ⑤（事件放 commit message） | 继承 MCP 实验的优化 |
+| S 2.5–2.6 分支 / 合并 | `log` 模块（append/fork/merge/checkout） | 继承 |
+| S 3.3 记忆条目格式 | §6 统一模型 | 继承 + 加 `kind` 轴 |
+| S 3.6 FCA 目录与格 | §5 K2 + FCA 引擎 | 继承 |
+| S 4.x 索引层 | §4 `index/`（可丢弃重建） | 继承 |
+| S 5.x 三层检索 + RRF | §7.2 四通道 | 继承 + 加中文分词 |
+| S 6 投影层 | §7.3 注入编译器 | 继承 + 加价值/预算模型 |
+| I 2 不变式 I1–I8 | §7 injcet + invariant 监视 | 继承 |
+| I 10 注入槽 / 三条路径 | §7.3 + 降级矩阵 | 继承 + §9 修正 |
+| I 11.3 Z4 溢出 | 前端 A（借宿主 compaction） | 已实现 |
+| I 12 Z2 缓存观测 | 前端 A（core 只要 `CacheContext`） | 已实现 |
+| I 15.2.3 降级规则 | §9 矩阵 | 继承 + 修正 |
