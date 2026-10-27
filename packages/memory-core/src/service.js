@@ -36,8 +36,49 @@ import { normalizeFacets, normalizeWriteRequest } from './contract/types.js'
 import { MemoryStore } from './content/store.js'
 import { evaluateWrite, gateAuditRecord } from './gate/write.js'
 import { compileInjectionPlan } from './inject/compiler.js'
+import { ClassificationEngine } from './classify/engine.js'
 import { MemoryIndex, candidateIdFor } from './index/sqlite.js'
 import { SessionLogManager } from './log/git-log.js'
+
+/**
+ * 检索策略版本。改了路由/融合规则就升版本，便于对比不同算法的读数。
+ */
+export const STRATEGY_VERSION = '1.1.0'
+
+/**
+ * 通道权重 —— 融合时各通道的分量。
+ *
+ * ## 为什么要权重而不是"命中通道越多越好"
+ *
+ * 早期实现里每个通道等权，于是"两个通道都命中"（2/4 = 0.5）
+ * 总是压过"一个通道命中"（1/4 = 0.25）——即使前者是弱命中、后者是精确命中。
+ *
+ * 实测后果：查"装依赖用哪个包管理器"时，一条关于**零依赖原则**的记忆
+ * 通过别名"依赖"命中 `domain:deps`，与真正讲 pnpm 的那条同分，
+ * 只靠 id 排序偶然胜出，top1 从 87.5% 掉到 79.2%。
+ *
+ * 所以给 lexical 更高权重：**词面证据比概念路由更精确**。
+ * 别名表是受控映射，能召回但不够准；词面命中虽然窄，但一旦命中就很可靠。
+ *
+ * 这组数字来自 `eval/cli.mjs` 的实测（24 题语料），改之前请重跑评测。
+ */
+export const CHANNEL_WEIGHTS = Object.freeze({
+  lexical: 1.0,
+  fca: 0.45,
+  exact: 1.0,
+  vector: 0.7,
+})
+
+/**
+ * RRF 常数。
+ *
+ * `k` 越小，名次差异越被放大。默认 60 是"弱化头部"的通用选择，
+ * 但我们的候选集很小（k*4 ≈ 32 条），60 会让第 1 名和第 5 名的分差
+ * 只有 1.6%——名次信号几乎被抹平，于是通道权重成了唯一决定因素。
+ *
+ * 取 10：第 1 名 1/11、第 5 名 1/15，差 24%，名次重新有意义。
+ */
+export const RRF_K = 10
 
 /**
  * 应用服务。
@@ -78,6 +119,15 @@ export class MemoryService {
     this.lastExtraction = undefined
     /** @type {number} 连续多少轮没有落库。 */
     this.turnsSinceWrite = 0
+    /**
+     * 分类引擎（惰性构建）。
+     *
+     * undefined = 还没建；
+ull = 构建失败（已降级）。
+     * 写入新记忆后要置回 undefined，否则新加的 facets 不会进格。
+     * @type {ClassificationEngine | null | undefined}
+     */
+    this.classifier = undefined
   }
 
   /**
@@ -189,6 +239,10 @@ export class MemoryService {
       eventType: existing === undefined ? 'memory.write' : 'memory.update',
       ...(existing === undefined ? {} : { supersedeId: String(existing.memory_id) }),
     })
+    // 分类器缓存失效：新写入的记忆可能带着新的 facets，不失效就永远进不了
+    // 概念格，于是 fca 通道对新内容视而不见 —— 而且**不会报错**，
+    // 只是检索悄悄变差。这类"缓存没失效"是最典型的静默错误。
+    this.classifier = undefined
     this.#audit(gateAuditRecord(decision, { memoryId: String(record.memory_id), kind: normalized.kind, turn }))
 
     // 转正的候选要清掉，避免同一个观察项反复被转正。
@@ -214,10 +268,19 @@ export class MemoryService {
   /**
    * 召回（四通道骨架；P0 只实现 exact / lexical / fca，vector 留接口）。
    *
+   * ## fca 通道怎么工作
+   *
+   * 1. 用分类引擎把**查询文本**路由到概念（`matchText`）；
+   * 2. 取这些概念**连同全部后代**（"这类东西"比"这一个东西"更有用）；
+   * 3. 用概念 id 查索引，得到命中的记忆。
+   *
+   * 这一步的意义：题面里没出现 "pnpm" 三个字，但提到"装依赖的包管理器"时，
+   * `domain:build` 这个概念的外延能把它找出来——那是纯词面检索做不到的。
+   *
    * @param {object} request
    * @param {string} [request.query]
-   * @param {string[]} [request.conceptIds]
-   * @param {number} [request.k]
+   * @param {string[]} [request.conceptIds] 显式指定概念（优先于自动路由）。
+   * @param {number} [request.k] 
    * @param {{ scope: string, scope_key: string }[]} [request.scopes]
    * @param {boolean} [request.includeSensitive]
    * @returns {import('./contract/types.js').SearchResult}
@@ -251,8 +314,13 @@ export class MemoryService {
       for (const hit of lexical) record(hit.memory_id, 'lexical', hit.rank)
     }
 
-    if (Array.isArray(request.conceptIds) && request.conceptIds.length > 0) {
-      const fca = this.index.searchConcepts(request.conceptIds, {
+    // ── fca 通道 ──
+    //
+    // 概念来源有两种：调用方显式给的，以及从查询文本自动路由的。
+    // 显式给的优先——那是调用方明确的意图。
+    const conceptIds = this.#resolveConcepts(request)
+    if (conceptIds.length > 0) {
+      const fca = this.index.searchConcepts(conceptIds, {
         limit: k * 4,
         ...(request.scopes === undefined ? {} : { scopes: request.scopes }),
         includeSensitive,
@@ -285,11 +353,70 @@ export class MemoryService {
 
     return {
       candidates,
-      strategy_version: '1.0.0',
+      strategy_version: STRATEGY_VERSION,
       channels,
       classified: channels.includes('fca'),
-      concept_ids: request.conceptIds ?? [],
+      concept_ids: conceptIds,
       took_ms: Date.now() - started,
+    }
+  }
+
+  /**
+   * 解析本次查询要用哪些概念。
+   *
+   * @param {{ query?: string, conceptIds?: string[] }} request
+   * @returns {string[]}
+   * @private
+   */
+  #resolveConcepts(request) {
+    // 显式指定：直接用（调用方知道自己在找什么）。
+    if (Array.isArray(request.conceptIds) && request.conceptIds.length > 0) {
+      return [...new Set(request.conceptIds)]
+    }
+    if (typeof request.query !== 'string' || request.query.trim().length === 0) return []
+    const classifier = this.#classifier()
+    if (classifier === null) return []
+
+    // 自动路由：取最匹配的若干个概念，并展开各自的后代。
+    //
+    // 为什么展开后代：`domain:build` 与 `domain:build, tool:pnpm` 是父子关系，
+    // 查"构建相关"时更具体的那些概念也该被算进来。取前 3 个匹配是为了
+    // 避免一次查询把大半个格都算进外延（那会让 fca 通道失去区分度）。
+    const matches = classifier.matchText(request.query).slice(0, 3)
+    /** @type {Set<string>} */
+    const expanded = new Set()
+    for (const match of matches) {
+      for (const id of classifier.subtree(match.conceptId)) expanded.add(id)
+    }
+    return [...expanded].sort()
+  }
+
+  /**
+   * 取分类引擎（惰性构建，索引变更后失效）。
+   *
+   * @returns {import('./classify/engine.js').ClassificationEngine | null}
+   * @private
+   */
+  #classifier() {
+    if (this.classifier !== undefined) return this.classifier
+
+    try {
+      const observations = []
+      // 从内容层扫一遍拿 facets——这是重建路径，不依赖索引里的 concept_id
+      // （索引可丢，分类也必须能从 markdown 恢复）。
+      const scanned = this.store.scan()
+      for (const record of scanned.records) {
+        const facets = Array.isArray(record.facets) ? record.facets : []
+        if (facets.length === 0) continue
+        observations.push({ memory_id: String(record.memory_id), facets: facets.map(String) })
+      }
+      this.classifier = ClassificationEngine.build(observations)
+      return this.classifier
+    } catch (error) {
+      // 分类起不来只是少一个通道，不代表检索不可用。
+      this.#degrade('classifier-build', error)
+      this.classifier = null
+      return null
     }
   }
 
@@ -635,17 +762,57 @@ function hashShort(text) {
 /**
  * RRF 融合（服务层的本地实现，避免与编译器耦合）。
  *
+ * 加权版本：每个通道按 `CHANNEL_WEIGHTS` 加权后相加，再归一。
+ *
  * @param {Record<string, number>} ranks
  * @param {number} [k]
  * @param {number} [channelCount]
  * @returns {number}
  */
-function fuse(ranks, k = 60, channelCount = 4) {
+function fuse(ranks, k = rrfK(), channelCount = 4) {
   let score = 0
-  for (const rank of Object.values(ranks)) {
+  for (const [channel, rank] of Object.entries(ranks)) {
     if (!Number.isFinite(rank) || rank < 1) continue
-    score += 1 / (k + rank)
+    const weight = channelWeight(channel)
+    score += weight / (k + rank)
   }
+  // 上界：全部通道都以权重 1 排在第一位。
   const upperBound = Math.max(1, channelCount) / (k + 1)
   return Math.min(1, Math.max(0, score / upperBound))
+}
+
+/**
+ * 取通道权重。
+ *
+ * 允许用环境变量覆盖（`MC_WEIGHT_LEXICAL` / `MC_WEIGHT_FCA`），
+ * 仅供 `eval/sweep.mjs` 做参数扫描；正常运行时读 `CHANNEL_WEIGHTS`。
+ *
+ * 为什么要留这个口子：调权重必须靠数据，而数据来自跑评测。
+ * 没有覆盖机制就只能改源码再跑，那既慢又容易把临时试验值
+ * 漏进提交。扫描脚本用完即弃，默认值始终以 `CHANNEL_WEIGHTS` 为准。
+ *
+ * @param {string} channel
+ * @returns {number}
+ */
+function channelWeight(channel) {
+  const envKey = `MC_WEIGHT_${channel.toUpperCase()}`
+  const override = process.env[envKey]
+  if (override !== undefined && override.length > 0) {
+    const value = Number(override)
+    if (Number.isFinite(value) && value >= 0) return value
+  }
+  return CHANNEL_WEIGHTS[channel] ?? 0.5
+}
+
+/**
+ * 取 RRF 常数（同样允许扫描覆盖）。
+ * @returns {number}
+ */
+function rrfK() {
+  const override = process.env.MC_RRF_K
+  if (override !== undefined && override.length > 0) {
+    const value = Number(override)
+    if (Number.isFinite(value) && value > 0) return value
+  }
+  return RRF_K
 }

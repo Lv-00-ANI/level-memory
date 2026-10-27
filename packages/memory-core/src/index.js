@@ -89,7 +89,7 @@ export {
 export {
   DEFAULT_PREAMBLE,
   SEGMENT_ORDER,
-  STRATEGY_VERSION,
+  STRATEGY_VERSION as INJECTION_STRATEGY_VERSION,
   compileInjectionPlan,
   diffPlans,
   estimateTokens,
@@ -107,8 +107,26 @@ export { INDEX_SCHEMA_VERSION, MemoryIndex, buildMatchExpression, candidateIdFor
 // ── 事件日志 ──
 export { LOG_EVENT_TYPES, SessionLog, SessionLogManager, decodeEvent, encodeEvent } from './log/git-log.js'
 
+// ── FCA 分类 ──
+export {
+  DEFAULT_ALIASES,
+  DEFAULT_NAMESPACES,
+  MAX_ATOM_LENGTH,
+  atomsMentionedIn,
+  expandAliases,
+  isStrictSubset,
+  isSubset,
+  mentionsValue,
+  namespaceOf,
+  normalizeAtom,
+  parseAtom,
+  valueOf,
+} from './classify/atoms.js'
+export { FormalContext, conceptIdOf } from './classify/context.js'
+export { ClassificationEngine } from './classify/engine.js'
+
 // ── 服务层（两个前端唯一的入口）──
-export { MemoryService, hashContent, memoryIdFromContent } from './service.js'
+export { CHANNEL_WEIGHTS, RRF_K, STRATEGY_VERSION as RETRIEVAL_STRATEGY_VERSION, MemoryService, hashContent, memoryIdFromContent } from './service.js'
 
 // ── 迁移（旧库 → 统一模型）──
 export {
