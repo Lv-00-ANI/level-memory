@@ -160,6 +160,14 @@ export class MemoryService {
      * @type {{ turn: number, atom: string, reason: string }[]}
      */
     this.invalidFacets = []
+    /**
+     * 累计被清理掉的过期观察期候选数（U-CAP-04）。
+     *
+     * 这是个**只增不减**的计数器：它回答"观察期一共烂掉过多少内容"，
+     * 而 `candidateStats().total` 只回答"现在还有几条在观察"。
+     * 两个数一起看才知道观察期是不是形同虚设。
+     */
+    this.deferExpired = 0
     /** @type {{ action: string, code: string }[]} 闸门四态计数。 */
     this.gateCounts = { accept: 0, merge: 0, defer: 0, drop: 0 }
     /** @type {Record<string, unknown> | undefined} 最近一次抽取结果。 */
@@ -420,6 +428,16 @@ export class MemoryService {
 
     const turn = context.turn ?? 0
 
+    // 顺手清理过期的观察期候选（U-CAP-04）。
+    //
+    // 为什么放在写入路径而不是定时器：核心库不能假设有调度器（MCP 服务、
+    // 插件、测试里都可能没有）。写入是唯一必然发生的时机，而且清理一条
+    // SQLite DELETE 的代价可以忽略。
+    //
+    // 清理**之前先把每一条的下场写进审计**：直接 DELETE 会让候选无声消失，
+    // 事后没人能回答"那条为什么没转正"。
+    this.#sweepCandidates(turn)
+
     // ── ④ 按决定分流 ──
     if (decision.action === 'drop') {
       this.#audit(gateAuditRecord(decision, { kind: normalized.kind, turn }))
@@ -479,11 +497,16 @@ export class MemoryService {
     this.#audit(gateAuditRecord(decision, { memoryId: String(record.memory_id), kind: normalized.kind, turn }))
 
     // 转正的候选要清掉，避免同一个观察项反复被转正。
+    //
+    // **只删这一条**（U-CAP-04 的修复）。早先调的是
+    // `purgeExpiredCandidates(Number.MAX_SAFE_INTEGER)`，那会删掉**全部**
+    // 候选 —— 转正 A 的同时把还在观察期的 B、C、D 一起抹了，
+    // 而它们要重新观察两轮才能再进候选，用户完全不知道。
     if (candidate !== undefined) {
       try {
-        this.index.purgeExpiredCandidates(Number.MAX_SAFE_INTEGER)
+        this.index.removeCandidate(candidateId)
       } catch {
-        // 清理失败不影响写入结果。
+        // 清理失败不影响写入结果：候选还在，最多重复转正一次（幂等）。
       }
     }
 
@@ -1422,6 +1445,16 @@ export class MemoryService {
       extraction: this.lastExtraction ?? { code: EXTRACTION_CODES.NO_NEW_CONTENT },
       turnsSinceWrite: this.turnsSinceWrite,
       degradations: [...this.degradations],
+      /**
+       * 观察期候选的现状。
+       *
+       * `deferExpired` 是累计值（只增），`total` 是当前值 ——
+       * 只看 `total` 会以为观察期在正常工作，而它可能一直在烂。
+       */
+      candidates: {
+        total: this.index.candidateStats().total,
+        deferExpired: this.deferExpired,
+      },
       /** 被丢弃的非法 facet（最多最近 32 条，`facets` 只留计数便于读数）。 */
       invalidFacets: {
         dropped: this.invalidFacets.length,
@@ -1586,6 +1619,56 @@ export class MemoryService {
       )
     }
     return result
+  }
+
+  /**
+   * 清理已过期的观察期候选，并给每一条写下场审计。
+   *
+   * ## 为什么要审计，而不只是删
+   *
+   * 观察期候选是"模型说了一件事，但我们不确定，先观察两轮"。它过期意味着
+   * **这条内容被永久丢弃了**。如果只是 DELETE，事后完全查不到发生过这件事：
+   *
+   * - 用户问"我明明说过 X" → 无从回答
+   * - 调闸门阈值时 → 不知道有多少内容卡在观察期烂掉了
+   *
+   * 所以每一条都要落 `gate-drop-defer-expired` 审计，带内容摘要与观察了多久。
+   *
+   * @param {number} turn 当前轮次。
+   * @returns {{ purged: number, expired: { memory_id: string, body: string }[] }}
+   */
+  #sweepCandidates(turn) {
+    /** @type {{ memory_id: string, body: string }[]} */
+    const expired = []
+    try {
+      for (const row of this.index.expiredCandidates(turn)) {
+        expired.push({ memory_id: String(row.memory_id), body: String(row.body) })
+        this.#audit({
+          at: this.now(),
+          event: 'write.gate',
+          action: 'drop',
+          code: GATE_CODES.DROPPED_DEFER_EXPIRED,
+          reason: `observation window expired after ${Number(row.expires_turn) - Number(row.first_turn)} turns with ${Number(row.sightings)} sighting(s)`,
+          candidate_id: String(row.memory_id),
+          kind: String(row.kind),
+          turn,
+          sightings: Number(row.sightings),
+          first_turn: Number(row.first_turn),
+          expires_turn: Number(row.expires_turn),
+          // 内容摘要而不是全文：审计要能认出是哪条，但不必留完整副本
+          // （正文本来就只在 markdown；候选从未落盘过）。
+          excerpt: String(row.body).slice(0, 120),
+        })
+      }
+      const purged = this.index.purgeExpiredCandidates(turn)
+      if (purged > 0) this.deferExpired += purged
+      return { purged, expired }
+    } catch (error) {
+      // 清理失败不该让写入失败 —— 但必须留下痕迹，否则"候选永不清理"
+      // 会重新变成一个静默缺陷。
+      this.#degrade('candidate-sweep', error)
+      return { purged: 0, expired }
+    }
   }
 
   /**

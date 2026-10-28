@@ -134,13 +134,13 @@ export const GATE_CODES = Object.freeze({
   /**
    * 观察期结束仍未复现。
    *
-   * @unimplemented(U-CAP-04) **core 没有实现 defer 过期清理**：
-   * `purgeDeferred` 只存在于插件的 legacy 后端（`backend/sqlite.js`），
-   * 而且它写审计时用的是硬编码的 `decision: 'PURGE'`，没使用这个码。
+   * 已落地（U-CAP-04）：`MemoryService` 在每次写入时清理过期候选，
+   * 且**先写这个码的审计再删** —— 直接 DELETE 会让内容无声消失，
+   * 事后没人能回答"那条为什么没转正"。
    *
-   * 所以 `next` 路径（走 core）的观察期候选**永不清理**——这是真的缺口，
-   * 不是"声明多余"。补法：把 `purgeCandidates` 移进 core，清理时用这个码
-   * 写审计。见 `docs/未完成清单.md` 的 `U-CAP-04`。
+   * 审计里带 `excerpt`（内容摘要）、`sightings`（观察了几次）、
+   * `expires_turn`。读数见 `stats().candidates.deferExpired`（累计值，
+   * 与 `total` 是两件事：前者回答"烂掉过多少"，后者回答"现在还有几条"）。
    */
   DROPPED_DEFER_EXPIRED: 'gate-drop-defer-expired',
 })

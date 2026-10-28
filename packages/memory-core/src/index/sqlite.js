@@ -667,6 +667,40 @@ export class MemoryIndex {
   }
 
   /**
+   * 列出已过期、但还没被清理的候选。
+   *
+   * 与 `purgeExpiredCandidates` 分开：先查再删，才能**在删除前**把
+   * 每一条的下场写进审计（`gate-drop-defer-expired`）。直接 DELETE 的
+   * 话，一条候选无声消失，事后没人能回答"那条为什么没转正"。
+   *
+   * @param {number} currentTurn
+   * @returns {{ memory_id: string, body: string, kind: string, sightings: number, first_turn: number, last_turn: number, expires_turn: number }[]}
+   */
+  expiredCandidates(currentTurn) {
+    const db = this.#handle()
+    return db
+      .prepare('SELECT * FROM memory_candidate WHERE expires_turn < ? ORDER BY expires_turn')
+      .all(currentTurn)
+  }
+
+  /**
+   * 删掉**一个**候选（转正之后用）。
+   *
+   * 为什么需要这个：早先转正后调用的是 `purgeExpiredCandidates(MAX_SAFE_INTEGER)`，
+   * 那会删掉**全部**候选 —— 转正一条 A，就把同时还在观察期的 B、C、D 一起
+   * 抹掉。于是那些内容要重新观察两轮才能再进候选，而用户完全不知道。
+   * 这是个静默的、影响所有并发观察项的缺陷。
+   *
+   * @param {string} memoryId
+   * @returns {number} 删除条数（0 或 1）。
+   */
+  removeCandidate(memoryId) {
+    const db = this.#handle()
+    const result = db.prepare('DELETE FROM memory_candidate WHERE memory_id = ?').run(memoryId)
+    return Number(result.changes ?? 0)
+  }
+
+  /**
    * 清理过期的候选。
    * @param {number} currentTurn
    * @returns {number} 清理条数。
