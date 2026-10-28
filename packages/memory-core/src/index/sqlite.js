@@ -541,6 +541,76 @@ export class MemoryIndex {
   }
 
   /**
+   * 词面通道的**资格诊断**（U-P2-09）。
+   *
+   * ## 它回答什么问题
+   *
+   * 资格（`status` / `scope` / `sensitive`）是 SQL 里的 `WHERE`，
+   * 所以不合格的行**根本进不了候选集** —— 正确，但不可见。
+   *
+   * 于是排障时最常撞上的一种困惑没有答案：「我明明记过这件事，为什么搜不到？」
+   * 是排名太靠后，还是资格把它挡在外面了？两者该查的地方完全不同。
+   *
+   * 这个方法把同一批命中按**被排除的原因**分组计数，于是那个问题有答案了。
+   *
+   * ## 为什么按需调用
+   *
+   * 它要多跑一条聚合查询（同样的 MATCH，但不算 LIMIT）。放在默认路径上
+   * 就是给每一次召回加一次全匹配扫描 —— 为了一个平时不看的读数付这个代价
+   * 不划算。所以只在 `diagnostics: true` 时调。
+   *
+   * @param {string} query
+   * @param {object} [options]
+   * @param {{ scope: string, scope_key: string }[]} [options.scopes]
+   * @returns {{ matched: number, eligible: number, out_of_scope: number, sensitive: number }}
+   */
+  lexicalEligibility(query, options = {}) {
+    const db = this.#handle()
+    const match = buildMatchExpression(query)
+    if (match === undefined) {
+      return { matched: 0, eligible: 0, out_of_scope: 0, sensitive: 0 }
+    }
+
+    const hasScopes = Array.isArray(options.scopes) && options.scopes.length > 0
+    const scopeTrue = hasScopes
+      ? `(${options.scopes.map(() => '(m.scope = ? AND m.scope_key = ?)').join(' OR ')})`
+      : '1'
+    const scopeArgs = hasScopes ? options.scopes.flatMap((scope) => [scope.scope, scope.scope_key]) : []
+
+    // ## 为什么这里**没有**「状态」这一类
+    //
+    // 状态（tombstoned / superseded）是在**索引维护时**生效的：
+    // `forget()` 直接 `index.remove()`，supersede 时旧行的 FTS 条目也一起没了。
+    // 所以失效记忆**根本不在 FTS 里** —— 它们不是"被排除"，是"不存在"。
+    //
+    // 一开始我确实加了一个 `inactive` 计数，然后发现它结构上永远为 0。
+    // 报一个恒为 0 的字段比不报更糟：读的人会以为"状态过滤没生效过"，
+    // 而真相是那一层根本不在这里。
+    //
+    // fca 通道确实在 SQL 里过滤 `status = {active}`，但那里没有等价的诊断需求
+    // （概念查询本来就只关心"当前属于这个概念的记忆"）。
+    const row = db
+      .prepare(
+        `SELECT
+           COUNT(*) AS matched,
+           SUM(CASE WHEN m.sensitive = 0 AND ${scopeTrue} THEN 1 ELSE 0 END) AS eligible,
+           SUM(CASE WHEN NOT ${scopeTrue} THEN 1 ELSE 0 END) AS out_of_scope,
+           SUM(CASE WHEN m.sensitive = 1 THEN 1 ELSE 0 END) AS sensitive
+         FROM memory_fts f
+         JOIN memory m ON m.memory_id = f.memory_id
+         WHERE memory_fts MATCH ?`,
+      )
+      .get(...scopeArgs, ...scopeArgs, match)
+
+    return {
+      matched: Number(row?.matched ?? 0),
+      eligible: Number(row?.eligible ?? 0),
+      out_of_scope: Number(row?.out_of_scope ?? 0),
+      sensitive: Number(row?.sensitive ?? 0),
+    }
+  }
+
+  /**
    * 按概念检索（`fca` 通道）。
    *
    * @param {string[]} conceptIds

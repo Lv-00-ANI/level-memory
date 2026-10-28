@@ -678,6 +678,52 @@ export class MemoryService {
       classified: channels.includes('fca'),
       concept_ids: conceptIds,
       took_ms: Date.now() - started,
+      // 资格诊断（U-P2-09）：只有显式要才跑，见 `lexicalEligibility` 的注释。
+      //
+      // 它回答的是排障时最常撞上的困惑：「我明明记过，为什么搜不到」——
+      // 是排名太靠后，还是资格把它挡在外面了？两者该查的地方完全不同。
+      ...(request.diagnostics === true ? { eligibility: this.#eligibilityReport(request, candidates, scopes) } : {}),
+    }
+  }
+
+  /**
+   * 组装资格诊断（U-P2-09）。
+   *
+   * ## 它给出什么
+   *
+   * | 字段 | 含义 |
+   * |---|---|
+   * | `matched` | 词面命中的**总**条数（不看资格） |
+   * | `eligible` | 其中资格通过的条数 |
+   * | `out_of_scope` / `sensitive` | 各自被挡掉多少条 |
+   * | `returned` | 这次实际返回几条 |
+   * | `excluded` | `matched - eligible` |
+   *
+   * `matched > returned` 时，看后三项就知道差额去哪了；三项都是 0 而差额
+   * 仍在，说明是**排序与 k 的限制**（该调 `k`，而不是查资格）。
+   *
+   * 这三类**可以重叠**（一条记忆可能既超范围又敏感），所以它们之和会大于
+   * `excluded`。这不是 bug，是"同一条被多个理由挡住"—— 硬凑成不重叠的
+   * 分解反而会误导。
+   *
+   * @param {{ query?: string, conceptIds?: string[] }} request
+   * @param {{ memory_id: string }[]} candidates 实际返回的候选。
+   * @param {{ scope: string, scope_key: string }[] | undefined} scopes
+   * @returns {Record<string, unknown>}
+   * @private
+   */
+  #eligibilityReport(request, candidates, scopes) {
+    try {
+      const base =
+        typeof request.query === 'string' && request.query.trim().length > 0
+          ? this.index.lexicalEligibility(request.query, scopes === undefined ? {} : { scopes })
+          : { matched: 0, eligible: 0, out_of_scope: 0, sensitive: 0 }
+      return { ...base, returned: candidates.length, excluded: base.matched - base.eligible }
+    } catch (error) {
+      // 诊断是只读的附加信息：它失败不该让召回失败，但必须说出来 ——
+      // 否则"诊断接口坏了"会表现成"一切正常，读数全是 0"。
+      this.#degrade('eligibility-diagnostics', error)
+      return { unavailable: true, reason: error instanceof Error ? error.message : String(error) }
     }
   }
 
