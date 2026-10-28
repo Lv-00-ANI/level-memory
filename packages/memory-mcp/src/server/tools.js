@@ -58,7 +58,11 @@ const MEMORY_READ_HARD_MAX_BYTES = 65536
 export const LOCAL_ERROR_CODES = Object.freeze({
   INVALID_REQUEST: 'E_INVALID_REQUEST',
   NOT_FOUND: 'E_NOT_FOUND',
-  CONCEPT_NOT_FOUND: 'E_CONCEPT_NOT_FOUND',
+  // CONCEPT_NOT_FOUND 已移出本表：它现在由 core 的 `getConcept()` 抛，
+  // 工具层不需要自己复制一份（U-ERR-02）。
+  //
+  // 这张表里**只剩**那些"工具层自己产生、core 不产生"的码 ——
+  // 那才是需要本地副本的理由。
 })
 
 /**
@@ -93,6 +97,13 @@ function argError(message) {
  * @param {string} message
  * @param {string} [code]
  * @returns {ToolArgsError}
+ */
+/**
+ * 造一个"东西不在"的错误。
+ *
+ * 默认码是 `E_NOT_FOUND`（记忆不存在）。第二个参数还在，但
+ * **概念不存在不再走它** —— 那个由 core 的 `getConcept()` 抛，
+ * 因为它需要带概念 id 的 details（U-ERR-02）。
  */
 function notFound(message, code = LOCAL_ERROR_CODES.NOT_FOUND) {
   const error = new ToolArgsError(message)
@@ -248,7 +259,14 @@ export function buildTools(service, options) {
           {
             body: requiredString(args, 'content'),
             kind: /** @type {any} */ (requiredString(args, 'kind')),
-            ...(optionalStringArray(args, 'facets') === undefined ? {} : { facets: optionalStringArray(args, 'facets') }),
+            ...(optionalStringArray(args, 'facets') === undefined
+              ? {}
+              : {
+                  // 入口**严格**：拼错的 facet 当场报 `E_INVALID_ATOM`，
+                  // 而不是让它落盘成一条永远匹配不上的死属性。
+                  // 校验逻辑在 core（`service.validateFacets`），工具层只负责调用。
+                  facets: service.validateFacets(optionalStringArray(args, 'facets'), { strict: true }).valid,
+                }),
             ...(optionalString(args, 'label') === undefined ? {} : { label: optionalString(args, 'label') }),
             ...(optionalStringArray(args, 'tags') === undefined ? {} : { tags: optionalStringArray(args, 'tags') }),
             ...(optionalBoolean(args, 'pin') === undefined ? {} : { pin: optionalBoolean(args, 'pin') }),
@@ -490,15 +508,16 @@ export function buildTools(service, options) {
           return { available: true, vocabulary: engine.context.atomFrequencies() }
         }
         if (concept !== undefined) {
-          const found = engine.get(concept)
-          if (found === undefined) throw notFound(`no concept with id ${concept}`, LOCAL_ERROR_CODES.CONCEPT_NOT_FOUND)
-          return {
-            available: true,
-            concept: { id: found.id, intent: found.intent, label: found.label ?? null },
-            parents: engine.parentsOf(found.id),
-            children: engine.childrenOf(found.id),
-            memories: engine.extent(found.id),
-          }
+          // 走 `service.getConcept()` 而不是自己拼返回形状（U-ERR-02 落地）。
+          //
+          // 早先这里是 `engine.get()` + 五个字段手工组装 —— 与 core 的
+          // `getConcept()` 是**同一份语义的两处实现**，改一边忘了另一边
+          // 就会让两个前端给出不同的 concept 形状。
+          //
+          // 现在它还会抛带码的 `CONCEPT_NOT_FOUND`（不是 `E_NOT_FOUND`）：
+          // 模型点名了一个不存在的概念，与"这条记忆不存在"是两回事，
+          // 它需要看到区别才知道该改概念名还是改 id。
+          return { available: true, ...service.getConcept(concept) }
         }
         return { available: true, stats: engine.stats(), roots: engine.allIds().filter((id) => engine.parentsOf(id).length === 0) }
       },

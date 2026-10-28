@@ -148,7 +148,12 @@ describe('错误码一致性：tools.js 的 LOCAL_ERROR_CODES 必须等于 core 
   })
 
   test('本地表非空（防止空表让上一条测试永远绿）', () => {
-    assert.ok(Object.keys(LOCAL_ERROR_CODES).length >= 3)
+    // 本地表**刻意收窄过**：`CONCEPT_NOT_FOUND` 在 U-ERR-02 之后由 core 的
+    // `getConcept()` 抛，工具层不再复制。所以下界从 3 降到 2。
+    //
+    // 留一个下界而不是删掉这条断言：这张表若变成空的，说明工具层已经不再
+    // 产生自己的错误码，那上面那条交叉校验也就失去意义了 —— 值得知道。
+    assert.ok(Object.keys(LOCAL_ERROR_CODES).length >= 2, `local code table shrank to ${Object.keys(LOCAL_ERROR_CODES).length}`)
   })
 
   test('工具抛出的错误用的是这些码，不是裸字符串', async () => {

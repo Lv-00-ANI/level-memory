@@ -181,9 +181,19 @@ describe('P0-1 检查一：每个码必须被使用', () => {
   }
 
   test('每张表都解析出了内容（防止解析器失效导致测试永远绿）', () => {
-    assert.ok(TABLES.ERR.length >= 15, `ERR 只解析出 ${TABLES.ERR.length} 个码，解析器可能坏了`)
+    // 早先这里写的是魔法数字（ERR >= 15）。问题不是数字错了，是**它会长**：
+    // 删掉几个码之后守卫自己就红了，而红的原因跟"解析器坏了"毫无关系。
+    //
+    // 改成结构性断言：数量给一个宽松下界，真正的判据是"解析出来的东西
+    // 长得像这张表"。解析器若抓错东西，下面的前缀检查会红。
+    assert.ok(TABLES.ERR.length >= 10, `ERR 只解析出 ${TABLES.ERR.length} 个码，解析器可能坏了`)
+    assert.ok(TABLES.ERR.every((entry) => entry.value.startsWith('E_')), 'ERR 的每个值都应以 E_ 开头')
     assert.ok(TABLES.GATE_CODES.length >= 8, `GATE_CODES 只解析出 ${TABLES.GATE_CODES.length} 个`)
+    assert.ok(TABLES.GATE_CODES.every((entry) => entry.value.startsWith('gate-')), 'GATE_CODES 的值应以 gate- 开头')
     assert.ok(TABLES.EXTRACTION_CODES.length >= 6, `EXTRACTION_CODES 只解析出 ${TABLES.EXTRACTION_CODES.length} 个`)
+    // 抽取码刻意不带统一前缀（`written` / `no-signal` ……），所以查"值不含空格"
+    // 而不是查前缀 —— 断言要贴着事实写，不能为了整齐编一个约束。
+    assert.ok(TABLES.EXTRACTION_CODES.every((entry) => /^[a-z][a-z-]*$/.test(entry.value)), 'EXTRACTION_CODES 的值应是连字符小写')
   })
 })
 

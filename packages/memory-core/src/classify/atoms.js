@@ -1,3 +1,4 @@
+import { ERR, MemoryError } from '../contract/errors.js'
 import { buildSynonymIndex, formsOf, mentionsAnyForm } from './synonyms.js'
 /**
  * 属性原子 —— FCA 的唯一自由输入（对应源设计的 `obs`）。
@@ -235,28 +236,45 @@ export function normalizeAtom(raw) {
  * @param {string} raw
  * @param {readonly string[]} [namespaces]
  * @returns {{ atom: string, namespace: string, value: string, provisional: boolean }}
- * @throws {TypeError} 语法不合法。
+ * @throws {MemoryError} 语法不合法（`code` = `ERR.INVALID_ATOM`）。
  */
 export function parseAtom(raw, namespaces = DEFAULT_NAMESPACES) {
   const atom = normalizeAtom(raw)
   const separator = atom.indexOf(':')
   if (separator <= 0 || separator === atom.length - 1) {
-    throw new TypeError(`invalid facet atom ${JSON.stringify(raw)}: use namespace:value, e.g. domain:build`)
+    // 用带码的 `MemoryError` 而不是 `TypeError`（U-ERR-01）：
+    // 前者让调用方能按 `code` 分支（模型也能读到稳定的码），
+    // 后者只能靠匹配错误文案 —— 那在措辞改一次之后就断了。
+    throw new MemoryError(
+      ERR.INVALID_ATOM,
+      `invalid facet atom ${JSON.stringify(raw)}: use namespace:value, e.g. domain:build`,
+      { atom: String(raw ?? '') },
+    )
   }
   const namespace = atom.slice(0, separator)
   const value = atom.slice(separator + 1)
   if (!NAMESPACE_RE.test(namespace)) {
-    throw new TypeError(`invalid facet namespace ${JSON.stringify(namespace)}: lowercase a-z, 0-9, -`)
+    throw new MemoryError(
+      ERR.INVALID_ATOM,
+      `invalid facet namespace ${JSON.stringify(namespace)}: lowercase a-z, 0-9, -`,
+      { atom, namespace },
+    )
   }
   if (!VALUE_RE.test(value)) {
     // 值允许任何文字（含中文），但不允许空白/冒号/逗号等分隔符。
-    throw new TypeError(
+    throw new MemoryError(
+      ERR.INVALID_ATOM,
       `invalid facet value ${JSON.stringify(value)}: must start with a letter or digit and contain only letters, digits, ".", "_" or "-" ` +
         '(no spaces, colons or commas)',
+      { atom, namespace, value },
     )
   }
   if (atom.length > MAX_ATOM_LENGTH) {
-    throw new TypeError(`facet atom too long (${atom.length} > ${MAX_ATOM_LENGTH})`)
+    throw new MemoryError(
+      ERR.INVALID_ATOM,
+      `facet atom too long (${atom.length} > ${MAX_ATOM_LENGTH})`,
+      { atom, length: atom.length, max: MAX_ATOM_LENGTH },
+    )
   }
   return { atom, namespace, value, provisional: !namespaces.includes(namespace) }
 }
@@ -279,6 +297,54 @@ export function namespaceOf(atom) {
 export function valueOf(atom) {
   const separator = atom.indexOf(':')
   return separator > 0 ? atom.slice(separator + 1) : atom
+}
+
+/**
+ * 把一组 facet 分成「合法」与「不合法」两堆（U-ERR-01 的落点）。
+ *
+ * ## 为什么写入路径需要它
+ *
+ * 早先 `normalizeFacets` 只做 trim / 去重 / 排序，**不校验语法**。于是
+ * `facets: ['build']`（缺冒号）会被原样接收：
+ *
+ * - 落盘成一个裸属性 `build`
+ * - 分类器把它当**不透明字符串**，所以不报错
+ * - 但它永远匹配不上任何按 namespace 的过滤 —— 也就是说，
+ *   **这条 facet 是死的，而模型以为它分类成功了**
+ *
+ * 这正是本项目最不喜欢的形态：没有报错、没有降级记录、只是不生效。
+ *
+ * ## 为什么"丢弃"而不是"抛错"
+ *
+ * 写入路径上抛错会让**整条记忆**丢失（模型辛苦总结的一段话，因为一个拼错的
+ * facet 没了）。相比之下，丢一个 facet 只损失一点可检索性。
+ *
+ * 所以这里是**宽容的**：坏 facet 被丢掉并计数（进 `stats().invalidFacets`），
+ * 记忆照常写入。想要"立刻报错"的调用方（例如 MCP 工具）应当在**入口**先用
+ * `parseAtom` 校验，那样模型能当场看到 `E_INVALID_ATOM` 并改。
+ *
+ * 一句话：**入口严格，落盘宽容，两处都可观测。**
+ *
+ * @param {readonly string[]} facets 已经过 `normalizeFacets` 的数组。
+ * @returns {{ valid: string[], invalid: { atom: string, reason: string }[] }}
+ */
+export function partitionFacets(facets) {
+  /** @type {string[]} */
+  const valid = []
+  /** @type {{ atom: string, reason: string }[]} */
+  const invalid = []
+
+  for (const raw of facets ?? []) {
+    const atom = String(raw ?? '')
+    try {
+      const parsed = parseAtom(atom)
+      valid.push(parsed.atom)
+    } catch (error) {
+      invalid.push({ atom, reason: error instanceof Error ? error.message : String(error) })
+    }
+  }
+
+  return { valid, invalid }
 }
 
 /**

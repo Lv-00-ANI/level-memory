@@ -47,7 +47,8 @@ import { MemoryIndex, candidateIdFor } from './index/sqlite.js'
 import { SessionLogManager } from './log/git-log.js'
 import { HashEmbedder } from './retrieve/vector.js'
 import { classifyShape } from './shape/classify.js'
-import { DEFAULT_ALIASES } from './classify/atoms.js'
+import { conceptIdOf } from './classify/context.js'
+import { DEFAULT_ALIASES, parseAtom, partitionFacets } from './classify/atoms.js'
 import { ALIAS_FACET, aliasesFromRecords, mergeAliases, toPhraseIndex } from './classify/aliases.js'
 import { DocStore } from './docs/store.js'
 import { hashPassage } from './docs/anchor.js'
@@ -150,6 +151,15 @@ export class MemoryService {
     this.scopeKeyState = undefined
     /** @type {string[]} 降级说明（索引/日志不可用时会积累）。 */
     this.degradations = []
+    /**
+     * 被丢弃的**非法 facet**（最近 32 条）。
+     *
+     * 与 `degradations` 分开记：降级说的是"某个能力没了"，这个是
+     * "某个输入被拒了一部分"。混在一起会让 `degradations` 被高频的
+     * facet 拼写错误淹没，真正的能力降级反而看不见。
+     * @type {{ turn: number, atom: string, reason: string }[]}
+     */
+    this.invalidFacets = []
     /** @type {{ action: string, code: string }[]} 闸门四态计数。 */
     this.gateCounts = { accept: 0, merge: 0, defer: 0, drop: 0 }
     /** @type {Record<string, unknown> | undefined} 最近一次抽取结果。 */
@@ -340,6 +350,28 @@ export class MemoryService {
     // 作用域键别名化（P1-6）：必须在规范化**之后** —— 别名要建立在规范化结果上，
     // 否则同一路径的不同写法会得到不同别名，记忆就分裂成多个作用域了。
     normalized.scope_key = this.#aliasScopeKey(normalized.scope, normalized.scope_key)
+
+    // ── ①b facet 语法校验（U-ERR-01 的落点）──
+    //
+    // 早先 `normalizeFacets` 只做 trim / 去重 / 排序，**不校验语法**。于是
+    // `facets: ['build']`（缺冒号）会被原样接收：分类器把它当不透明字符串，
+    // 一切看起来正常，但它永远匹配不上按 namespace 的查询 —— 那条 facet 是死的。
+    //
+    // 这里**丢弃**坏 facet 而不是抛错：抛错会让整条记忆丢失（模型总结的一段话
+    // 因为一个拼错的 facet 没了），而丢一个 facet 只损失一点可检索性。
+    // 丢弃的条数与原因进 `stats().invalidFacets`，是可观测的。
+    //
+    // 入口（MCP 工具）另有严格校验，让模型能当场看到 `E_INVALID_ATOM`。
+    if (normalized.facets.length > 0) {
+      const { valid, invalid } = partitionFacets(normalized.facets)
+      if (invalid.length > 0) {
+        this.invalidFacets.push(...invalid.map((entry) => ({ turn: context.turn ?? 0, ...entry })))
+        // 只留最近 32 条：这是一个"最近发生了什么"的排障读数，不是审计日志。
+        if (this.invalidFacets.length > 32) this.invalidFacets.splice(0, this.invalidFacets.length - 32)
+        for (const entry of invalid) this.#degrade('facet-dropped', new Error(`${entry.atom}: ${entry.reason}`))
+      }
+      normalized.facets = valid
+    }
 
     // ── ② 判重（供闸门决定 MERGE）与观察期查询 ──
     const contentHash = hashContent(normalized)
@@ -1390,6 +1422,11 @@ export class MemoryService {
       extraction: this.lastExtraction ?? { code: EXTRACTION_CODES.NO_NEW_CONTENT },
       turnsSinceWrite: this.turnsSinceWrite,
       degradations: [...this.degradations],
+      /** 被丢弃的非法 facet（最多最近 32 条，`facets` 只留计数便于读数）。 */
+      invalidFacets: {
+        dropped: this.invalidFacets.length,
+        recent: this.invalidFacets.slice(-5).map((entry) => ({ atom: entry.atom, turn: entry.turn })),
+      },
       /**
        * 作用域键的别名化状态（P1-6）。
        *
@@ -1519,6 +1556,139 @@ export class MemoryService {
     this.index.remove(id)
 
     return { forgotten: true, memory_id: id, version: nextVersion }
+  }
+
+  /**
+   * 校验一组 facet（U-ERR-01 的严格入口）。
+   *
+   * ## 与写入路径的分工
+   *
+   * | 场景 | 行为 | 理由 |
+   * |---|---|---|
+   * | `write()` 内部 | **丢弃**坏 facet，记忆照常写入 | 不能因为一个拼错的 facet 丢掉整条记忆 |
+   * | `validateFacets(..., { strict: true })` | **抛 `INVALID_ATOM`** | 入口（工具调用）要立刻告诉模型哪几个写错了，它才能改 |
+   *
+   * 两者共用同一份判断（`partitionFacets` → `parseAtom`），所以不会分叉。
+   *
+   * @param {readonly string[]} facets
+   * @param {{ strict?: boolean }} [options]
+   * @returns {{ valid: string[], invalid: { atom: string, reason: string }[] }}
+   * @throws {MemoryError} `strict: true` 且有不合法项时，`code` = `ERR.INVALID_ATOM`
+   */
+  validateFacets(facets, options = {}) {
+    const result = partitionFacets(Array.isArray(facets) ? facets.map(String) : [])
+    if (options.strict === true && result.invalid.length > 0) {
+      const listed = result.invalid.map((entry) => `${JSON.stringify(entry.atom)} (${entry.reason})`).join('; ')
+      throw new MemoryError(
+        ERR.INVALID_ATOM,
+        `invalid facet atom(s): ${listed}`,
+        { atoms: result.invalid.map((entry) => entry.atom) },
+      )
+    }
+    return result
+  }
+
+  /**
+   * 取一个概念（FCA 的外延）。
+   *
+   * ## 两种 id 形态都接受
+   *
+   * 概念有两个"名字"，指的是同一个东西：
+   *
+   * | 形态 | 例 | 从哪来 |
+   * |---|---|---|
+   * | **哈希 id** | `c_9f2a1b3c4d5e6f70` | `write()` 的返回、`recall()` 的结果 |
+   * | **原子列表** | `domain:build,tool:pnpm` | 模型自然会说出的形式 |
+   *
+   * 早先只认哈希 —— 于是 `memory_lattice` 的 `concept` 参数（文档写的是
+   * "Concept id"）在模型传人话形式时**永远查不到**。那是"文档说的形态"与
+   * "实现认的形态"不一致，属于最难查的一类。
+   *
+   * 现在两种都收：形如 `c_<16hex>` 就当哈希，否则按原子列表解析后现算哈希。
+   *
+   * ## 为什么这个方法是**抛错**而不是返回 undefined
+   *
+   * 与 `get(memoryId)` 的区别不在实现，在**语义**：
+   *
+   * | 调用 | 查不到时 | 为什么 |
+   * |---|---|---|
+   * | `get(memoryId)` | 返回 `undefined` | id 是系统生成的，查不到就是没有 —— 调用方自己判断 |
+   * | `getConcept(...)` | **抛 `CONCEPT_NOT_FOUND`** | 概念是调用方**点名**的；点名了不存在的概念是调用方的错，不是"空结果" |
+   *
+   * 这个区分有实际后果：模型传错概念名时它要看到"没有这个概念"，
+   * 而不是一个空列表 —— 那会让它以为"这个概念没有记忆"。
+   *
+   * ## 分类器不可用时
+   *
+   * `#classifier()` 可能返回 `null`（构建失败，已进 `degradations`）。那时
+   * **不是**"这个概念不存在" —— 是"连格都没有"。所以 `details.reason` 标成
+   * `classifier-unavailable`，与 `unknown-concept` 分开。
+   *
+   * @param {string} conceptIdOrAtoms 哈希 id（`c_...`）或逗号分隔的原子列表。
+   * @returns {{ id: string, label: string | null, intent: number, parents: string[], children: string[], memories: string[] }}
+   * @throws {MemoryError} `code` = `ERR.CONCEPT_NOT_FOUND`
+   */
+  getConcept(conceptIdOrAtoms) {
+    this.open()
+    const raw = String(conceptIdOrAtoms ?? '').trim()
+    if (raw.length === 0) {
+      throw new MemoryError(ERR.CONCEPT_NOT_FOUND, 'a concept id or an atom list is required', {
+        concept_id: raw,
+        reason: 'empty-input',
+      })
+    }
+
+    const classifier = this.#classifier()
+    if (classifier === null) {
+      throw new MemoryError(
+        ERR.CONCEPT_NOT_FOUND,
+        'no concept can be resolved because the classifier is unavailable (see memory_stats.degradations)',
+        { concept_id: raw, reason: 'classifier-unavailable' },
+      )
+    }
+
+    // 形态判定：哈希形状直接查，否则按原子列表现算。
+    let id = raw
+    if (!/^c_[0-9a-f]{16}$/.test(raw)) {
+      const atoms = raw
+        .split(',')
+        .map((part) => part.trim())
+        .filter((part) => part.length > 0)
+      /** @type {string[]} */
+      const normalized = []
+      for (const atom of atoms) {
+        try {
+          normalized.push(parseAtom(atom).atom)
+        } catch (error) {
+          // 原子不合法。调用方问的是**概念**，所以把错误翻成"概念解析不了"，
+          // 而不是把 `INVALID_ATOM` 抛出去 —— 那是"你给的原子写错了"，
+          // 与"这个查询问的是什么"不是一回事。
+          throw new MemoryError(
+            ERR.CONCEPT_NOT_FOUND,
+            `cannot resolve ${JSON.stringify(raw)} as a concept: ${error instanceof Error ? error.message : String(error)}`,
+            { concept_id: raw, reason: 'invalid-atom' },
+          )
+        }
+      }
+      id = conceptIdOf(normalized)
+    }
+
+    const found = classifier.get(id)
+    if (found === undefined) {
+      throw new MemoryError(
+        ERR.CONCEPT_NOT_FOUND,
+        `no concept with id ${JSON.stringify(id)}; it may not have been observed yet`,
+        { concept_id: id, requested: raw, reason: 'unknown-concept' },
+      )
+    }
+    return {
+      id: found.id,
+      label: found.label ?? null,
+      intent: Number(found.intent ?? 0),
+      parents: classifier.parentsOf(found.id),
+      children: classifier.childrenOf(found.id),
+      memories: classifier.extent(found.id),
+    }
   }
 
   // ══════════════════════════════════════════════════════════════

@@ -38,26 +38,38 @@ export const ERR = Object.freeze({
   // ── 存在性 ──────────────────────────────────────────────────
   /** 指定的记忆不存在（或已墓碑化）。 */
   NOT_FOUND: 'E_NOT_FOUND',
-  /** 指定的概念不存在。 */
-  // @unimplemented(U-ERR-02) searchConcepts 找不到概念时未抛，需确认语义或删除
+  /**
+   * 指定的概念不存在。
+   *
+   * 由 `MemoryService.getConcept()` 抛（U-ERR-02 落地）。
+   * 与"检索没命中"不同：那是空结果，不是错误 —— 调用方明确点名了一个
+   * 概念却查不到，才该报错。
+   */
   CONCEPT_NOT_FOUND: 'E_CONCEPT_NOT_FOUND',
-  /** 会话无法解析（缺 id、已过期）。 */
-  // @unimplemented(U-ERR-03) MCP 未绑定 session 时未抛；先确认边界
-  SESSION_UNRESOLVED: 'E_SESSION_UNRESOLVED',
+  // SESSION_UNRESOLVED 已删除（U-ERR-03）。
+  //
+  // 原因不是"没实现"，是**设计上不该抛**：MCP 工具在没有会话时会刻意
+  // 退到 `scope: global`（见 tools.js 的 memory_write/memory_update），
+  // 理由写在代码注释里 —— 未绑定会话时仍要能写全局记忆。
+  // 抛这个码会把这个刻意的回退变成错误，那是回归。
 
   // ── 预算与容量 ──────────────────────────────────────────────
   /** 注入超出预算且无法降级。 */
   BUDGET_EXCEEDED: 'E_BUDGET',
   /** 段前缀被破坏（会让缓存整体失效）。 */
   PREFIX_VIOLATION: 'E_PREFIX',
-  /** 词汇表或记录数超上限。 */
-  // @unimplemented(U-ERR-04) 注入超容量现在走降级矩阵，不抛；需确认是否该抛
-  CAPACITY_EXCEEDED: 'E_CAPACITY',
+  // CAPACITY_EXCEEDED 已删除（U-ERR-04）。
+  //
+  // 本项目**没有"容量上限"这回事**：注入超预算走降级矩阵（截断 / 推迟 /
+  // 丢弃，都记审计），词表与记录数不设硬上限。为一个不存在的限制保留
+  // 错误码，只会让读代码的人以为那里有一道闸。
 
   // ── 分类（FCA）──────────────────────────────────────────────
-  /** 无法构造概念（无支持）。按设计这是**合法**结果，不是错误。 */
-  // @reserved(U-ERR-05) "无支持"是合法结果而非错误；降级矩阵已覆盖，此码可删
-  NO_SUPPORT: 'E_NO_SUPPORT',
+  // NO_SUPPORT 已删除（U-ERR-05）。
+  //
+  // "无法构造概念"按设计就是**合法结果**（`IsElement ↔ ¬HasUpper`），
+  // 它会被如实报成"这条是要素"，不是错误。原来的注释自己就写着
+  // "按设计这是合法结果，不是错误" —— 那它就不该在 ERR 表里。
   /** 概念名冲突（label 已被别的内涵占用）。 */
   LABEL_CONFLICT: 'E_LABEL_CONFLICT',
 
@@ -78,9 +90,11 @@ export const ERR = Object.freeze({
   STORAGE_UNAVAILABLE: 'E_FATAL_STORAGE',
   /** 索引损坏且无法重建。 */
   INDEX_CORRUPT: 'E_FATAL_INDEX',
-  /** Git 不可用（事件层降级为纯文件）。 */
-  // @reserved(U-ERR-08) 事件层不可用走降级（I6），不抛；此码与降级语义重复
-  LOG_UNAVAILABLE: 'E_FATAL_LOG',
+  // LOG_UNAVAILABLE 已删除（U-ERR-08）。
+  //
+  // 事件层（Git）不可用时**必须降级而不是抛错** —— 那是 I6 的要求：
+  // 记忆功能可以从"有 Git 历史"退到"纯文件"，但不能因此让写入失败。
+  // 保留一个永远不该抛的码，会和降级语义直接冲突。
   /** 数据结构版本不兼容。 */
   SCHEMA_MISMATCH: 'E_FATAL_SCHEMA',
 })

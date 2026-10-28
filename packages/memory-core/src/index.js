@@ -143,6 +143,7 @@ export {
 // ── FCA 分类 ──
 export {
   DEFAULT_ALIASES,
+  partitionFacets,
   DEFAULT_NAMESPACES,
   MAX_ATOM_LENGTH,
   atomsMentionedIn,
