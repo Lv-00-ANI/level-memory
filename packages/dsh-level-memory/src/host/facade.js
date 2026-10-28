@@ -45,6 +45,7 @@ import {
 } from './llm-rerank.js'
 import { RouteTracker } from './route.js'
 import { withDeadline } from '../features/shared/math.js'
+import { hasCompactionCheckpoint } from './compaction.js'
 import { StateHolder, renderState } from './state.js'
 import { TurnTranscript } from './transcript.js'
 import { Auditor } from './auditor.js'
@@ -175,6 +176,17 @@ export class MemoryFacade {
     this.contributionHashes = {}
     /** @type {Array<{ content: string, status: string }>} 宿主 todo 投影（S1 用）。 */
     this.todos = []
+    /**
+     * 压缩检测的读数。
+     *
+     * `detectable` 说明**能不能**看出来（宿主有没有暴露 `surfaceNodes`），
+     * `compacted` 说明**这次**看出来没有。两者必须分开 —— 否则"不能判断"
+     * 会伪装成"没有压缩"，而这两件事该查的地方完全不同。
+     * @type {{ detectable: boolean, compacted: boolean, nodes?: number }}
+     */
+    this.compactionProbe = { detectable: false, compacted: false }
+    /** 累计发出过多少次压缩提醒（诊断用）。 */
+    this.compactionNotices = 0
 
     /** @type {((order: number) => Promise<{ ok: boolean, detail?: string }>) | null} */
     this.preambleReorderer = null
@@ -1244,6 +1256,46 @@ export class MemoryFacade {
   }
 
   /**
+   * 本会话的历史有没有被压缩过（DSH compaction）。
+   *
+   * 读 `surfaceNodes()`，找 `source.kind === 'compact-checkpoint'` 的节点 ——
+   * 那是 DSH 压缩留下的稳定标记（见 `host/compaction.js`）。
+   *
+   * ## 为什么"拿不到就当没压缩"
+   *
+   * 宿主没暴露 `surfaceNodes` 时（MCP 前端、或裁剪过的组合），我们**无法**
+   * 知道有没有压缩过。这时选择"不说"：宁可少一句提醒，也不要在从未压缩过
+   * 的会话里每轮多说一句 —— 那会白付 token，还让真正的提醒变成噪音。
+   *
+   * 但读数里会如实写 `detectable: false`，不让"不能判断"伪装成"没有压缩"。
+   *
+   * @returns {boolean}
+   * @private
+   */
+  #detectCompaction() {
+    const surfaceNodes = this.hostCapabilities.surfaceNodes
+    if (typeof surfaceNodes !== 'function') {
+      this.compactionProbe = { detectable: false, compacted: false }
+      return false
+    }
+    try {
+      const nodes = surfaceNodes()
+      const compacted = hasCompactionCheckpoint(nodes)
+      this.compactionProbe = {
+        detectable: true,
+        compacted,
+        nodes: Array.isArray(nodes) ? nodes.length : 0,
+      }
+      if (compacted) this.compactionNotices += 1
+      return compacted
+    } catch {
+      // 读 surface 失败只是拿不到这个信息，不影响 S1 的其他内容。
+      this.compactionProbe = { detectable: false, compacted: false }
+      return false
+    }
+  }
+
+  /**
    * 刷新 S1（高频状态）。
    *
    * 纯确定性渲染，无模型调用。每次 `pre-step` 与 `turn-stopping` 都会调用，
@@ -1274,6 +1326,14 @@ export class MemoryFacade {
       taskStates = []
     }
 
+    // 本会话的历史有没有被压缩过（见 `host/compaction.js`）。
+    //
+    // 压缩会把较早的历史换成**一条模型写的 `user` 消息**，而我们注入的记忆
+    // 是 `system` 消息 —— 摘要因此更容易被当成"用户说的"。若摘要里留着一句
+    // 过时的约定，模型可能跟着它走。所以检测到压缩过时，S1 最前面会多一行
+    // 优先级说明。
+    const compacted = this.#detectCompaction()
+
     const rendered = renderState({
       // ## 默认**不**把「本轮请求」放进 S1
       //
@@ -1290,6 +1350,7 @@ export class MemoryFacade {
       taskStates,
       todos: this.todos,
       maxTokens: typeof s1.maxTokens === 'number' ? s1.maxTokens : 2048,
+      compacted,
     })
     const changed = this.stateHolder.replace(rendered)
     if (changed) {
@@ -2103,6 +2164,27 @@ export class MemoryFacade {
       },
       overflow: this.overflow.describe(),
       consolidation: this.consolidation.describe(),
+      /**
+       * 与 DSH 会话压缩的关系（见 `host/compaction.js`）。
+       *
+       * | 字段 | 含义 |
+       * |---|---|
+       * | `detectable` | 宿主有没有暴露 `surfaceNodes`（能不能判断） |
+       * | `compacted` | 这次判断的结果：历史里有没有压缩检查点 |
+       * | `notices` | 累计发出过多少次优先级提醒 |
+       *
+       * `detectable: false` 时 `compacted` **不可解读** —— 那是"不知道"，
+       * 不是"没有"。两个字段分开正是为了让这件事无法被误读。
+       */
+      compaction: {
+        detectable: this.compactionProbe.detectable,
+        compacted: this.compactionProbe.compacted,
+        ...(this.compactionProbe.nodes === undefined ? {} : { surfaceNodes: this.compactionProbe.nodes }),
+        notices: this.compactionNotices,
+        note:
+          'compaction replaces older history with a model-written user message; ' +
+          'injected memories are not part of that summary, so a precedence line is added to S1 while it is detected',
+      },
       // 写入侧：四态计数 + 观察期概览。这是"为什么没记住"的唯一入口。
       writeGate: {
         decisions: { ...this.writeDecisions },

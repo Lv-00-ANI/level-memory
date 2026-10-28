@@ -35,6 +35,7 @@
  */
 
 import { estimateTokens } from '../core/budget.js'
+import { COMPACTION_PRECEDENCE_LINE } from './compaction.js'
 
 /** 当前请求的最大字符数。太长会挤掉任务与待办。 */
 export const MAX_REQUEST_CHARS = 600
@@ -89,6 +90,15 @@ function clip(text, max) {
 export function renderState(input) {
   /** @type {string[]} */
   const sections = []
+
+  // 会话被压缩过时，**最先**说清优先级（见 `host/compaction.js`）。
+  //
+  // 为什么放最前面：S1 内部的顺序就是显著度顺序，而这一行是"读后面
+  // 内容时该带的眼镜"。放在末尾等于放在最不重要的位置。
+  //
+  // 为什么不是每轮都说：它只在**真的被压缩过**的会话里出现。
+  // 无条件加一行会让每个回合都多付几个 token，而风险只在压缩之后存在。
+  if (input.compacted === true) sections.push(COMPACTION_PRECEDENCE_LINE)
 
   const request = clip(input.currentRequest ?? '', MAX_REQUEST_CHARS)
   if (request.length > 0) {
