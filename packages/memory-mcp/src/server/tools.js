@@ -357,6 +357,14 @@ export function buildTools(service, options) {
           concept: STRING('Concept id to restrict to'),
           k: NUMBER('Max candidates (1-50, default 8)'),
           include_sensitive: BOOLEAN('Include sensitive memories'),
+          asOf: STRING(
+            'Only memories whose FACT was true at this moment (YYYY-MM-DD or ISO timestamp). ' +
+              "Use it to ask 'what was the answer back then'.",
+          ),
+          believedBy: STRING(
+            'Only memories we ALREADY knew by this moment. Combine with asOf when you need ' +
+              "'what did we believe then' rather than 'what was true then'.",
+          ),
           session: SESSION,
         },
         additionalProperties: false,
@@ -382,6 +390,9 @@ export function buildTools(service, options) {
           ...(session === undefined
             ? {}
             : { scopes: [{ scope: 'session', scope_key: session }, { scope: 'global', scope_key: '' }] }),
+          // 时间过滤（U-CAP-05）：只传下去，格式由 core 的 `normalizeIsoDate` 校验。
+          ...(optionalString(args, 'asOf') === undefined ? {} : { asOf: optionalString(args, 'asOf') }),
+          ...(optionalString(args, 'believedBy') === undefined ? {} : { believedBy: optionalString(args, 'believedBy') }),
         })
 
         return {

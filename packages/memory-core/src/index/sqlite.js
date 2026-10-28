@@ -484,6 +484,8 @@ export class MemoryIndex {
    * @param {number} [options.limit] 最多返回几条，默认 20。
    * @param {{ scope: string, scope_key: string }[]} [options.scopes] 作用域过滤。
    * @param {boolean} [options.includeSensitive] 是否包含敏感项（默认否）。
+   * @param {string} [options.asOf] 事实在该时刻必须为真（见 `validityFilter`）。
+   * @param {string} [options.believedBy] 我们必须在那个时刻**已经**知道它。
    * @returns {{ memory_id: string, rank: number, bm25: number }[]}
    */
   searchLexical(query, options = {}) {
@@ -511,17 +513,25 @@ export class MemoryIndex {
     // 反之查完整配置时只要 `long`。这是形态档在检索侧的主要价值。
     const { clause: shapeClause, args: shapeArgs } = shapeFilter(options.shape)
 
+    // 时间过滤（U-CAP-05）。**必须在 SQL 层**：若在拿到 top-k 之后过滤，
+    // 前 k 条全被滤掉时后面还有合规的却拿不到 —— 那会静默少返回。
+    const { clause: timeClause, args: timeArgs } = validityFilter('m3', options)
+
     const sql = `
       SELECT f.memory_id AS memory_id, bm25(memory_fts) AS score
       FROM memory_fts f
+      -- 时间过滤要读 memory 表的 valid_* 列，所以把行 JOIN 进来。
+      -- 主键 1:1 连接，不会放大行数。
+      JOIN memory m3 ON m3.memory_id = f.memory_id
       WHERE memory_fts MATCH ? ${scopeClause}
       ${includeSensitive ? '' : 'AND EXISTS (SELECT 1 FROM memory m2 WHERE m2.memory_id = f.memory_id AND m2.sensitive = 0)'}
+      ${timeClause}
       ${shapeClause}
       ORDER BY score
       LIMIT ?
     `
 
-    const rows = db.prepare(sql).all(match, ...scopeArgs, ...shapeArgs, limit)
+    const rows = db.prepare(sql).all(match, ...scopeArgs, ...timeArgs, ...shapeArgs, limit)
     return rows.map((row, index) => ({
       memory_id: String(row.memory_id),
       rank: index + 1,
@@ -538,6 +548,8 @@ export class MemoryIndex {
    * @param {number} [options.limit]
    * @param {{ scope: string, scope_key: string }[]} [options.scopes]
    * @param {boolean} [options.includeSensitive]
+   * @param {string} [options.asOf] 事实在该时刻必须为真。
+   * @param {string} [options.believedBy] 我们必须在那个时刻**已经**知道它。
    * @returns {{ memory_id: string, rank: number }[]}
    */
   searchConcepts(conceptIds, options = {}) {
@@ -555,6 +567,8 @@ export class MemoryIndex {
       ? options.scopes.flatMap((scope) => [scope.scope, scope.scope_key])
       : []
 
+    const { clause: timeClause, args: timeArgs } = validityFilter('memory', options)
+
     const rows = db
       .prepare(
         `SELECT memory_id FROM memory
@@ -562,10 +576,11 @@ export class MemoryIndex {
            AND status = 'active'
            ${options.includeSensitive === true ? '' : 'AND sensitive = 0'}
            ${scopeClause}
+           ${timeClause}
          ORDER BY weight DESC, memory_id ASC
          LIMIT ?`,
       )
-      .all(...ids, ...scopeArgs, limit)
+      .all(...ids, ...scopeArgs, ...timeArgs, limit)
 
     return rows.map((row, index) => ({ memory_id: String(row.memory_id), rank: index + 1 }))
   }
@@ -775,6 +790,67 @@ export class MemoryIndex {
     const candidates = Number(db.prepare('SELECT COUNT(*) AS n FROM memory_candidate').get().n)
     return { total, active, facets, candidates, schema_version: INDEX_SCHEMA_VERSION, path: this.path }
   }
+}
+
+/**
+ * 造时间过滤的 SQL 片段（U-CAP-05）。
+ *
+ * ## 两个维度，必须分开
+ *
+ * | 选项 | 问的是 | SQL |
+ * |---|---|---|
+ * | `asOf` | 这条**事实**在那一刻为真吗 | `valid_from <= asOf AND (valid_until 空 或 >= asOf)` |
+ * | `believedBy` | 我们那一刻**已经知道**它吗 | `believed_at <= believedBy` |
+ *
+ * 两者语义不同，用错会得到"技术上说得过去但意思全错"的结果：
+ *
+ * - 只给 `asOf`：「2026-01 的构建方式是什么」—— 允许今天才知道的答案
+ * - 加上 `believedBy`：「2026-01 时我们**以为**构建方式是什么」—— 只许当时的认知
+ *
+ * ## 「未声明」与「永久有效」的区别就落在这里
+ *
+ * `valid_from` 为空表示**我们不知道它从什么时候开始为真**。此时：
+ *
+ * - 不能当成"从时间起点就为真"（那会让过滤永远通过，等于没做）
+ * - 但也不能直接排除（那会把绝大多数老记忆永远挡在时间查询之外）
+ *
+ * 这里选择**放行**：不知道不等于不满足；在时间查询里宁可多给一条，
+ * 也不愿让用户以为"那时候没有这件事"。这是个**判断**，不是显然的事实，
+ * 所以写在这里而不是只写在文档里。
+ *
+ * `valid_until` 为空才是真正的"没有终点"。
+ *
+ * ## 为什么必须在 SQL 层
+ *
+ * 后置过滤会让 top-k **欠返回**：前 k 条全被滤掉时，后面还有合规的却拿不到，
+ * 而调用方会以为"只有这么多"。SQL 层的 `WHERE` 先缩集合再排序取前 k，才对。
+ *
+ * @param {string} alias 表别名（`memory` 或 `m3`）。
+ * @param {{ asOf?: string, believedBy?: string }} options
+ * @returns {{ clause: string, args: string[] }}
+ */
+function validityFilter(alias, options) {
+  /** @type {string[]} */
+  const clauses = []
+  /** @type {string[]} */
+  const args = []
+
+  if (typeof options.asOf === 'string' && options.asOf.length > 0) {
+    clauses.push(
+      `AND (${alias}.valid_from IS NULL OR ${alias}.valid_from <= ?)`,
+      `AND (${alias}.valid_until IS NULL OR ${alias}.valid_until >= ?)`,
+    )
+    args.push(options.asOf, options.asOf)
+  }
+
+  if (typeof options.believedBy === 'string' && options.believedBy.length > 0) {
+    // `believed_at` 缺省时索引层用 `updated_at` 填，所以它总是有值；
+    // 仍留 `IS NULL` 分支以防老库回填失败。
+    clauses.push(`AND (${alias}.believed_at IS NULL OR ${alias}.believed_at <= ?)`)
+    args.push(options.believedBy)
+  }
+
+  return { clause: clauses.join('\n           '), args }
 }
 
 /**

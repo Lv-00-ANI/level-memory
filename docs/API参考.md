@@ -853,6 +853,15 @@ service    唯一编排层（两个前端只认它）
 | 方法 | 说明 |
 |---|---|
 | `recall(request)` | 四通道召回（lexical / fca / exact / vector） |
+
+`recall` 还接受两个**时间**参数（下推到 SQL，不是后置过滤）：
+
+| 参数 | 问的是 | 例 |
+|---|---|---|
+| `asOf` | 这条事实在那一刻为真吗 | `asOf: '2026-06-01'` |
+| `believedBy` | 我们那一刻已经知道它吗 | `asOf + believedBy` = "当时我们以为什么" |
+
+`valid_from` 为空的记忆在 `asOf` 查询里**放行** —— 不知道起点不等于不满足。
 | `compile(request)` | 编译注入计划（**记忆卡片**） |
 | `compileCascade(request)` | **级联**：记忆 → 文档片段 → LLM 取舍 |
 

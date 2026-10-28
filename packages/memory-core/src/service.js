@@ -36,7 +36,7 @@ import { createHash } from 'node:crypto'
 import { ERR, EXTRACTION_CODES, GATE_CODES, MemoryError } from './contract/errors.js'
 import { normalizeScopeKey } from './contract/types.js'
 import { createScopeKeyAliaser } from './contract/scope-key.js'
-import { normalizeFacets, normalizeWriteRequest } from './contract/types.js'
+import { normalizeFacets, normalizeIsoDate, normalizeWriteRequest } from './contract/types.js'
 import { MemoryStore } from './content/store.js'
 import { evaluateWrite, gateAuditRecord } from './gate/write.js'
 import { sanitizeForWrite } from './contract/sanitize.js'
@@ -575,6 +575,14 @@ export class MemoryService {
       hits.set(memoryId, existing)
     }
 
+    // 时间过滤参数先规范化（U-CAP-05）。
+    //
+    // 为什么在入口校验而不是让 SQL 直接吃字符串：日期比较是**字典序**的，
+    // `2026/01/01` 这种写法会让 `<=` 静默给出错误结果 —— 不报错、只是
+    // 少返回或多返回。宁可当场抛。
+    if (request.asOf !== undefined) request.asOf = normalizeIsoDate(request.asOf, 'recall.asOf')
+    if (request.believedBy !== undefined) request.believedBy = normalizeIsoDate(request.believedBy, 'recall.believedBy')
+
     /** @type {string[]} */
     const channels = []
 
@@ -583,6 +591,9 @@ export class MemoryService {
         limit: k * 4,
         ...(scopes === undefined ? {} : { scopes }),
         includeSensitive,
+        // 时间过滤**下推到 SQL**（U-CAP-05）：后置过滤会让 top-k 欠返回。
+        ...(request.asOf === undefined ? {} : { asOf: request.asOf }),
+        ...(request.believedBy === undefined ? {} : { believedBy: request.believedBy }),
       })
       if (lexical.length > 0) channels.push('lexical')
       for (const hit of lexical) record(hit.memory_id, 'lexical', hit.rank)
@@ -598,6 +609,8 @@ export class MemoryService {
         limit: k * 4,
         ...(scopes === undefined ? {} : { scopes }),
         includeSensitive,
+        ...(request.asOf === undefined ? {} : { asOf: request.asOf }),
+        ...(request.believedBy === undefined ? {} : { believedBy: request.believedBy }),
       })
       if (fca.length > 0) channels.push('fca')
       for (const hit of fca) record(hit.memory_id, 'fca', hit.rank)
