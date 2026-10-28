@@ -25,7 +25,9 @@
  *
  * 有测试专门钉住这条边界：同义改写在向量通道上**不应该**被误认为高相似。
  *
- * @unimplemented(U-CAP-02) 这个通道**实现存在但未接入召回**——实测无增益：
+ * ## 接入方式（U-CAP-02 已解决"换不掉"的问题）
+ *
+ * 默认的 `HashEmbedder` 只是**特征哈希**，不是语义模型，而且实测无增益：
  * 英文 91.7%/91.7%，中文修复后也 91.7%。接入真语义模型时换掉 
  * `#embedder()` 即可，下游一行不用改。见 docs/未完成清单.md。
  *
@@ -208,24 +210,61 @@ export class HashEmbedder {
   /**
    * 查询与一组文档的相似度，返回按分排序的结果。
    *
+   * 只是 `rankWith` 的薄委托 —— 排序逻辑只有一份，外部 embedder 与
+   * 内置的走同一套打分，不会出现"换了模型分数尺度就不一样"的问题。
+   *
    * @param {string} query
    * @param {readonly { memory_id: string, text: string }[]} documents
    * @returns {{ memory_id: string, rank: number, cosine: number, score: number }[]}
    */
   rank(query, documents) {
-    const queryVector = this.embed(query)
-    if (queryVector.size === 0) return []
-
-    /** @type {{ memory_id: string, cosine: number, score: number }[]} */
-    const scored = []
-    for (const document of documents) {
-      const value = cosine(queryVector, this.embed(document.text))
-      const score = scoreFromCosine(value, this.floor)
-      if (score <= 0) continue
-      scored.push({ memory_id: document.memory_id, cosine: value, score })
-    }
-
-    scored.sort((a, b) => (b.score > a.score ? 1 : b.score < a.score ? -1 : a.memory_id < b.memory_id ? -1 : 1))
-    return scored.map((entry, index) => ({ ...entry, rank: index + 1 }))
+    return rankWith(this, query, documents, this.floor)
   }
+}
+
+/**
+ * 用**任意** embedder 排序（U-CAP-02 的可插拔落点）。
+ *
+ * ## 外部 embedder 只需要实现一个方法
+ *
+ * ```js
+ * { embed(text) { return new Map([[0, 1.0], [7, 0.5]]) } }
+ * ```
+ *
+ * 返回**稀疏**向量（`Map<维度下标, 权重>`）。用 `Map` 而不是 `Float64Array`
+ * 不是随意选择：真向量模型动辄 768/1536 维而大部分为 0，稠密数组在
+ * 本项目的场景（逐条比对几百条记忆）里会白白搬运大量零。真模型若只给
+ * 稠密数组，调用方自己过滤掉 0 再转 `Map` 即可 —— 这一步放在适配器里，
+ * 不污染这里的实现。
+ *
+ * ## 为什么把排序抽出来
+ *
+ * 原先排序逻辑长在 `HashEmbedder.rank()` 里，于是一个外部 embedder 光有
+ * `embed()` 还不够 —— 它得**重新实现一遍排序与阈值**。那既容易写错
+ * （分数尺度不一致），也让"可插拔"变成"可替换整个类"。
+ *
+ * 抽成自由函数之后，契约缩到 `embed()` 一个方法，打分与排序由这里统一
+ * 负责：换了模型只换"如何把文本变成向量"，不换"如何比较向量"。
+ *
+ * @param {{ embed: (text: string) => Map<number, number> }} embedder
+ * @param {string} query
+ * @param {readonly { memory_id: string, text: string }[]} documents
+ * @param {number} [floor] 余弦死区：低于它的直接不算命中。
+ * @returns {{ memory_id: string, rank: number, cosine: number, score: number }[]}
+ */
+export function rankWith(embedder, query, documents, floor = 0.25) {
+  const queryVector = embedder.embed(query)
+  if (queryVector === undefined || queryVector.size === 0) return []
+
+  /** @type {{ memory_id: string, cosine: number, score: number }[]} */
+  const scored = []
+  for (const document of documents) {
+    const value = cosine(queryVector, embedder.embed(document.text))
+    const score = scoreFromCosine(value, floor)
+    if (score <= 0) continue
+    scored.push({ memory_id: document.memory_id, cosine: value, score })
+  }
+
+  scored.sort((a, b) => (b.score > a.score ? 1 : b.score < a.score ? -1 : a.memory_id < b.memory_id ? -1 : 1))
+  return scored.map((entry, index) => ({ ...entry, rank: index + 1 }))
 }

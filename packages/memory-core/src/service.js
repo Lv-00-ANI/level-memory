@@ -45,7 +45,7 @@ import { collectPassages, selectPassages } from './inject/passages.js'
 import { ClassificationEngine } from './classify/engine.js'
 import { MemoryIndex, candidateIdFor } from './index/sqlite.js'
 import { SessionLogManager } from './log/git-log.js'
-import { HashEmbedder } from './retrieve/vector.js'
+import { HashEmbedder, rankWith } from './retrieve/vector.js'
 import { classifyShape } from './shape/classify.js'
 import { conceptIdOf } from './classify/context.js'
 import { DEFAULT_ALIASES, parseAtom, partitionFacets } from './classify/atoms.js'
@@ -191,6 +191,29 @@ export class MemoryService {
      */
     this.vectorDim = 256
     /**
+     * 外部注入的 embedder（U-CAP-02）。
+     *
+     * ## 契约只有一个方法
+     *
+     * ```js
+     * { embed(text) { return new Map([[维度下标, 权重], ...]) } }
+     * ```
+     *
+     * 打分与排序由 `rankWith` 统一负责，所以换模型只换"文本怎么变向量"，
+     * 不换"向量怎么比较" —— 后者换一次就会让所有阈值失去标定意义。
+     *
+     * ## 为什么默认是特征哈希
+     *
+     * `HashEmbedder` 不是语义模型，它只测词元分布。在 `eval/recall-zh-24-v0`
+     * 上开启它反而让 top1 从 91.7% 掉到 87.5%（噪声多于信号）。所以默认
+     * **通道关闭**，注入真模型时才值得打开。
+     *
+     * 注入之后还要显式 `recall({ vectorEnabled: true })` —— 这个开关与
+     * embedder 是两件事：前者决定"用不用"，后者决定"怎么算"。
+     * @type {{ embed: (text: string) => Map<number, number> } | undefined}
+     */
+    this.embedder = options.embedder
+    /**
      * 概念路由的余弦死区。
      *
      * 比文档相似度的死区（0.25）高：概念的内涵只有几个原子，
@@ -199,11 +222,6 @@ export class MemoryService {
      * @type {number}
      */
     this.conceptRouterFloor = 0.5
-    /**
-     * 特征哈希 embedder（惰性构建）。
-     * @type {HashEmbedder | undefined}
-     */
-    this.embedder = undefined
     /**
      * 别名索引缓存（含签名，用于判断何时失效）。
      * @type {{ signature: string, table: Record<string, string[]> } | undefined}
@@ -635,17 +653,30 @@ export class MemoryService {
     // （0.229）只比无关文档的 p99（0.215）高 0.014，两条分布几乎重叠。
     //
     // 所以这个通道**实现保留、默认不启用**：
-    // - 保留是因为它给将来的真向量留好了接口（换掉 `#embedder()` 即可）；
+    // - 保留是因为插槽已经通了：`new MemoryService({ embedder })` 就能换模型
     // - 不启用是因为一个会让读数变差的通道没有资格默认打开。
     //
     // 想自己验证：`recall({ vectorEnabled: true })`。
+    //
+    // ## 为什么整段包在 try/catch 里
+    //
+    // `embedder` 是可以**外部注入**的（U-CAP-02），而外部模型会失败：离线、
+    // 限流、返回 NaN。早先这里是裸调用 —— 一次 `model offline` 会让整个
+    // `recall` 抛错，于是"记不记得住"的能力被一个**增强通道**拖垮。
+    //
+    // 那是违 I6 的：可降级的部件失败必须降级，不能连带主线。所以这里包一层，
+    // 失败就记 `degradations` 并当作该通道没有命中。
     if (request.vectorEnabled === true && typeof request.query === 'string' && request.query.trim().length > 0) {
-      const documents = this.#vectorCandidates(scopes, includeSensitive)
-      if (documents.length > 0) {
-        const ranked = this.#embedder().rank(request.query, documents)
-        if (ranked.length > 0) channels.push('vector')
-        // 只把前 k*4 喂进融合：特征哈希的长尾噪声大。
-        for (const hit of ranked.slice(0, k * 4)) record(hit.memory_id, 'vector', hit.rank)
+      try {
+        const documents = this.#vectorCandidates(scopes, includeSensitive)
+        if (documents.length > 0) {
+          const ranked = this.#embedder().rank(request.query, documents)
+          if (ranked.length > 0) channels.push('vector')
+          // 只把前 k*4 喂进融合：特征哈希的长尾噪声大。
+          for (const hit of ranked.slice(0, k * 4)) record(hit.memory_id, 'vector', hit.rank)
+        }
+      } catch (error) {
+        this.#degrade('vector-channel', error)
       }
     }
 
@@ -935,7 +966,21 @@ export class MemoryService {
    * @returns {HashEmbedder}
    */
   #embedder() {
-    if (this.embedder === undefined) this.embedder = new HashEmbedder({ dim: this.vectorDim })
+    // 注入的 embedder 优先（U-CAP-02）。注意它只保证有 embed()，没有
+    // rank() —— 排序统一走 rankWith，所以这里补一层适配：调用方拿到的
+    // 对象总是同时具备两者。
+    if (this.embedder !== undefined) {
+      if (typeof this.embedder.rank !== 'function') {
+        const injected = this.embedder
+        this.embedder = {
+          embed: (text) => injected.embed(text),
+          rank: (query, documents) => rankWith(injected, query, documents, 0.25),
+          tier: typeof injected.tier === 'string' ? injected.tier : 'injected',
+        }
+      }
+      return this.embedder
+    }
+    this.embedder = new HashEmbedder({ dim: this.vectorDim })
     return this.embedder
   }
 
