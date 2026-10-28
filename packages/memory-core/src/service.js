@@ -35,7 +35,7 @@ import { createHash } from 'node:crypto'
 
 import { ERR, EXTRACTION_CODES, GATE_CODES, MemoryError } from './contract/errors.js'
 import { normalizeScopeKey } from './contract/types.js'
-import { createScopeKeyAliaser } from './contract/scope-key.js'
+import { createScopeAlias } from './service/scope-alias.js'
 import { normalizeFacets, normalizeIsoDate, normalizeWriteRequest } from './contract/types.js'
 import { MemoryStore } from './content/store.js'
 import { evaluateWrite, gateAuditRecord } from './gate/write.js'
@@ -140,15 +140,19 @@ export class MemoryService {
      * `undefined` = 还没初始化（惰性，因为要读/写密钥文件）。
      * @type {{ alias: (scope: string, normalizedKey: string) => string } | null | undefined}
      */
-    this.scopeAliaser = options.scopeKeyAlias === false ? null : undefined
     /**
-     * 作用域密钥的状态（进 `memory_stats`）。
+     * 作用域键别名器 —— 密钥文件、替换、读数三件事在一处（`service/scope-alias.js`）。
      *
-     * **必须如实报告**：如果密钥是新生成的而库里已有记忆，那些记忆用
-     * 新路径就查不到了 —— 用户必须能看见这件事，而不是只看到"搜不到"。
-     * @type {Record<string, unknown> | undefined}
+     * 切出去的动因：原来这三样是 `service.js` 里的一个 61 行私有方法加两个
+     * 状态字段（`scopeAliaser` / `scopeKeyState`），读者要跳三个地方才拼得出全貌；
+     * 而它们共享同一份状态，本就不该分开。
      */
-    this.scopeKeyState = undefined
+    this.scopeAlias = createScopeAlias({
+      home: this.home,
+      enabled: options.scopeKeyAlias !== false,
+      scan: () => this.store.scan(),
+      degrade: (kind, error) => this.#degrade(kind, error),
+    })
     /** @type {string[]} 降级说明（索引/日志不可用时会积累）。 */
     this.degradations = []
     /**
@@ -768,9 +772,8 @@ export class MemoryService {
   /**
    * 把作用域键换成不可逆别名（P1-6）。
    *
-   * `workspace` 的 scope_key 是工作区绝对路径，会落进 sqlite 与 markdown
-   * frontmatter —— 导出记忆库就等于泄露用户的目录结构。别名化把这个
-   * 泄露面关掉，同时保持"同一路径恒得同一别名"（否则记忆会分裂作用域）。
+   * 实现切到了 `service/scope-alias.js`：密钥文件管理、替换、给 `memory_stats`
+   * 的读数三件事共享同一份状态，本就不该散在三个地方。
    *
    * @param {string} scope
    * @param {string} normalizedKey
@@ -778,95 +781,8 @@ export class MemoryService {
    * @private
    */
   #aliasScopeKey(scope, normalizedKey) {
-    const aliaser = this.#scopeAliaser()
-    if (aliaser === null) return normalizedKey
-    return aliaser.alias(scope, normalizedKey)
+    return this.scopeAlias.alias(scope, normalizedKey)
   }
-
-  /**
-   * 惰性初始化作用域别名器（含密钥文件管理）。
-   *
-   * ## 密钥在哪
-   *
-   * `<home>/.scope-key`，32 字节随机数的十六进制，权限 `0600`。
-   *
-   * 它**不随记忆库导出**：导出的是 memories/ 与 docs/，密钥留在这台机器上。
-   * 所以导出的库对外人不可读，对持有密钥的本机可读。
-   *
-   * ## 密钥丢了会怎样（必须诚实）
-   *
-   * 记忆不会消失（行还在、正文还在），但用新路径**查不到**它们 ——
-   * 表现为"搜索不到"，而不是"数据损坏"。
-   *
-   * 所以这里**不静默重建**：只有在库里还没有任何记忆时才自动生成；
-   * 否则生成新密钥并把这件事记进 `scopeKeyState`，让 `memory_stats`
-   * 能如实说出来。
-   *
-   * @returns {{ alias: (scope: string, normalizedKey: string) => string } | null}
-   * @private
-   */
-  #scopeAliaser() {
-    if (this.scopeAliaser !== undefined) return this.scopeAliaser
-    try {
-      const keyPath = `${this.home}/.scope-key`
-      let hex = null
-      let generated = false
-      if (existsSync(keyPath)) {
-        hex = readFileSync(keyPath, 'utf8').trim()
-        if (!/^[0-9a-f]{64}$/.test(hex)) {
-          this.#degrade(
-            'scope-key',
-            new Error('the scope key file is malformed; scope keys fall back to plain paths'),
-          )
-          this.scopeAliaser = null
-          this.scopeKeyState = { mode: 'plain', reason: 'the scope key file is malformed' }
-          return null
-        }
-      } else {
-        hex = randomBytes(32).toString('hex')
-        generated = true
-        mkdirSync(this.home, { recursive: true })
-        writeFileSync(keyPath, hex, { encoding: 'utf8', mode: 0o600 })
-      }
-
-      const aliaser = createScopeKeyAliaser({ key: Buffer.from(hex, 'hex') })
-      this.scopeAliaser = aliaser
-
-      // 新生成密钥 + 库里已有记忆 = 那些记忆一律处于"孤儿"状态。
-      // 这正是必须让用户看见的事，而不是只表现为"搜不到"。
-      let existing = 0
-      try {
-        existing = this.store.scan().records.length
-      } catch {
-        existing = 0
-      }
-      this.scopeKeyState = {
-        mode: 'alias',
-        workspaceOnly: true,
-        generated,
-        existingMemories: existing,
-        ...(generated && existing > 0
-          ? {
-              state: 'degraded',
-              reason:
-                'the scope key was (re)generated while memories already exist; those memories stay readable by id but ' +
-                'workspace-scoped recall can no longer find them, because their scope keys were derived from a different key',
-            }
-          : { state: 'ok' }),
-      }
-      return aliaser
-    } catch (error) {
-      this.#degrade('scope-alias', error)
-      this.scopeAliaser = null
-      this.scopeKeyState = {
-        mode: 'plain',
-        state: 'degraded',
-        reason: 'the scope key could not be prepared; scope keys fall back to plain paths',
-      }
-      return null
-    }
-  }
-
   #resolveConcepts(request) {
     // 显式指定：直接用（调用方知道自己在找什么）。
     if (Array.isArray(request.conceptIds) && request.conceptIds.length > 0) {
@@ -1586,18 +1502,7 @@ export class MemoryService {
    * @private
    */
   #scopeKeyDescription() {
-    try {
-      this.#scopeAliaser()
-    } catch {
-      // 状态由 #scopeAliaser 自己写进 scopeKeyState。
-    }
-    if (this.scopeKeyState !== undefined) return this.scopeKeyState
-    // 别名器被**显式关掉**（配置 `scopeKeyAlias: false`）：这是用户的选择，
-    // 不是降级 —— 如实说"明文模式"，不要说"未知"。
-    if (this.scopeAliaser === null) {
-      return { mode: 'plain', state: 'ok', reason: 'aliasing disabled by configuration' }
-    }
-    return { mode: 'alias', state: 'unknown' }
+    return this.scopeAlias.describe()
   }
 
   /**
