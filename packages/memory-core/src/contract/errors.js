@@ -31,8 +31,13 @@ export const ERR = Object.freeze({
   INVALID_REQUEST: 'E_INVALID_REQUEST',
   /** 未知的枚举值（kind / scope / status / channel）。 */
   INVALID_ENUM: 'E_INVALID_ENUM',
-  /** 属性原子不合法（不在词汇表、超长、超量）。 */
-  // @unimplemented(U-ERR-01) parseAtom 现在抛 TypeError，应统一成这个 MemoryError
+  /**
+   * 属性原子不合法（语法错误、超长）。
+   *
+   * 已落地（U-ERR-01）：`parseAtom` 抛这个码；写入路径则**宽容**处理 ——
+   * 坏 facet 被丢弃并计入 `stats().invalidFacets`，不丢整条记忆。
+   * 严格校验在 `MemoryService.validateFacets(..., { strict: true })`。
+   */
   INVALID_ATOM: 'E_INVALID_ATOM',
 
   // ── 存在性 ──────────────────────────────────────────────────
@@ -74,8 +79,14 @@ export const ERR = Object.freeze({
   LABEL_CONFLICT: 'E_LABEL_CONFLICT',
 
   // ── 并发与状态 ──────────────────────────────────────────────
-  /** 并发写冲突（另一个写者持有锁）。 */
-  // @unimplemented(U-ERR-06) 无文件锁实现；与 U-CAP-03（文档并发写）一起处理或删除
+  /**
+   * 并发写冲突（另一个写者持有锁超过等锁上限）。
+   *
+   * 已落地（U-ERR-06）：docs/lock.js 的 cquireLock 在等锁超时时抛它，
+   * 同一份改动关掉了 U-CAP-03（文档写入的并发）。
+   *
+   * 注意它是**可重试**的：锁会在毫秒级释放，调用方应重试而不是放弃。
+   */
   LOCKED: 'E_LOCKED',
   /**
    * 版本冲突（乐观并发：提交时的 version 与库里不符）。

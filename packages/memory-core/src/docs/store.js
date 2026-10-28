@@ -1,4 +1,4 @@
-/**
+﻿/**
  * 文档层 —— 结构化正文，记忆是它的索引卡片。
  *
  * ## 为什么要有文档层
@@ -45,6 +45,7 @@ import { join } from 'node:path'
 import { ERR, MemoryError } from '../contract/errors.js'
 import { sanitizeForWrite } from '../contract/sanitize.js'
 import { hashPassage, resolveAnchor as resolveAnchorImpl, splitPassages } from './anchor.js'
+import { acquireLock } from './lock.js'
 
 /** 允许的修改操作（封闭集合）。 */
 export const DOC_OPERATIONS = Object.freeze(['append', 'annotate', 'supersede'])
@@ -201,17 +202,25 @@ export class DocStore {
    * 2. **不会静默覆盖别人的写**：给了 `expectedVersion` 就先重读盘上的
    *    version，不符则抛 `VERSION_CONFLICT` 且**什么都不写**。
    *
-   * ## 它不保证什么（必须诚实）
+   * 3. **不会有两个写者同时处在临界区内**：`acquireLock` 用独占创建
+   *    （`open(..., 'wx')`）做互斥，把"重读 → 校验 → rename"整段包起来。
    *
-   * 这是**乐观**并发控制，不是原子 CAS：重读 version 与 `rename` 之间仍有
-   * 一个微秒级窗口，两个写者恰好挤在那里时后写者仍会覆盖。
+   * ## 为什么第 3 条必要（而不是"乐观控制就够了"）
    *
-   * 真正的原子性需要 OS 级文件锁（`flock` / `LockFileEx`），而本项目的
-   * 默认档是**零依赖 + 单进程**：单进程下这个窗口根本不存在（事件循环
-   * 串行执行）。所以这里做到"把窗口从整个 read-modify-write 缩到两次
-   * 系统调用之间"，并**明确记下残余风险**，而不是假装已经解决。
+   * 版本校验只能**缩小**覆盖窗口，关不掉它：
    *
-   * 见 `docs/未完成清单.md` 的 `U-CAP-03`。
+   * ```
+   *   A: 重读 version → 3
+   *   B: 重读 version → 3      ← A 还没 rename
+   *   A: 算出 4，rename         ← 成功
+   *   B: 算出 4，rename         ← 覆盖了 A，且版本号相同
+   * ```
+   *
+   * B 的校验会通过（那时盘上确实是 3），于是**静默覆盖**前写者的增量。
+   * 加上互斥后 B 会等到 A 释放，重读时看到 4，正确地抛 `VERSION_CONFLICT`。
+   *
+   * 锁用独占创建而不是 `flock` / `LockFileEx`：后者要原生模块，违背零依赖。
+   * 陈旧锁（持锁进程崩了）由 `staleMs` 抢回，见 `docs/lock.js`。
    *
    * @param {string} docId
    * @param {Record<string, string | number>} meta
@@ -224,6 +233,35 @@ export class DocStore {
     this.#ensure()
     const path = this.#pathOf(docId)
 
+    // 互斥（U-CAP-03 / U-ERR-06）：把整个"重读 → 校验 → rename"包起来。
+    // 必须在 try/finally 里 —— 任何一步抛错（版本冲突、磁盘满）都不能把锁留下，
+    // 否则那份文档会被永久锁死。
+    const lock = acquireLock(this.root, {
+      ...(options.lockTimeoutMs === undefined ? {} : { timeoutMs: options.lockTimeoutMs }),
+      ...(options.lockStaleMs === undefined ? {} : { staleMs: options.lockStaleMs }),
+    })
+
+    try {
+      return this.#writeLocked(docId, meta, body, path, options)
+    } finally {
+      lock.release()
+    }
+  }
+
+  /**
+   * 拿到锁之后的实际写入。
+   *
+   * 抽出来是为了让 `#write` 的锁范围**一眼可见**：从这个方法进来就一定
+   * 已经持锁，`finally` 一定释放。若把几十行校验混在 try 里，
+   * "锁有没有覆盖到 rename"要靠逐行数，很容易看漏。
+   *
+   * @param {string} docId
+   * @param {Record<string, string | number>} meta
+   * @param {string} body
+   * @param {string} path
+   * @param {{ expectedVersion?: number }} options
+   */
+  #writeLocked(docId, meta, body, path, options) {
     const expected = options.expectedVersion
     if (expected !== undefined) {
       /**
@@ -254,9 +292,33 @@ export class DocStore {
       }
     }
 
-    const temp = `${path}.tmp`
+    // 临时文件名必须**每次唯一**。
+    //
+    // 原先是固定的 `${path}.tmp` —— 并发写同一份文档时两个写者会写同一个
+    // 临时文件，然后抢着 rename 它：后一个会得到 `EPERM`（Windows 上把
+    // 已被移走的文件再 rename）或把对方的正文覆盖掉再 rename 成同一份。
+    //
+    // 这是并发测试用大文档把窗口撑宽之后**当场暴露**的：4 个写者全部
+    // `EPERM`，而 `conflicts` 是 0 —— 说明它们连版本冲突都没走到，
+    // 全卡在 rename 上。
+    //
+    // pid + 单调计数器足够区分同进程的多实例与不同进程；不需要随机数。
+    this.tempCounter = (this.tempCounter ?? 0) + 1
+    const temp = `${path}.${process.pid}.${this.tempCounter}.tmp`
     writeFileSync(temp, renderDocText(meta, body), 'utf8')
-    renameSync(temp, path)
+    try {
+      renameSync(temp, path)
+    } catch (error) {
+      // rename 失败（磁盘满、目标被占用）时清掉临时文件，否则它会一直
+      // 堆在文档目录里，而目录里的 `.md` 会被 listDocs 当成文档读 ——
+      // 一个残留的 .tmp 不会被当成 .md，但会占空间且让排障困惑。
+      try {
+        rmSync(temp, { force: true })
+      } catch {
+        // 清理失败不该掩盖真正的错误。
+      }
+      throw error
+    }
   }
 
   /**
