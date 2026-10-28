@@ -18,6 +18,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import { MemoryFacade } from '../../src/host/facade.js'
+import { coreDefault } from '../../src/host/config.js'
 
 /** 跑一个用例并在结束时清理。 */
 async function withFacade(configure, fn) {
@@ -46,19 +47,30 @@ function template(dir) {
   return readFileSync(join(dir, 'config.yaml'), 'utf8')
 }
 
-describe('双轨开关：默认 legacy', () => {
-  test('新配置默认走 legacy，且 backend 字段如实标注', async () => {
+describe('双轨开关：默认值', () => {
+  test('新配置的**偏好**走 coreDefault()，而 backend 在挂载前仍是 legacy', async () => {
+    const expected = coreDefault()
     await withFacade(undefined, (instance) => {
-      assert.equal(instance.backendPreference, 'legacy')
+      // 偏好跟默认值走……
+      assert.equal(instance.backendPreference, expected)
+      // ……但 `start()` **不会**自己挂 core：挂载是调用方（`index.js`）
+      // 用 `attachCoreBackend()` 做的事，因为那时才拿得到宿主能力位。
+      //
+      // 所以这里 `backend` 仍然是 legacy —— 这不是"没生效"，而是
+      // "还没到那一步"。插件永远保持一个能用的后端，这是刻意的。
       assert.equal(instance.backend, 'legacy')
       assert.equal(instance.core, null)
     })
   })
 
-  test('模板里带 core 开关且默认 legacy', async () => {
+  test('模板里的 core 与 coreDefault() 一致', async () => {
     await withFacade(undefined, (_instance, dir) => {
       const text = template(dir)
-      assert.match(text, /core: legacy/, 'the template must document the dual-track switch')
+      // 模板必须真的写出一个合法值……
+      assert.match(text, /^\s*core: (legacy|next)$/m, 'the template must document the dual-track switch')
+      // ……而且必须与**当前默认值**一致（写死旧默认值会误导用户）。
+      const expectedLine = `core: ${coreDefault()}`
+      assert.ok(text.includes(expectedLine), `template should show ${expectedLine}`)
     })
   })
 })
@@ -128,8 +140,16 @@ memory:
     )
   })
 
-  test('legacy 时不尝试挂 core（不多做的事）', async () => {
-    await withFacade(undefined, async (instance) => {
+  test('显式 legacy 时不尝试挂 core（不多做的事）', async () => {
+    // 这条原来传 `undefined`（= 用默认配置）。默认翻到 next 之后，
+    // "用默认配置"不再是 legacy —— 于是这条会在**正确的改动**上红。
+    // 显式要 legacy 才测得到它原本想测的东西。
+    await withFacade(
+      `version: 3
+memory:
+  core: legacy
+`,
+      async (instance) => {
       let called = false
       const result = await instance.attachCoreBackend({
         resolveCoreModule: async () => {
@@ -137,14 +157,15 @@ memory:
           return { module: { MemoryService: FakeCoreService } }
         },
       })
-      assert.equal(called, false, 'legacy must not even try to load core')
-      assert.equal(result.ok, true)
-    })
+        assert.equal(called, false, 'legacy must not even try to load core')
+        assert.equal(result.ok, true)
+      },
+    )
   })
 })
 
 describe('配置校验', () => {
-  test('非法 core 值报错并回退 legacy', async () => {
+  test('非法 core 值报错并回退到 coreDefault()', async () => {
     await withFacade(
       `version: 3
 memory:
@@ -153,7 +174,7 @@ memory:
       (instance) => {
         const issues = instance.config.describe().issues
         assert.ok(issues.some((issue) => issue.path === 'memory.core'), 'a bad value must be reported')
-        assert.equal(instance.config.load().memory.core, 'legacy', 'and fall back to the default')
+        assert.equal(instance.config.load().memory.core, coreDefault(), 'and fall back to the default')
       },
     )
   })

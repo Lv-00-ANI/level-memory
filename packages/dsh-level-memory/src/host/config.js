@@ -99,6 +99,19 @@ export const CONFIG_MIGRATIONS = Object.freeze([
  *
  * @type {Record<string, unknown>}
  */
+/**
+ * 后端默认值 —— **唯一真相**。
+ *
+ * `DEFAULT_CONFIG.memory.core` 与"取值非法时的回退"都读它。早先这两处各写一遍
+ * 字面量，于是"改默认值"要记得改两处，漏一处就得到"默认 next 但写错回退
+ * legacy"这种自相矛盾的状态 —— 而那正是我这次改默认值时踩到的。
+ *
+ * @returns {'legacy' | 'next'}
+ */
+export function coreDefault() {
+  return 'next'
+}
+
 export const DEFAULT_CONFIG = Object.freeze({
   version: CURRENT_CONFIG_VERSION,
 
@@ -200,19 +213,27 @@ export const DEFAULT_CONFIG = Object.freeze({
     /**
      * 后端实现选择（双轨开关）。
      *
-     * - `legacy`（默认）：插件自带的后端，`memory.db` 单文件。
-     * - `next`：统一后端 `@level0000x/memory-core`（markdown 为真相 + 派生索引 +
-     *   Git 事件日志）。
+     * - `next`（**默认**）：统一后端 `@level0000x/memory-core` —— markdown 为真相、
+     *   派生索引可重建、Git 事件日志。
+     * - `legacy`：插件自带的后端，`memory.db` 单文件。**仅为回滚保留**。
      *
-     * **为什么默认仍是 legacy**：统一设计 §12 的回滚策略要求"P0 完成后先双轨
-     * 一段时间"。插件的 549 项测试是行为基线，直接换实现会让这批测试大面积
-     * 变红，而"红了"与"行为真的坏了"在那一堆失败里分不清。
+     * ## 为什么默认翻成了 next
      *
-     * 切到 `next` 前请先跑 `scripts/migrate-legacy.mjs`（默认 dry-run）。
-     * 两个后端的数据目录不同，互不覆盖：legacy 用 `memory.db`，
-     * next 用 `memories/` + `index.sqlite` + `log/`。
+     * 早先默认是 `legacy`，理由写在当时的注释里：回滚策略要求双轨一段时间，
+     * 而"549 项测试全绿"是 legacy 的行为基线，换实现会大面积变红。
+     *
+     * 那个理由的前提是**存量用户**。现在没有用户，也就没有数据迁移这件事 ——
+     * 继续让默认落在"仅为回滚保留"的实现上，等于让所有人从废弃路径开始。
+     *
+     * 两个后端的数据目录不同，互不覆盖（`memory.db` vs `memories/` +
+     * `index.sqlite` + `log/`），所以把 `core: next` 改回 `legacy` 随时可回滚，
+     * 反之亦然。**回滚存在，只是不再是默认方向。**
+     *
+     * 如果你的机器上还有 legacy 的 `memory.db` 想搬过来，跑：
+     *   node packages/memory-core/scripts/migrate-legacy.mjs            # dry-run
+     *   node packages/memory-core/scripts/migrate-legacy.mjs --apply
      */
-    core: 'legacy',
+    core: coreDefault(),
     /** 记忆库整理的间隔（轮）。 */
     consolidateEveryTurns: 50,
     /** 达到多少条活跃记忆才值得整理。 */
@@ -832,7 +853,11 @@ export function validate(config, issues) {
     })
     memoryConfig.isolation = 'session'
   }
-  // `memory.core`：双轨开关。取值只允许这两个，写错就报错并回退 legacy。
+  // `memory.core`：双轨开关。取值只允许这两个，写错就报错并回退到**默认值**。
+  //
+  // 注意这里回退的是 `coreDefault()` 而不是硬编码的 `'legacy'` ——
+  // 写错时该回到默认，而不是回到某个特定实现。硬编码会让"改默认值"
+  // 这件事在两个地方各有一份真相（我校验时就吃过这个：改了上面忘了这里）。
   if (!['legacy', 'next'].includes(memoryConfig.core)) {
     issues.push({
       level: 'error',
@@ -840,7 +865,7 @@ export function validate(config, issues) {
       message: "expected 'legacy' or 'next'",
       received: memoryConfig.core,
     })
-    memoryConfig.core = 'legacy'
+    memoryConfig.core = coreDefault()
   }
   memoryConfig.consolidateEveryTurns = num(
     'memory.consolidateEveryTurns',
@@ -1130,15 +1155,16 @@ memory:
   # 会话隔离。session（默认）= 记忆只在本会话可见；workspace = 按工作目录共享。
   isolation: session
   # 后端实现（双轨开关）。
-  #   legacy = 插件自带后端，单文件 memory.db（默认，行为与本版一致）
-  #   next   = 统一后端 memory-core：markdown 为真相 + 派生索引 + Git 事件日志
+  #   next   = 统一后端 memory-core：markdown 为真相 + 派生索引 + Git 事件日志（默认）
+  #   legacy = 插件自带后端，单文件 memory.db（仅为回滚保留）
   #
-  # 切到 next 之前请先跑：
+  # 两个后端的数据目录不同，互不覆盖（memory.db vs memories/ + index.sqlite + log/），
+  # 所以改回 legacy 随时可回滚。
+  #
+  # 若还有 legacy 的 memory.db 想搬过来：
   #   node packages/memory-core/scripts/migrate-legacy.mjs            # dry-run，只报账
   #   node packages/memory-core/scripts/migrate-legacy.mjs --apply    # 真正迁移
-  # 两个后端的数据目录不同，互不覆盖：legacy 用 memory.db，
-  # next 用 memories/ + index.sqlite + log/。
-  core: legacy
+  core: next
   # AI 整理记忆库：把"换了个说法的同一件事"合并成一条。只合并，不删除。
   # 两个条件都满足才跑：间隔够长，且活跃记忆够多。
   consolidateEveryTurns: 50
