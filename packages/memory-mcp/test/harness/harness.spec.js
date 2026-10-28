@@ -649,11 +649,28 @@ describe('内建 profile 与 profile.json 不得漂移', () => {
 })
 
 describe('transport 声明只列真正实现的', () => {
-  test('**不声明 streamable-http**（只有声明没有实现，是空头承诺）', () => {
-    // 这条钉住一个具体的历史问题：`capabilities.transport` 曾写成
-    // `['stdio', 'streamable-http']`，而代码里除了这条声明没有任何
-    // HTTP 相关实现。要用 HTTP 的人会以为"配一下就能用"。
-    assert.equal(DSH_PROFILE.capabilities.transport.includes('streamable-http'), false)
+  test('**声明的每一类传输都必须有实现**（而不是钉住某一类的有无）', () => {
+    // 这条原来写的是「不声明 streamable-http」，因为当时它确实没有实现。
+    // 现在实现了，于是那条断言变成了"要求这个能力永远不存在"——
+    // 它会在正确的改动上红。
+    //
+    // 改成断言**不变量**：声明的每一项都在已实现集合里。这样以后加传输
+    // 必须先有实现与测试，正是这条测试原本想守的东西。
+    const implemented = new Set(['stdio', 'streamable-http'])
+    const declared = DSH_PROFILE.capabilities.transport
+    for (const transport of declared) {
+      assert.ok(
+        implemented.has(transport),
+        `profile declares transport ${JSON.stringify(transport)} but nothing implements it`,
+      )
+    }
+    // 反向：实现里有的一定要声明，否则用户配不出来。
+    for (const transport of implemented) {
+      assert.ok(
+        declared.includes(transport),
+        `transport ${JSON.stringify(transport)} is implemented but not declared`,
+      )
+    }
   })
 
   test('声明了 stdio（这是真的实现了的）', () => {
@@ -678,10 +695,12 @@ describe('transport 声明只列真正实现的', () => {
       }).content,
     })
     const profile = structuredClone(DSH_PROFILE)
-    profile.capabilities.transport.push('streamable-http')
+    // 用一个**真的没有实现**的传输名。原先这里塞的是 `streamable-http`，
+    // 那时它没实现所以测试红；现在实现了，塞它反而**测不出**任何东西。
+    profile.capabilities.transport.push('sse')
     const result = await runDoctor({ profile, targetPath: target })
     const item = result.checks.find((check_) => check_.name === 'server-contract')
     assert.equal(item?.status, 'fail')
-    assert.match(String(item?.detail), /streamable-http/)
+    assert.match(String(item?.detail), /sse/)
   })
 })

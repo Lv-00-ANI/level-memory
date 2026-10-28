@@ -191,7 +191,9 @@ export async function runDoctor(options) {
     // 这一条来自一个具体的历史问题：`transport` 曾写成
     // `['stdio', 'streamable-http']`，而代码里没有任何 HTTP 实现。
     // 用的人会以为"配一下就能用"。现在声明与实现必须一致。
-    const IMPLEMENTED_TRANSPORTS = new Set(['stdio'])
+    // 只列**真正能跑**的传输。`server/http.js` 落地之后才把 streamable-http 加进来；
+// 之前它是个空头承诺（见 profile.js 的注释）。
+const IMPLEMENTED_TRANSPORTS = new Set(['stdio', 'streamable-http'])
     const transports = options.profile?.capabilities?.transport
     if (Array.isArray(transports)) {
       for (const kind of transports) {

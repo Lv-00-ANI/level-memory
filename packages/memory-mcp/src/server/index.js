@@ -25,6 +25,7 @@
  */
 
 import { buildTools } from './tools.js'
+import { createHttpTransport } from './http.js'
 import { McpServer, runStdioServer } from './jsonrpc.js'
 import { buildInstructions, instructionsHash, STATIC_RESOURCES, readResource } from './instructions.js'
 
@@ -131,12 +132,38 @@ export async function serve(options) {
       ;(options.diagnostic ?? ((chunk) => process.stderr.write(chunk)))(line)
     },
   })
+  // 传输是**可选的**（U-CAP-01）：默认 stdio，与历史行为一致。
+  // 选 http 时服务常驻，直到 `options.signal` 被 abort 或进程退出。
+  const transport = options.transport ?? 'stdio'
   try {
-    return await runStdioServer(app.server, {
+    if (transport === 'streamable-http') {
+      const http = createHttpTransport(app.server, {
+        ...(options.host === undefined ? {} : { host: options.host }),
+        ...(options.port === undefined ? {} : { port: options.port }),
+        ...(options.token === undefined ? {} : { token: options.token }),
+        ...(options.diagnostic === undefined ? {} : { diagnostic: options.diagnostic }),
+      })
+      const address = await http.listen()
+      // 常驻：等一个 abort 信号（方便测试与优雅关闭），否则永远不返回。
+      await new Promise((resolveDone) => {
+        const stop = () => {
+          void http.close().then(() => resolveDone(undefined))
+        }
+        if (options.signal !== undefined) {
+          if (options.signal.aborted) {
+            stop()
+            return
+          }
+          options.signal.addEventListener('abort', stop, { once: true })
+        }
+      })
+      return { transport, ...address }
+    }
+    return { transport: 'stdio', ...(await runStdioServer(app.server, {
       ...(options.input === undefined ? {} : { input: options.input }),
       ...(options.output === undefined ? {} : { output: options.output }),
       ...(options.diagnostic === undefined ? {} : { diagnostic: options.diagnostic }),
-    })
+    })) }
   } finally {
     app.close()
   }

@@ -221,16 +221,12 @@ export const DSH_PROFILE = Object.freeze({
     discovery: 'cordis-patch',
     // ── transport：只声明**已实现**的 ──
     //
-    // 这里曾经写成 `['stdio', 'streamable-http']`，但代码里除了这条声明
-    // 没有任何 HTTP 相关实现——和 `hookContext` 那次一样，是**空头承诺**。
+    // 这里曾经写成 `['stdio', 'streamable-http']` 而代码里什么都没有 ——
+    // 那是空头承诺，所以撤回过一段时间。现在 `server/http.js` 真的实现了，
+    // 于是重新列上（U-CAP-01 关闭）。
     //
-    // 现在的规矩：这个数组只列真正能跑的。要用 HTTP 的人看到 `['stdio']`
-    // 就知道得自己接传输层，而不是以为"配一下就能用"。
-    //
-    // @unimplemented(U-CAP-01) streamable-http —— 让服务常驻、可跨机、支持多客户端。
-    //   实现要点见 00-设计/后端统一与MCP双前端设计-v1.0.md §13.6.6。
-    //   真做了再把它加回这个数组，并把 defaults.transport 的校验放开。
-    transport: ['stdio'],
+    // 规矩不变：这个数组只列**真正能跑的**。加一项之前先有实现与测试。
+    transport: ['stdio', 'streamable-http'],
     channels: {
       tools: true,
       instructions: 'mcp-server-instructions',
@@ -255,7 +251,7 @@ export const DSH_PROFILE = Object.freeze({
   entry: { plugin: '@deepseek-ai/dsh-mcp-client', id: 'memory-mcp', serverName: 'memory' },
   instructions: { profile: 'dsh', includeProviderGuidance: true },
   defaults: {
-    transport: 'stdio',
+    transport: 'stdio', // 默认仍然是 stdio；http 需要显式指定
     toolCallTimeoutMs: 60000,
     // 取自 dsh-mcp-client 的 `maxInstructionBytes` 默认值：超出会让**连接失败**，
     // 所以我们的 instructions 必须远小于它（有测试守着）。

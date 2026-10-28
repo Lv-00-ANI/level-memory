@@ -24,6 +24,12 @@
 # 直接跑（stdio MCP 服务）
 node bin/server.js
 
+# 常驻 HTTP（只绑 127.0.0.1，端口让系统分配）
+node bin/server.js --transport http
+
+# 固定端口；跨机访问必须给 token
+node bin/server.js --transport http --port 8787 --host 0.0.0.0 --token "$MEMORY_HTTP_TOKEN"
+
 # 看看它会装到哪里
 node bin/cli.js adapt dsh --profile web
 
@@ -38,6 +44,24 @@ node bin/cli.js uninstall dsh --profile web --apply
 ```
 
 `adapt` 默认是 dry-run，不加 `--apply` 不写任何文件。
+
+### 两种传输
+
+| | stdio（默认） | streamable-http |
+|---|---|---|
+| 生命周期 | 绑在客户端子进程上 | 常驻，客户端只是连上来 |
+| 多客户端 | 每个客户端一个进程 + 一份索引 | 一个进程，共享 |
+| 暴露面 | 进程内 | **网络端口** |
+| 适用 | 同机、单客户端 | 多客户端、跨进程 |
+
+HTTP 端点：`POST /mcp`（JSON-RPC，批量与通知都支持）。
+
+**安全边界**：默认只绑 `127.0.0.1`。绑非回环地址**必须**给 token
+（`--token` 或 `MEMORY_HTTP_TOKEN`），否则进程直接起不来 ——
+与其让人无声地把记忆库裸奔到局域网，不如失败。
+
+**不支持服务端推送**：`GET /mcp` 回 405。工具都是同步返回的，挂一个永不
+推送的 SSE 端点只会让客户端以为支持流式然后等超时。
 
 ## 数据目录
 
