@@ -194,6 +194,9 @@ export {
   scoreFromCosine,
 } from './retrieve/vector.js'
 
+// ── 向量通道的真实模型适配（R-VEC-01）──
+export { createDenseEmbedder, denseToSparse } from './retrieve/dense.js'
+
 // ── 文档层 ──
 export {
   ANCHOR_STATES,

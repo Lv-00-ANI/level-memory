@@ -7,7 +7,7 @@
 >   [API参考](API参考.md)
 > - MCP 的工具表见 [packages/memory-mcp/README.md](../packages/memory-mcp/README.md)
 >
-> 导出总数 **176**（由 `scripts/check-exports.mjs` 机械核对，改一个数字就红）。
+> 导出总数 **178**（由 `scripts/check-exports.mjs` 机械核对，改一个数字就红）。
 
 ---
 
@@ -255,6 +255,33 @@ new MemoryService({
 
 默认的 `HashEmbedder` 是**特征哈希**，不是语义模型。实测开启它会让 top1
 从 91.7% 掉到 87.5%（噪声多于信号），所以它没有资格默认打开。
+
+### 接一个真模型：稠密 → 稀疏
+
+真模型返回的是**稠密**数组（768 / 1536 维），而契约要**稀疏** `Map`。
+`createDenseEmbedder` 做这一层转换：
+
+```js
+import { createDenseEmbedder } from 'memory-core'
+
+const service = new MemoryService({
+  home,
+  embedder: createDenseEmbedder((text) => model.embedSync(text), { tier: 'my-model' }),
+})
+
+// 通道默认仍然关闭，要显式开
+service.recall({ query: '...', vectorEnabled: true })
+```
+
+转换里有两件事非做不可：
+
+| 做什么 | 为什么 |
+|---|---|
+| 丢掉零 | 1536 维里通常只有几十个非零；留着让每次比较白搬 20 倍数据 |
+| 丢掉 NaN / Infinity | 模型偶尔吐 NaN；留着会让余弦变 NaN，**静默污染整批排序** |
+
+`embed()` 是**同步**契约（core 的召回是同步的）。异步模型需要自己先把
+向量算好并缓存 —— 那超出本模块范围。
 
 ---
 

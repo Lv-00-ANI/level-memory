@@ -277,6 +277,7 @@ export class MemoryIndex {
     ensureColumn(db, 'memory', 'valid_from', 'TEXT')
     ensureColumn(db, 'memory', 'valid_until', 'TEXT')
     ensureColumn(db, 'memory', 'believed_at', 'TEXT')
+
     db.exec('UPDATE memory SET believed_at = updated_at WHERE believed_at IS NULL')
 
     // 属性表：facets 展开成行，供 FCA 概念查询与"按属性过滤"。
@@ -324,9 +325,24 @@ export class MemoryIndex {
         turn INTEGER NOT NULL,
         session TEXT NOT NULL,
         tokens INTEGER NOT NULL,
-        memory_refs TEXT NOT NULL
+        memory_refs TEXT NOT NULL,
+        -- 归因指纹（R-ATTR-01 的可行部分）：我们**实际追加**的那段文字的
+        -- 哈希与字节数。没有它，"审计说注入了、模型说没看到"无从核对 ——
+        -- 因为没有一个可比对的目标。
+        payload_hash TEXT,
+        payload_bytes INTEGER,
+        payload_segments TEXT
       )
     `)
+
+    // injection_log 的列要在**建表之后**补 —— 老库升级时表可能还没有。
+    //
+    // 我第一版把这三行放在 `memory` 的补列旁边（那在建表之前），于是每次
+    // `open()` 都报 `no such table: injection_log`，203 条测试一起红。
+    // 补列的调用点必须晚于它所属的 `CREATE TABLE`。
+    ensureColumn(db, 'injection_log', 'payload_hash', 'TEXT')
+    ensureColumn(db, 'injection_log', 'payload_bytes', 'INTEGER')
+    ensureColumn(db, 'injection_log', 'payload_segments', 'TEXT')
 
     this.#writeMeta('index_schema_version', String(INDEX_SCHEMA_VERSION))
   }
@@ -826,7 +842,10 @@ export class MemoryIndex {
   recordInjection(entry) {
     const db = this.#handle()
     db.prepare(
-      'INSERT OR REPLACE INTO injection_log(injection_id, at, turn, session, tokens, memory_refs) VALUES(?,?,?,?,?,?)',
+      `INSERT OR REPLACE INTO injection_log(
+         injection_id, at, turn, session, tokens, memory_refs,
+         payload_hash, payload_bytes, payload_segments
+       ) VALUES(?,?,?,?,?,?,?,?,?)`,
     ).run(
       entry.injection_id,
       new Date().toISOString(),
@@ -834,6 +853,9 @@ export class MemoryIndex {
       entry.session,
       entry.tokens,
       JSON.stringify(entry.refs),
+      entry.payloadHash ?? null,
+      entry.payloadBytes ?? null,
+      entry.payloadSegments === undefined ? null : JSON.stringify(entry.payloadSegments),
     )
   }
 
@@ -845,7 +867,12 @@ export class MemoryIndex {
     const db = this.#handle()
     const row = db.prepare('SELECT * FROM injection_log WHERE injection_id = ?').get(injectionId)
     if (row === undefined) return undefined
-    return { ...row, refs: JSON.parse(String(row.memory_refs)) }
+    return {
+      ...row,
+      refs: JSON.parse(String(row.memory_refs)),
+      payloadSegments:
+        typeof row.payload_segments === 'string' ? JSON.parse(row.payload_segments) : undefined,
+    }
   }
 
   /**

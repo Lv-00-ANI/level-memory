@@ -33,6 +33,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { randomBytes } from 'node:crypto'
 import { createHash } from 'node:crypto'
 
+import { byteLength } from './contract/bytes.js'
 import { ERR, EXTRACTION_CODES, GATE_CODES, MemoryError } from './contract/errors.js'
 import { normalizeScopeKey } from './contract/types.js'
 import { createScopeAlias } from './service/scope-alias.js'
@@ -40,6 +41,7 @@ import { normalizeFacets, normalizeIsoDate, normalizeWriteRequest } from './cont
 import { MemoryStore } from './content/store.js'
 import { evaluateWrite, gateAuditRecord } from './gate/write.js'
 import { sanitizeForWrite } from './contract/sanitize.js'
+import { hashSegment } from './inject/compiler.js'
 import { compileInjectionPlan } from './inject/compiler.js'
 import { collectPassages, selectPassages } from './inject/passages.js'
 import { ClassificationEngine } from './classify/engine.js'
@@ -1413,6 +1415,10 @@ export class MemoryService {
     })
 
     // 审计：记下这一轮模型看到了哪些记忆（只存引用，不存正文）。
+    //
+    // `payloadText` 是**实际交付的那段文字**（各段 content 按顺序拼起来）。
+    // 只用于算指纹，不落库 —— 正文仍在 markdown，审计里存哈希就够。
+    const payloadText = plan.segments.map((segment) => segment.content).join('\n\n')
     try {
       this.index.recordInjection({
         injection_id: plan.injection_id,
@@ -1420,6 +1426,27 @@ export class MemoryService {
         session: request.session ?? '',
         tokens: plan.tokens,
         refs: plan.segments.flatMap((segment) => segment.items),
+        // 归因指纹（R-ATTR-01 的可行部分）。
+        //
+        // 审计原来只存 `memory_id@version` —— 能回答"注入了哪几条"，
+        // 回答不了"那段文字到底是什么"。于是「审计说注入了、模型说没看到」
+        // 这类争议没有可比对的目标。
+        //
+        // 现在记下**实际追加内容**的哈希与字节数，加上每段的指纹。事后能问：
+        // "模型引用的那段话，哈希对得上任何一次注入吗？"对不上就是它编的。
+        //
+        // 这**不是**完整的归因：真正的归因要求"宿主装配之后的最终 prompt"
+        // 与"我们准备的那段"逐字节相等（R-ATTR-01 未做的那一半）。差别在于
+        // 宿主可能改写、截断、或根本没采纳。这里只能证明"我们交付了什么"，
+        // 不能证明"模型收到了什么"。
+        payloadHash: hashSegment(payloadText),
+        payloadBytes: byteLength(payloadText),
+        payloadSegments: plan.segments.map((segment) => ({
+          id: segment.id,
+          hash: segment.hash,
+          tokens: segment.tokens,
+          items: segment.items.length,
+        })),
       })
     } catch (error) {
       this.#degrade('injection-audit', error)
