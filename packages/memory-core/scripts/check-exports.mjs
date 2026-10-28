@@ -7,6 +7,32 @@ const m = await import(new URL('src/index.js', PKG).href)
 const names = Object.keys(m).sort()
 console.log('导出总数:', names.length)
 
+// ── 文档里的数字必须与真实导出数一致 ──
+//
+// `docs/memory-core-API参考.md` 开头写着"导出总数 N"。那个 N 会随实现漂移，
+// 而**一个自称准确的文档比没有文档更糟**：读的人会拿它当基准。
+//
+// 所以这里机械核对。改导出就该改文档，否则红。
+const docUrl = new URL('../../docs/memory-core-API参考.md', PKG)
+let docText = ''
+try {
+  docText = await (await import('node:fs/promises')).readFile(docUrl, 'utf8')
+} catch {
+  console.log('  （未找到 API 参考文档，跳过数字核对）')
+}
+if (docText.length > 0) {
+  const claimed = /导出总数\s*\*\*(\d+)\*\*/.exec(docText)
+  if (claimed === null) {
+    console.log('  API 参考文档里没写导出总数（应为「导出总数 **N**」）')
+    process.exitCode = 1
+  } else if (Number(claimed[1]) !== names.length) {
+    console.log(`  API 参考文档说 ${claimed[1]} 个，实际 ${names.length} 个 —— 改一个就该改另一个`)
+    process.exitCode = 1
+  } else {
+    console.log(`  文档数字一致：${names.length}`)
+  }
+}
+
 const missing = []
 for (const name of names) {
   if (m[name] === undefined) missing.push(name)

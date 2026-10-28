@@ -13,7 +13,7 @@
 |---|---|---|
 | `packages/dsh-level-memory` | DSH 原生插件（**前端 A**） | ✅ 本文主体 |
 | `packages/memory-mcp` | 独立 MCP 服务（**前端 B**） | 见 `packages/memory-mcp/README.md` |
-| `packages/memory-core` | 两个前端共用的**后端** | 见文末「后端（memory-core）」一节 |
+| `packages/memory-core` | 两个前端共用的**后端** | 见文末「后端（memory-core）」一节；完整 API 见 [memory-core-API参考](memory-core-API参考.md) |
 
 下文的 `contracts/` `core/` `backend/` `host/` `features/` 都是**插件内部**的
 目录。后端的分层完全不同，另起一节讲。

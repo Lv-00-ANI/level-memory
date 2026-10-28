@@ -72,7 +72,8 @@
 |[docs/本地向量召回配置指南.md](docs/本地向量召回配置指南.md)|语义召回怎么配（模型由你提供）|
 |[docs/未完成清单.md](docs/未完成清单.md)|**没做完的东西在哪**——全部未完成项 + ID + 触发条件（P0-2 机制的产物）|
 |[docs/排障手册.md](docs/排障手册.md)|症状 → 原因 → 动作|
-|[docs/API参考.md](docs/API参考.md)|面向改代码的人：模块契约与可复用纯函数|
+|[docs/API参考.md](docs/API参考.md)|面向改代码的人：**插件**内部的模块契约与可复用纯函数|
+|[docs/memory-core-API参考.md](docs/memory-core-API参考.md)|面向改代码的人：**后端**（memory-core）的 176 个导出与三条容易踩的契约|
 |[packages/dsh-level-memory/docs/缺陷记录.md](packages/dsh-level-memory/docs/缺陷记录.md)|已修缺陷的形态与教训（53 个）|
 
 \---
