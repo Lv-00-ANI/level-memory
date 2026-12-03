@@ -261,6 +261,21 @@ export class MemoryIndex {
     db.exec('CREATE INDEX IF NOT EXISTS memory_turn ON memory(created_turn)')
     db.exec('CREATE INDEX IF NOT EXISTS memory_shape ON memory(length_tier, structure_tier)')
     db.exec('CREATE INDEX IF NOT EXISTS memory_validity ON memory(valid_from, valid_until)')
+    // 按内容哈希判重的查询索引（见 `findByContentHash`）。
+    //
+    // **为什么需要它**：服务层过去用「内容派生的 id」当查询键去 `get(id)`，
+    // 那依赖一个隐含假设 —— `memory_id === memoryIdFromContent(content_hash)`。
+    // 一旦某条记忆的 id 不再等于这个派生值（内容被改写、或从别处迁入），
+    // 那个查法就**找不到它**，于是同样的内容会被当成新记忆再建一条：
+    // 去重语义静默失效，而且没有任何报错。
+    //
+    // 索引带上 `scope` 与 `scope_key`：判重只在**同一作用域**内成立，
+    // 不同会话/工作区的同样内容应当各记各的。把作用域放进索引也顺带让这个
+    // 查询走索引而不是全表扫。
+    //
+    // **不是 UNIQUE**：同一条内容可能同时存在于不同状态（例如墓碑化后又被重写），
+    // 唯一约束会把一条合法的写入变成一个报错。
+    db.exec('CREATE INDEX IF NOT EXISTS memory_content_hash ON memory(scope, scope_key, content_hash)')
 
     // ── 加列迁移（U-P2-08）──
     //
@@ -686,6 +701,51 @@ export class MemoryIndex {
       pin: Number(row.pin) === 1,
       sensitive: Number(row.sensitive) === 1,
       facets: this.facetsOf(memoryId),
+    }
+  }
+
+  /**
+   * 按 `content_hash` + 作用域查一行（不回 markdown）。
+   *
+   * ## 它补的是什么
+   *
+   * 早先判重靠「内容派生的 id」：`get(memoryIdFromContent(hash))`。那等于把
+   * **两个不同的概念**（身份 / 内容指纹）当成同一个，只要它们的派生关系一变，
+   * 判重就静默失效。这个方法让判重回到它本来的依据：**内容哈希本身**。
+   *
+   * ## 多条命中时怎么选
+   *
+   * 同一 `(scope, scope_key, content_hash)` 理论上应当只有一条，但下列情况会
+   * 出现多条，所以必须有**确定性**的取舍 —— 不确定的取舍会让同一份数据在两次
+   * 运行里给出不同结果，那比选错更难查：
+   *
+   * 1. `status = 'active'` 优先：要合并的是"活着的那条"，不是历史残留；
+   * 2. 版本号大者优先：同一内容被反复确认过时，版本高的记录更完整；
+   * 3. 更新时间晚者优先；
+   * 4. 最后按 `memory_id` 升序兜底 —— 保证**任何**输入下结果唯一。
+   *
+   * @param {string} hash 内容哈希。
+   * @param {{ scope?: string, scope_key?: string }} [options] 作用域（判重只在同一作用域内成立）。
+   * @returns {Record<string, unknown> | undefined}
+   */
+  findByContentHash(hash, options = {}) {
+    const db = this.#handle()
+    const row = db
+      .prepare(
+        `SELECT * FROM memory
+          WHERE content_hash = ? AND scope = ? AND scope_key = ?
+          ORDER BY (status = 'active') DESC, version DESC, updated_at DESC, memory_id ASC
+          LIMIT 1`,
+      )
+      .get(String(hash ?? ''), String(options.scope ?? ''), String(options.scope_key ?? ''))
+    if (row === undefined) return undefined
+    // 与 `get()` 返回同一形状：布尔字段归一、facets 一起带上。
+    // 两处形状必须一致 —— 调用方会把它当"一条记忆"直接用。
+    return {
+      ...row,
+      pin: Number(row.pin) === 1,
+      sensitive: Number(row.sensitive) === 1,
+      facets: this.facetsOf(String(row.memory_id)),
     }
   }
 

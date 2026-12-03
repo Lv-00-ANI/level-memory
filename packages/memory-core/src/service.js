@@ -2077,14 +2077,23 @@ export class MemoryService {
    * @returns {Record<string, unknown> | undefined}
    */
   #findByContentHash(contentHash, request) {
-    // 索引里没有按 content_hash 的查询接口时，退化为按 id 查（内容寻址的 id 也是派生的）。
-    const id = memoryIdFromContent(contentHash)
-    const row = this.index.get(id)
+    // 直接按内容哈希查索引 —— **不再**用「内容派生的 id」当查询键。
+    //
+    // 那个旧查法隐含一个假设：`memory_id === memoryIdFromContent(content_hash)`。
+    // 只要这条等式一旦不成立（内容被改写、记录从别处迁入、将来的 `purge`
+    // 重写了正文），同样的内容就会被当成新记忆再建一条 —— 去重静默失效。
+    //
+    // 作用域过滤交给索引查询：判重只在同一 `scope` + `scope_key` 内成立，
+    // 不同会话里的同样内容应当各记各的。
+    const row = this.index.findByContentHash(contentHash, {
+      scope: request.scope,
+      scope_key: request.scope_key,
+    })
     if (row === undefined) return undefined
-    if (String(row.scope) !== request.scope) return undefined
-    if (String(row.scope_key) !== request.scope_key) return undefined
-    if (String(row.content_hash) !== contentHash) return undefined
-    const loaded = this.store.read(id)
+
+    // 索引行可能在、正文却读不出来（索引与内容不一致）。那时不能当成"已存在"：
+    // 当成已存在会去 MERGE 一条读不出正文的记录，等于把这条内容吞掉。
+    const loaded = this.store.read(String(row.memory_id))
     if (loaded === undefined) return undefined
     return { ...loaded.frontmatter, body: loaded.body, ...row }
   }
