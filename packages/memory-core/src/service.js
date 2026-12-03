@@ -54,6 +54,7 @@ import { DEFAULT_ALIASES, parseAtom, partitionFacets } from './classify/atoms.js
 import { ALIAS_FACET, aliasesFromRecords, mergeAliases, toPhraseIndex } from './classify/aliases.js'
 import { DocStore } from './docs/store.js'
 import { prepareDocsWorkspace, resolveDocsRoot } from './docs/workspace.js'
+import { readAgentSource, writeAgentSource } from './docs/agent.js'
 import { hashPassage } from './docs/anchor.js'
 import { DIGEST_FACET, TIMELINE_TITLE, renderTimelineEntry, summarizeTurn as summarizeTurnImpl } from './digest/summary.js'
 import { reviseForWrite } from './shape/revise.js'
@@ -1109,6 +1110,59 @@ export class MemoryService {
       this.#freezeDocsRoot()
     }
     return { applied: !frozen, root: this.docsRoot.root, source: this.docsRoot.source }
+  }
+
+  /**
+   * 设置工作区指令（`.level-memory/AGENT.md` 的内容）。
+   *
+   * ## 只管真身，不管注入
+   *
+   * 这里只把内容写到文档工作区；**注入由插件侧完成**（`memory-agent` 段，
+   * 渲染成原生的 `<system-reminder>` 形态）。core 不认识 prompt 通道，
+   * 也不该认识。
+   *
+   * ## 为什么不碰项目根的 `AGENTS.md`
+   *
+   * 那个文件属于用户。原生 `dsh-agent-instructions` 会加载它，我们不该：
+   *
+   * - 用我们的内容覆盖它（毁掉用户的指令）；
+   * - 在它不存在时创建它（让用户以为插件在冒充他的配置）；
+   * - 与它同名共存（两份内容抢一个文件）。
+   *
+   * 所以我们的指令只多一条注入，不影响用户原有那条。
+   *
+   * @param {object} input
+   * @param {string} input.body 指令正文。
+   * @returns {{ written: boolean, path: string }}
+   */
+  writeAgentInstructions(input) {
+    this.open()
+    this.#ensureDocsWorkspace()
+    const body = String(input.body ?? '')
+    if (body.trim().length === 0) {
+      throw new MemoryError(ERR.INVALID_REQUEST, 'agent instructions must not be empty')
+    }
+
+    const result = writeAgentSource({ docsRoot: this.docsRoot.root, content: body })
+    this.#audit({ type: 'agent.instructions', path: result.path, turn: 0 })
+    return { written: true, path: result.path }
+  }
+
+  /**
+   * 读工作区指令的真身（给插件的 `memory-agent` 段用）。
+   *
+   * **刻意不读**项目根的 `AGENTS.md`：那条路径由宿主原生加载，重复读会让
+   * 同一份内容进两次上下文。
+   *
+   * @returns {string | undefined}
+   */
+  readAgentInstructions() {
+    this.open()
+    if (this.docsWorkspace === undefined) {
+      // 还没写过文档：真身可能来自另一台机器/另一个进程，读一下也无妨。
+      if (this.docsRootFrozen !== true) this.#freezeDocsRoot()
+    }
+    return readAgentSource(this.docsRoot.root)
   }
 
   /**

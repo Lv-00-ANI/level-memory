@@ -75,6 +75,8 @@ export class ContributionManager {
     const failed = []
     const tasks = [
       { kind: 'section', name: CONTRIBUTION_NAMES.PREAMBLE, order: this.preambleOrder },
+      // 工作区指令排在最前：它是"该怎么做"，记忆是"参考内容"。
+      { kind: 'context', name: CONTRIBUTION_NAMES.AGENT, order: CONTRIBUTION_ORDERS.AGENT },
       { kind: 'context', name: CONTRIBUTION_NAMES.DIGEST, order: CONTRIBUTION_ORDERS.DIGEST },
       { kind: 'context', name: CONTRIBUTION_NAMES.STATE, order: CONTRIBUTION_ORDERS.STATE },
       { kind: 'context', name: CONTRIBUTION_NAMES.SLOT, order: CONTRIBUTION_ORDERS.SLOT },
@@ -136,6 +138,9 @@ export class ContributionManager {
       switch (name) {
         case CONTRIBUTION_NAMES.PREAMBLE:
           return preambleText()
+        case CONTRIBUTION_NAMES.AGENT:
+          // 读一次文件、渲染一次；内容不变时字节不变，宿主不会重新追加。
+          return Render.agent(this.memory.agentInstructions)
         case CONTRIBUTION_NAMES.DIGEST:
           return Render.digest(this.memory.digestText)
         case CONTRIBUTION_NAMES.STATE:

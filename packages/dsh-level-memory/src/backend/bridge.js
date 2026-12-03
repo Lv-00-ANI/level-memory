@@ -1,4 +1,4 @@
-﻿/**
+/**
  * 桥接层 —— 把 `memory-core` 适配成插件现有的接口形状。
  *
  * ## 为什么是"桥"而不是"替换"
@@ -292,6 +292,39 @@ export class CoreBackedService {
    */
   readDoc(docId) {
     return this.core.readDoc(docId)
+  }
+
+  /**
+   * 写工作区指令（`.level-memory/AGENT.md`）。
+   *
+   * 转发而不是让门面直接碰 core：门面只认识"后端"，两种后端（legacy / next）
+   * 都该有这个方法。legacy 后端没有 → 门面会拿到 `undefined` 并降级。
+   *
+   * @param {{ body: string }} input
+   * @returns {{ written: boolean, path: string } | undefined}
+   */
+  writeAgentInstructions(input) {
+    if (typeof this.core.writeAgentInstructions !== 'function') return undefined
+    return this.core.writeAgentInstructions(input)
+  }
+
+  /**
+   * 读工作区指令的真身（给 `memory-agent` 段渲染）。
+   *
+   * @returns {string | undefined}
+   */
+  readAgentInstructions() {
+    if (typeof this.core.readAgentInstructions !== 'function') return undefined
+    return this.core.readAgentInstructions()
+  }
+
+  /**
+   * 文档根（含来源），给门面拼 `.level-memory/AGENT.md` 的路径。
+   *
+   * @returns {{ root: string, source: string, workspace: string }}
+   */
+  get docsRoot() {
+    return this.core.docsRoot
   }
 
   /**

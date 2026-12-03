@@ -187,6 +187,10 @@ export class MemoryFacade {
     this.compactionProbe = { detectable: false, compacted: false }
     /** 累计发出过多少次压缩提醒（诊断用）。 */
     this.compactionNotices = 0
+    /** 工作区指令的缓存（见 `agentInstructions` getter）。 */
+    this.agentStamp = ''
+    /** @type {string | undefined} */
+    this.agentCache = undefined
 
     /** @type {((order: number) => Promise<{ ok: boolean, detail?: string }>) | null} */
     this.preambleReorderer = null
@@ -2082,6 +2086,47 @@ export class MemoryFacade {
    *
    * @returns {Record<string, unknown>}
    */
+  /**
+   * 工作区指令的内容与显示路径（给 `memory-agent` 贡献渲染用）。
+   *
+   * ## 为什么带缓存
+   *
+   * 这个 getter 在**每次** prompt 组装时被调用（DSH 重新求值每个 context 段的
+   * text）。若每次都读盘，那是每轮一次文件 IO —— 而文件在两次写入之间不会变。
+   * 所以按 mtime+size 缓存。
+   *
+   * 判据故意用 mtime+size 而不是内容哈希：要的是"文件可能变了"，不是"内容确实
+   * 变了"。前者便宜得多，且误判只会多读一次。
+   *
+   * @returns {{ text?: string, displayPath?: string } | undefined}
+   */
+  get agentInstructions() {
+    const core = this.core
+    if (core === null || typeof core.readAgentInstructions !== 'function') return undefined
+    try {
+      const root = core.docsRoot?.root
+      if (typeof root !== 'string' || root.length === 0) return undefined
+      const path = join(root, 'AGENT.md')
+      let stamp = ''
+      try {
+        const stat = statSync(path)
+        stamp = `${stat.mtimeMs}:${stat.size}`
+      } catch {
+        stamp = 'absent'
+      }
+      if (stamp !== this.agentStamp) {
+        this.agentStamp = stamp
+        this.agentCache = core.readAgentInstructions()
+      }
+      const text = this.agentCache
+      if (typeof text !== 'string' || text.trim().length === 0) return undefined
+      return { text, displayPath: '.level-memory/AGENT.md' }
+    } catch (error) {
+      this.log('warn', 'dsh-level-memory could not read the agent instructions', error)
+      return undefined
+    }
+  }
+
   describe() {
     const memory = this.memory
     const config = this.config.describe()

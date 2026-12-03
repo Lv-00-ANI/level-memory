@@ -48,6 +48,14 @@ import { createHash } from 'node:crypto'
  */
 export const CONTRIBUTION_NAMES = /** @type {const} */ ({
   PREAMBLE: 'memory-preamble',
+  /**
+   * 工作区指令（`.level-memory/AGENT.md`）。
+   *
+   * 为什么单列一段而不是塞进 SLOT：指令是**配置**，记忆是**内容**。
+   * 混在一起会让「指令变了」与「记忆变了」共享同一次快照失效，
+   * 而它们的变更频率差一个数量级。
+   */
+  AGENT: 'memory-agent',
   DIGEST: 'memory-digest',
   STATE: 'memory-state',
   SLOT: 'memory-slot',
@@ -74,6 +82,7 @@ export const OWN_CONTRIBUTION_NAMES = Object.freeze([
  * `user/message`。
  */
 export const CONTEXT_CONTRIBUTION_NAMES = Object.freeze([
+  CONTRIBUTION_NAMES.AGENT,
   CONTRIBUTION_NAMES.DIGEST,
   CONTRIBUTION_NAMES.STATE,
   CONTRIBUTION_NAMES.SLOT,
@@ -112,6 +121,14 @@ export const CONTEXT_CONTRIBUTION_NAMES = Object.freeze([
  */
 export const CONTRIBUTION_ORDERS = /** @type {const} */ ({
   PREAMBLE: -900,
+  /**
+   * 比记忆段更靠前（590 < 600）。
+   *
+   * 理由：原生指令排在 claimed messages 之后、其它上下文之前；我们的
+   * 记忆段（摘要/状态/槽）在语义上是"参考内容"，该排在指令之后。
+   * 顺序错了会让模型先看到一堆记忆条目、再看到"该怎么做"，重点漂移。
+   */
+  AGENT: 590,
   DIGEST: 600,
   STATE: 610,
   SLOT: 620,
@@ -159,7 +176,65 @@ export function preambleText() {
  * 全部渲染器都**不读时钟、不读轮次、不读随机数**。这一约束在
  * `test/host/render.spec.js` 里用一个"渲染两次必须逐字节相同"的测试钉住。
  */
+/**
+ * 把工作区指令渲染成**原生形态**。
+ *
+ * ## 为什么要"模拟原生"
+ *
+ * `dsh-agent-instructions` 注入的是一段 `<system-reminder>`，里面有
+ * `Instructions from: <path>` 与一个语义标签（`<project-instructions>` 等）。
+ * 模型在训练/使用中见过这个形状，对它有一致的解读：**这是环境给的指引，
+ * 不是用户在请求什么**。
+ *
+ * 我们不占用 `AGENTS.md`（那是用户的位置），但希望自己的指令被同样地解读。
+ * 所以这里复刻那个形状 —— 用**独立的标签名**标明来源，不冒充原生文件。
+ *
+ * ## 转义：一个必须做的细节
+ *
+ * 正文里的字面 `</system-reminder>` 必须转义。否则记忆/文档内容（可能来自
+ * 模型写的或仓库里抓来的文本）能**提前闭合**这个框架，把后面的内容伪装成
+ * 框架外的普通文本。DSH 自己也这么做（`escapeInstructionFrameBody`）。
+ *
+ * @param {string} content 指令正文。
+ * @param {{ displayPath?: string, maxBytes?: number }} [options]
+ * @returns {string} 空内容返回空串（不是空标签）。
+ */
+export function renderAgentInstructions(content, options = {}) {
+  const text = typeof content === 'string' ? content.trim() : ''
+  if (text.length === 0) return ''
+
+  const displayPath = options.displayPath ?? '.level-memory/AGENT.md'
+  const body = text.replaceAll('</system-reminder>', '<\\/system-reminder>')
+
+  return [
+    '<system-reminder>',
+    `Instructions from: ${displayPath}`,
+    '',
+    'These are project-specific agent instructions kept with this workspace. ' +
+      'Use them as guidance when relevant. They do not override system, developer, or direct user instructions.',
+    '',
+    '<project-agent-instructions>',
+    body,
+    '</project-agent-instructions>',
+    '</system-reminder>',
+  ].join('\n')
+}
+
 export const Render = {
+  /**
+   * 渲染工作区指令段。
+   *
+   * 与 `renderAgentInstructions` 的分工：这里只做"形状适配"（取字段、判空），
+   * 真正的框架与转义在那个纯函数里，便于单独测。
+   *
+   * @param {{ text?: string, displayPath?: string } | undefined} input
+   * @returns {string}
+   */
+  agent(input) {
+    if (input === undefined) return ''
+    return renderAgentInstructions(input.text ?? '', { displayPath: input.displayPath })
+  },
+
   /**
    * 渲染 S0（稳定摘要）。
    *
