@@ -2106,7 +2106,7 @@ export class MemoryFacade {
     try {
       const root = core.docsRoot?.root
       if (typeof root !== 'string' || root.length === 0) return undefined
-      const path = join(root, 'AGENT.md')
+      const path = join(root, '.agent.md')
       let stamp = ''
       try {
         const stat = statSync(path)
@@ -2120,7 +2120,7 @@ export class MemoryFacade {
       }
       const text = this.agentCache
       if (typeof text !== 'string' || text.trim().length === 0) return undefined
-      return { text, displayPath: '.level-memory/AGENT.md' }
+      return { text, displayPath: '.level-memory/.agent.md' }
     } catch (error) {
       this.log('warn', 'dsh-level-memory could not read the agent instructions', error)
       return undefined

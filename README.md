@@ -550,7 +550,7 @@ printf ".level-memory/\n" >> .git/info/exclude
 
 | 位置 | 走哪条路 | 说明 |
 |---|---|---|
-| `.level-memory/AGENT.md` | **我们自己的注入**（`memory-agent` 段），渲染成原生形态 | 不占用你的 `AGENTS.md`；你那份仍由 DSH 原生加载 |
+| `.level-memory/.agent.md` | **我们自己的注入**（`memory-agent` 段），渲染成原生形态 | 不占用你的 `AGENTS.md`；你那份仍由 DSH 原生加载 |
 | `.level-memory/skill/` | **宿主原生技能目录**（注册到 `ctx.skills`） | 模型能在目录里看见、按需加载正文，用户能 `/name` 调 |
 
 技能文件的格式是**原生 skill 格式**（不是我们的文档 frontmatter）：

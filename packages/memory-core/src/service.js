@@ -1106,7 +1106,7 @@ export class MemoryService {
   }
 
   /**
-   * 设置工作区指令（`.level-memory/AGENT.md` 的内容）。
+   * 设置工作区指令（`.level-memory/.agent.md` 的内容）。
    *
    * ## 只管真身，不管注入
    *

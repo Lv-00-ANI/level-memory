@@ -295,7 +295,7 @@ export class CoreBackedService {
   }
 
   /**
-   * 写工作区指令（`.level-memory/AGENT.md`）。
+   * 写工作区指令（`.level-memory/.agent.md`）。
    *
    * 转发而不是让门面直接碰 core：门面只认识"后端"，两种后端（legacy / next）
    * 都该有这个方法。legacy 后端没有 → 门面会拿到 `undefined` 并降级。
@@ -319,7 +319,7 @@ export class CoreBackedService {
   }
 
   /**
-   * 文档根（含来源），给门面拼 `.level-memory/AGENT.md` 的路径。
+   * 文档根（含来源），给门面拼 `.level-memory/.agent.md` 的路径。
    *
    * @returns {{ root: string, source: string, workspace: string }}
    */

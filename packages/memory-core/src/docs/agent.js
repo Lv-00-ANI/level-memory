@@ -1,5 +1,5 @@
 /**
- * 工作区指令（`.level-memory/AGENT.md`）的**真身**读写。
+ * 工作区指令（`.level-memory/.agent.md`）的**真身**读写。
  *
  * ## 它是什么，不是什么
  *
@@ -10,9 +10,25 @@
  *
  * | | 用户自己的 | 我们的 |
  * |---|---|---|
- * | 文件 | `<projectRoot>/AGENTS.md` | `<workspace>/.level-memory/AGENT.md` |
+ * | 文件 | `<projectRoot>/AGENTS.md` | `<workspace>/.level-memory/.agent.md` |
  * | 注入 | DSH 原生（`dsh-agent-instructions`） | **我们自己的注入代码**，渲染成原生形态 |
  * | 谁维护 | 用户 | 插件（模型可写） |
+ *
+ * ## 为什么名字是 `.agent.md`（小写、带点、不缩写）
+ *
+ * 三个字符都有用途，不是风格：
+ *
+ * | 写法 | 后果 |
+ * |---|---|
+ * | `AGENTS.md` | 抢用户的名字 |
+ * | `AGENT.md`（大写） | 与宿主的 `AGENTS.md` 只差一个字母，人和 glob 都容易混，而且会被 `*.md` 递归扫描当成普通文档 |
+ * | **`.agent.md`** | **点开头 = 隐藏**，`*.md` 类扫描默认跳过它 |
+ *
+ * **点开头是为了防"递归读文件"出事**：这个目录里其它 `.md` 都是可被片段化
+ * 遍历的普通文档，而这份是**整篇**语义、且自己会被注入 —— 让遍历器把它当成
+ * 一份普通文档去切片段、递归展开，会得到荒唐结果（甚至自引用）。
+ *
+ * 隐藏名是一道**结构性**的防线，不依赖任何一处遍历器记得"跳过它"。
  *
  * ## 为什么要"渲染成原生形态"
  *
@@ -33,7 +49,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 
 /** 真身：文档工作区里的文件名。 */
-export const AGENT_SOURCE_NAME = 'AGENT.md'
+export const AGENT_SOURCE_NAME = '.agent.md'
 
 /**
  * 真身路径。

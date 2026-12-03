@@ -66,18 +66,18 @@ describe('真身读写', () => {
     assert.equal(readAgentSource(docsRoot), '第二版', 'config file, not an append-only log')
   })
 
-  test('文件名是 AGENT.md', () => {
-    assert.equal(AGENT_SOURCE_NAME, 'AGENT.md')
-    assert.match(agentSourcePath('/x'), /AGENT\.md$/)
+  test('文件名是 .agent.md（隐藏名，避免被递归扫成普通文档）', () => {
+    assert.equal(AGENT_SOURCE_NAME, '.agent.md')
+    assert.match(agentSourcePath('/x'), /\.agent\.md$/)
   })
 })
 
 describe('渲染成原生形态', () => {
   test('有框架、有来源行、有独立标签', () => {
-    const text = renderAgentInstructions('用 pnpm。', { displayPath: '.level-memory/AGENT.md' })
+    const text = renderAgentInstructions('用 pnpm。', { displayPath: '.level-memory/.agent.md' })
     assert.ok(text.startsWith('<system-reminder>'))
     assert.ok(text.endsWith('</system-reminder>'))
-    assert.match(text, /Instructions from: \.level-memory\/AGENT\.md/)
+    assert.match(text, /Instructions from: \.level-memory\/\.agent\.md/)
     assert.match(text, /<project-agent-instructions>/)
     assert.match(text, /用 pnpm。/)
   })
@@ -117,7 +117,7 @@ describe('MemoryService 接线', () => {
     try {
       const result = service.writeAgentInstructions({ body: '# 规则\n\n用 pnpm。' })
       assert.equal(result.written, true)
-      assert.match(result.path, /AGENT\.md$/)
+      assert.match(result.path, /\.agent\.md$/)
 
       // 真身在 docs 根下。
       assert.equal(existsSync(agentSourcePath(join(workspace, '.level-memory'))), true)
@@ -139,7 +139,7 @@ describe('MemoryService 接线', () => {
       assert.equal(typeof text, 'string')
       assert.match(text, /构建只用 pnpm/)
 
-      const rendered = renderAgentInstructions(text, { displayPath: '.level-memory/AGENT.md' })
+      const rendered = renderAgentInstructions(text, { displayPath: '.level-memory/.agent.md' })
       assert.match(rendered, /构建只用 pnpm/)
       assert.ok(rendered.startsWith('<system-reminder>'))
     } finally {

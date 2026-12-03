@@ -49,7 +49,7 @@ import { createHash } from 'node:crypto'
 export const CONTRIBUTION_NAMES = /** @type {const} */ ({
   PREAMBLE: 'memory-preamble',
   /**
-   * 工作区指令（`.level-memory/AGENT.md`）。
+   * 工作区指令（`.level-memory/.agent.md`）。
    *
    * 为什么单列一段而不是塞进 SLOT：指令是**配置**，记忆是**内容**。
    * 混在一起会让「指令变了」与「记忆变了」共享同一次快照失效，
@@ -203,7 +203,7 @@ export function renderAgentInstructions(content, options = {}) {
   const text = typeof content === 'string' ? content.trim() : ''
   if (text.length === 0) return ''
 
-  const displayPath = options.displayPath ?? '.level-memory/AGENT.md'
+  const displayPath = options.displayPath ?? '.level-memory/.agent.md'
   const body = text.replaceAll('</system-reminder>', '<\\/system-reminder>')
 
   return [
