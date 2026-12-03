@@ -14,6 +14,13 @@
  * 推过 deadline，判定立刻应翻转。测试因此是确定性的，也顺带证明模块没有
  * 依赖任何计时器（静态扫描可执行代码，见下）。
  *
+ * ## 时钟契约（主契约 = ISO 8601 字符串）
+ *
+ * 本项目统一约定 `now()` 返回 `new Date().toISOString()`（见
+ * `memory-core/src/docs/store.js`）。本测试先前只用数字时钟，等于「自定契约
+ * 自我验证」，接线才会炸。故 {@link isoClock} 覆盖主契约（含端到端、过期、
+ * 重启、非法字符串四种情形），{@link fakeClock} 的数字毫秒仅作兼容性覆盖。
+ *
  * @module test/host/lifecycle.spec
  */
 
@@ -38,13 +45,34 @@ const ALL_KINDS = [
 ]
 
 /**
- * 可控时钟：只在你手动推进时前进。
+ * 可控时钟（数字毫秒）——**兼容性**覆盖用。主契约见 {@link isoClock}。
  * @param {number} [start]
  */
 function fakeClock(start = T0) {
   let t = start
   return {
     now: () => t,
+    /** @param {number} ms */
+    advance: (ms) => {
+      t += ms
+    },
+    /** @param {number} value */
+    set: (value) => {
+      t = value
+    },
+  }
+}
+
+/**
+ * 可控时钟（**ISO 8601 字符串**）——本模块的主契约，也与本项目其余模块一致
+ * （`memory-core/src/docs/store.js` 的 `now` 即返回 ISO 字符串）。内部仍用数字
+ * 记录，`now()` 每次返回对应的 ISO 字符串。
+ * @param {number} [start]
+ */
+function isoClock(start = T0) {
+  let t = start
+  return {
+    now: () => new Date(t).toISOString(),
     /** @param {number} ms */
     advance: (ms) => {
       t += ms
@@ -402,5 +430,103 @@ describe('lifecycle: 自定义窗口', () => {
     assert.equal(life.canStart({ kind: 'finish' }), true)
     clock.advance(1)
     assert.equal(life.canStart({ kind: 'finish' }), false)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// ISO 8601 时钟（主契约，与本项目既有约定对齐）
+//
+// 之前的测试只用数字毫秒时钟，等于「自定义契约再自我验证」。若接线方按项目
+// 约定注入 `() => new Date().toISOString()`，旧实现会在 `now() + idleWindowMs`
+// 处字符串拼接并抛 RangeError；即便绕过，`now() >= deadlineMs` 也会恒为 false，
+// 让 expired 永远为 false。以下判据必须钉死两条路径。
+// ---------------------------------------------------------------------------
+
+describe('lifecycle: ISO 8601 时钟（主契约）', () => {
+  test('ISO 时钟转 idle 不抛，deadline 为合法 ISO 且等于 T0 + window', () => {
+    const clock = isoClock()
+    const store = memoryStore()
+    const life = createLifecycle({ now: clock.now, store })
+
+    life.onStatus('idle') // 旧实现会在此抛 RangeError: Invalid time value
+
+    const expected = new Date(T0 + IDLE_WINDOW_MS).toISOString()
+    assert.equal(life.deadline(), expected)
+    // 必须是合法、可往返解析的 ISO 字符串。
+    assert.equal(typeof life.deadline(), 'string')
+    assert.equal(Date.parse(life.deadline()), T0 + IDLE_WINDOW_MS)
+    assert.equal(new Date(life.deadline()).toISOString(), life.deadline())
+    // 持久化值同样是 ISO 字符串。
+    assert.equal(store.current().deadline, expected)
+    assert.equal(life.state().active, false)
+    assert.equal(life.state().expired, false)
+  })
+
+  test('ISO 时钟下过期判定真的变 true，且全 7 类均不可发起', () => {
+    const clock = isoClock()
+    const life = createLifecycle({ now: clock.now, store: memoryStore() })
+    life.onStatus('idle')
+
+    // 到期前：未过期，仅收尾可发起。
+    clock.advance(IDLE_WINDOW_MS - 1)
+    assert.equal(life.state().expired, false)
+    assert.equal(life.canStart({ kind: 'finish' }), true)
+
+    // 推进过 deadline：ISO 字符串与数字比较若写错，这里会仍为 false。
+    clock.advance(1)
+    assert.equal(life.state().expired, true, 'ISO 时钟下 expired 必须为 true')
+    for (const kind of ALL_KINDS) {
+      assert.equal(life.canStart({ kind }), false, kind)
+    }
+    assert.deepEqual(life.finishTasks(), [])
+  })
+
+  test('重启 + ISO 时钟：旧 deadline 取回，逾期启动立即 expired', () => {
+    // 进程 A：ISO 时钟下转 idle 并持久化。
+    const isoA = isoClock(T0)
+    const store = memoryStore()
+    createLifecycle({ now: isoA.now, store }).onStatus('idle')
+    const saved = store.current().deadline
+    assert.equal(saved, new Date(T0 + IDLE_WINDOW_MS).toISOString())
+
+    // 进程 B：很久以后用 ISO 时钟启动（模拟休眠/关机重启）。
+    const isoB = isoClock(T0 + IDLE_WINDOW_MS + 24 * 60 * 60 * 1000)
+    const revived = createLifecycle({ now: isoB.now, store })
+    assert.equal(revived.deadline(), saved)
+    assert.equal(revived.state().expired, true)
+    for (const kind of ALL_KINDS) {
+      assert.equal(revived.canStart({ kind }), false, kind)
+    }
+  })
+
+  test('now() 返回非 ISO 字符串必须抛 TypeError，不得静默当作未过期', () => {
+    const life = createLifecycle({ now: () => 'not-a-date', store: memoryStore() })
+    assert.throws(
+      () => life.onStatus('idle'),
+      (error) => error instanceof TypeError && /ISO 8601/u.test(error.message),
+    )
+
+    // 读路径同样不得静默：已有 deadline 时若 now() 不可解析，state() 应抛错，
+    // 而不是把 NaN 比较成「未过期」。
+    const badRead = createLifecycle({
+      now: () => 'not-a-date',
+      store: memoryStore({ deadline: new Date(T0 + IDLE_WINDOW_MS).toISOString() }),
+    })
+    assert.throws(() => badRead.state(), TypeError)
+    assert.throws(() => badRead.canStart({ kind: 'finish' }), TypeError)
+  })
+
+  test('now() 返回 NaN 数字必须抛 TypeError', () => {
+    const life = createLifecycle({ now: () => Number.NaN, store: memoryStore() })
+    assert.throws(() => life.onStatus('idle'), TypeError)
+  })
+
+  test('数字毫秒时钟仍兼容（兼容性覆盖，非主契约）', () => {
+    const clock = fakeClock()
+    const life = createLifecycle({ now: clock.now, store: memoryStore() })
+    life.onStatus('idle')
+    assert.equal(life.deadline(), new Date(T0 + IDLE_WINDOW_MS).toISOString())
+    clock.advance(IDLE_WINDOW_MS + 1)
+    assert.equal(life.state().expired, true)
   })
 })

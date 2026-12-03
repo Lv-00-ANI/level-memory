@@ -44,6 +44,14 @@
  * 模块不含任何重试逻辑；「会话不动就不做事」完全由 `canStart` 的到期判定
  * 表达——过期后对任何类别返回 `false`，且状态不再自行变化。
  *
+ * ## 时钟契约
+ *
+ * 注入的 `now()` **主契约返回 ISO 8601 字符串**，与本项目其余模块一致
+ * （`memory-core/src/docs/store.js` 注入的即 `() => new Date().toISOString()`）。
+ * 内部一律 `Date.parse(now())` 归一化为毫秒后再做算术与比较；数字毫秒仅为兼容。
+ * 解析失败必须抛 `TypeError`——绝不允许带着 `NaN` 运行，因为 `NaN` 比较恒为
+ * `false`，会让「已过期」永远判不出来。
+ *
  * @module host/lifecycle
  */
 
@@ -82,7 +90,9 @@ export const FINISH_TASKS = Object.freeze(['finish', 'review', 'summary'])
 
 /**
  * @typedef {object} LifecycleOptions
- * @property {() => number} now 注入时钟，返回毫秒时间戳。**必须**提供。
+ * @property {() => string | number} now 注入时钟。**主契约为 ISO 8601 字符串**
+ *   （与本项目其余模块一致，例如 `memory-core/src/docs/store.js` 的
+ *   `() => new Date().toISOString()`）；数字毫秒仅为兼容旧调用方。**必须**提供。
  * @property {number} [idleWindowMs] 收尾窗口长度，默认 {@link IDLE_WINDOW_MS}。
  * @property {LifecycleStore} store 持久化端口。
  */
@@ -161,9 +171,50 @@ export function createLifecycle(options) {
   }
 
   /**
+   * 读取注入时钟并归一化为毫秒数。
+   *
+   * **主契约是 ISO 8601 字符串**——本项目统一约定 `now()` 返回
+   * `new Date().toISOString()`（见 `memory-core/src/docs/store.js` 的
+   * `options.now ?? (() => new Date().toISOString())`）。数字毫秒仅为兼容旧调用方。
+   *
+   * 无论哪种形态都**只解析一次**再参与算术/比较，因为直接操作原始值会制造
+   * 两类静默错误：
+   *   - ISO 字符串 `+ idleWindowMs` 变成字符串拼接 → `new Date(...)` 得 Invalid Date；
+   *   - ISO 字符串直接 `>= deadlineMs` 恒为 `false` → 收尾窗口永不触发。
+   *
+   * 解析失败（`NaN`）**必须**抛出，绝不带着 NaN 继续：NaN 的任何比较都是
+   * `false`，会让 `expired` 永远为 false，用户已离开而系统仍在活动。
+   *
+   * @returns {number} 毫秒时间戳
+   */
+  function readNowMs() {
+    const value = now()
+    if (typeof value === 'number') {
+      if (!Number.isFinite(value)) {
+        throw new TypeError('now() 返回了非有限数字；主契约是 ISO 8601 字符串，数字仅为兼容')
+      }
+      return value
+    }
+    if (typeof value === 'string') {
+      const ms = Date.parse(value)
+      if (!Number.isFinite(ms)) {
+        throw new TypeError(
+          `now() must return an ISO 8601 string，实际得到不可解析的值: ${JSON.stringify(value)}`,
+        )
+      }
+      return ms
+    }
+    throw new TypeError(
+      `now() must return an ISO 8601 string（或兼容的数字毫秒），实际类型: ${typeof value}`,
+    )
+  }
+
+  /**
    * 判定当前是否已越过 deadline。**纯比较**，不注册任何定时器。
    *
    * 边界取 `>=`：规范「停止满 5 分钟」即不得发起，故正好到点即算过期。
+   * 比较必须是**数字对数字**（`readNowMs()` vs `Date.parse(deadline)`），
+   * 不得让 ISO 字符串直接与数字比较——那恒为 false，是静默错误。
    *
    * @returns {boolean}
    */
@@ -171,7 +222,7 @@ export function createLifecycle(options) {
     if (deadline === undefined) return false
     const deadlineMs = Date.parse(deadline)
     if (!Number.isFinite(deadlineMs)) return true // 万一损坏，按过期处理，宁停不停
-    return now() >= deadlineMs
+    return readNowMs() >= deadlineMs
   }
 
   return {
@@ -189,7 +240,10 @@ export function createLifecycle(options) {
       }
       if (status === 'idle') {
         active = false
-        deadline = new Date(now() + idleWindowMs).toISOString()
+        // 先归一化时钟再算：now() 可能是 ISO 字符串，直接 `+ idleWindowMs`
+        // 会变成字符串拼接（`'...Z300000'`）而抛 RangeError。
+        const nowMs = readNowMs()
+        deadline = new Date(nowMs + idleWindowMs).toISOString()
         // 规范 §5.1：转空闲即记录到期时刻并持久化，供重启/跨休眠后比对。
         persist()
         return
