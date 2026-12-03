@@ -328,6 +328,19 @@ export class DocStore {
    * 旧文档没有结构段可分，退回整文件切分（历史行为）。这条分支必须保留：
    * 存量的旧文档还要能读，直到用户跑迁移工具。
    *
+   * ## ⚠️ 这里**不**带锚点状态
+   *
+   * 返回的片段只有 `{ path, text, line, ordinal }` —— **没有 `state` 字段**。
+   *
+   * 状态（`exact` / `superseded` / `drifted` / `missing`）需要**一个锚点**才能判定：
+   * 同一个片段对锚点 A 是 `exact`、对锚点 B 可能是 `drifted`。所以它不属于片段，
+   * 而属于"片段 × 锚点"这一对。要状态请调 `resolve(anchor)`
+   * （或直接用 `anchor.js` 的 `resolveAnchor`）。
+   *
+   * 写在这里是因为它已经被误用一次：接线的人看到 `passages` 是个数组，
+   * 很自然以为 `passages[i].state` 可用，而它是 `undefined` —— 那种 `undefined`
+   * 不报错，只会让"已作废"的分支永远不生效。
+   *
    * @param {string} text 整文件文本。
    * @returns {{ path: string[], text: string, line: number, ordinal: number }[]}
    */
@@ -767,11 +780,23 @@ export class DocStore {
    * @param {string} [input.body] 初始正文。
    * @param {string} [input.summary] 内容简介（一句话）。不给就留空 ——
    *   **不要替调用方编一句**：摘要写错了比没有更糟，它会被注入给模型当依据。
+   * @param {string} [input.path] 逻辑路径（**项目根相对**），例如
+   *   `build/构建约定.md`。它决定"文档之间的关系怎么写"以及 `move` 能不能追踪它。
+   *
+   *   | 传什么 | 结果 |
+   *   |---|---|
+   *   | 不传 | 文档没有逻辑路径（**合法**，老文档都这样）；此时 `move` 会拒绝 |
+   *   | 合法相对路径 | 归一化后写进 frontmatter 的 `path` |
+   *   | 绝对路径 / 含 `..` / 空串 | 抛 `E_INVALID_REQUEST`（原因见 `validateLogicalPath`） |
    * @returns {{ doc_id: string, title: string, version: number }}
    */
   create(input) {
     const title = String(input.title ?? '').trim()
     const docId = docIdFromTitle(title)
+    // 先校验逻辑路径：**在写任何东西之前**失败。
+    // 校验放在这里而不是 `#write` 里，是为了让"参数不合法"这一类错误
+    // 与"文档已存在"这类错误处在同一个阶段 —— 都不留下半成品。
+    const logicalPath = validateLogicalPath(input.path)
     if (existsSync(this.#pathOf(docId))) {
       throw new MemoryError(ERR.LABEL_CONFLICT, `a document titled ${JSON.stringify(title)} already exists`, { doc_id: docId })
     }
@@ -797,9 +822,7 @@ export class DocStore {
         // 逻辑路径（项目根相对）。必须进 **meta**（第二个参数，写进 frontmatter），
         // 不是 options —— 放错位置的后果很隐蔽：`path` 会被静默忽略，
         // 直到有人调 `move` 才报"这份文档没有逻辑路径"，而那时已经写了一堆文档。
-        ...(typeof input.path === 'string' && input.path.trim().length > 0
-          ? { path: normalizeRef(input.path) }
-          : {}),
+        ...(logicalPath === undefined ? {} : { path: logicalPath }),
       },
       body,
       {
@@ -1153,6 +1176,70 @@ export function normalizeRef(value) {
     .replace(/\\/g, '/')
     .replace(/^\.\//, '')
     .replace(/\/{2,}/g, '/')
+}
+
+/**
+ * 校验并归一化一条**逻辑路径**（项目根相对）。
+ *
+ * ## 为什么要校验，而不只是 `normalizeRef`
+ *
+ * `normalizeRef` 是给**比较**用的：它只负责让两种写法能对上，不判断合法性。
+ * 把它的输出直接落进 frontmatter 会接受三类危险输入：
+ *
+ * | 输入 | 后果 |
+ * |---|---|
+ * | 绝对路径（`/etc/x.md`、`C:\x.md`） | 引用变成"这台机器上的某个位置"，换机器即失效；还可能把读者指到文档工作区**之外** |
+ * | 含 `..` 的路径（`../../x.md`） | 逃出项目根。`move` 之后入边会指向项目外，等于制造悬空引用 |
+ * | 空串 / 只有空白 | frontmatter 里出现一个"有但不指向任何东西"的 `path`，比没有更糟：`move` 会认为它有地址 |
+ *
+ * ## 为什么"缺省"与"给了空串"要区别对待
+ *
+ * 没给 `path` = 用户不想设地址，**合法**（老文档都这样）。
+ * 给了 `path: '   '` = 他以为设了，其实没有 —— 这种情况必须报错，
+ * 否则 `move` 会在很久以后才告诉他"这份文档没有逻辑路径"。
+ *
+ * @param {unknown} value
+ * @returns {string | undefined} 归一化后的路径；未提供时返回 `undefined`。
+ * @throws {MemoryError} 提供了但不合法。
+ */
+function validateLogicalPath(value) {
+  if (value === undefined || value === null) return undefined
+  if (typeof value !== 'string') {
+    throw new MemoryError(ERR.INVALID_REQUEST, `path must be a string, got ${typeof value}`, {
+      field: 'path',
+    })
+  }
+  const raw = value.trim()
+  if (raw.length === 0) {
+    throw new MemoryError(
+      ERR.INVALID_REQUEST,
+      'path was provided but is empty; omit it entirely if this document should have no logical path',
+      { field: 'path' },
+    )
+  }
+  if (/^[A-Za-z]:/.test(raw) || raw.startsWith('/') || raw.startsWith('\\')) {
+    throw new MemoryError(
+      ERR.INVALID_REQUEST,
+      `path must be relative to the project root, not absolute: ${JSON.stringify(raw)}`,
+      { field: 'path', value: raw },
+    )
+  }
+  const normalized = normalizeRef(raw)
+  if (normalized.length === 0) {
+    throw new MemoryError(ERR.INVALID_REQUEST, `path normalizes to nothing: ${JSON.stringify(raw)}`, {
+      field: 'path',
+      value: raw,
+    })
+  }
+  const segments = normalized.split('/')
+  if (segments.includes('..')) {
+    throw new MemoryError(
+      ERR.INVALID_REQUEST,
+      `path must not escape the project root with "..": ${JSON.stringify(raw)}`,
+      { field: 'path', value: raw },
+    )
+  }
+  return normalized
 }
 
 /**

@@ -340,3 +340,129 @@ describe('move：原子移动 + 改写入边', () => {
     ])
   })
 })
+
+describe('create({ path })：逻辑路径的入口与校验', () => {
+  test('给了 path → 写进 frontmatter，read 能取到', () => {
+    const { store } = makeStore()
+    const doc = store.create({ title: '带路径', body: '正文。', path: 'build/构建约定.md' })
+    const shaped = store.read(doc.doc_id).shaped
+    assert.equal(shaped.meta.path, 'build/构建约定.md')
+  })
+
+  test('归一化：反斜杠、`./`、重复斜杠都收', () => {
+    const { store } = makeStore()
+    const doc = store.create({ title: '归一化路径', body: '正文。', path: './build\\\\工具链//构建.md' })
+    assert.equal(store.read(doc.doc_id).shaped.meta.path, 'build/工具链/构建.md')
+  })
+
+  test('**端到端**：create({path}) → move → 成功且只多一个提交', () => {
+    const projectRoot = join(base, 'proj-e2e')
+    mkdirSync(projectRoot, { recursive: true })
+    const { store } = makeStore({ projectRoot, name: 'docs-e2e' })
+
+    // 这一条就是"有实现但走不到"的判据：按**真实用法**创建（带 path），
+    // 然后移动。若 create 不收 path，这里会直接撞上"没有逻辑路径"。
+    const doc = store.create({ title: '构建约定', body: '正文。', path: 'build/构建约定.md' })
+    const before = store.repo.log().length
+
+    const result = store.move({ doc_id: doc.doc_id, to: 'toolchain/构建约定.md' })
+
+    assert.equal(result.from, 'build/构建约定.md')
+    assert.equal(result.to, 'toolchain/构建约定.md')
+    assert.equal(store.repo.log().length, before + 1, 'move must be exactly one commit')
+    assert.equal(store.read(doc.doc_id).shaped.meta.path, 'toolchain/构建约定.md')
+  })
+
+  test('拒绝绝对路径（POSIX 与 Windows 盘符）', () => {
+    const { store } = makeStore()
+    for (const path of ['/etc/x.md', 'C:\\\\x.md', 'D:/x.md']) {
+      assert.throws(
+        () => store.create({ title: `绝对-${path}`, body: 'x', path }),
+        (error) => {
+          assert.equal(/** @type {any} */ (error).code, 'E_INVALID_REQUEST')
+          assert.match(String(/** @type {any} */ (error).message), /relative to the project root/)
+          return true
+        },
+        `absolute path ${path} must be rejected`,
+      )
+    }
+  })
+
+  test('拒绝 `..` 越界', () => {
+    const { store } = makeStore()
+    assert.throws(
+      () => store.create({ title: '越界', body: 'x', path: '../../outside.md' }),
+      (error) => {
+        assert.equal(/** @type {any} */ (error).code, 'E_INVALID_REQUEST')
+        assert.match(String(/** @type {any} */ (error).message), /must not escape the project root/)
+        return true
+      },
+    )
+  })
+
+  test('拒绝空串 / 只有空白（"给了但没设"必须报错）', () => {
+    const { store } = makeStore()
+    for (const path of ['', '   ', String.fromCharCode(9)]) {
+      assert.throws(
+        () => store.create({ title: `空-${path.length}-${path.trim()}`, body: 'x', path }),
+        (error) => {
+          assert.equal(/** @type {any} */ (error).code, 'E_INVALID_REQUEST')
+          assert.match(String(/** @type {any} */ (error).message), /empty/)
+          return true
+        },
+        `empty path ${JSON.stringify(path)} must be rejected`,
+      )
+    }
+  })
+
+  test('不传 path 仍能创建（向后兼容），且此时 move 拒绝', () => {
+    const projectRoot = join(base, 'proj-compat')
+    mkdirSync(projectRoot, { recursive: true })
+    const { store } = makeStore({ projectRoot, name: 'docs-compat' })
+
+    const doc = store.create({ title: '兼容', body: '正文。' })
+    assert.equal(store.read(doc.doc_id).shaped.meta.path, undefined, 'no path must stay absent')
+
+    assert.throws(
+      () => store.move({ doc_id: doc.doc_id, to: 'x.md' }),
+      (error) => {
+        assert.match(String(/** @type {any} */ (error).message), /no logical path/)
+        return true
+      },
+    )
+  })
+
+  test('非法 path 不留半成品：失败后没有文件、没有提交', () => {
+    const { store, root } = makeStore({ name: 'docs-nofile' })
+    const before = store.repo.log().length
+    assert.throws(() => store.create({ title: '别留痕', body: 'x', path: '/abs/x.md' }))
+    assert.equal(store.repo.log().length, before, 'a rejected create must not commit')
+    assert.equal(existsSync(join(root, 'doc_别留痕.md')), false)
+  })
+})
+
+describe('passages 不带状态（状态只从 resolve 取）', () => {
+  test('**passages[i].state 是 undefined** —— 别指望它', () => {
+    const { store } = makeStore()
+    const doc = store.create({ title: '状态探测', body: '## A\n\n内容。' })
+    const read = store.read(doc.doc_id)
+    assert.ok(read.passages.length > 0)
+    for (const passage of read.passages) {
+      assert.equal(passage.state, undefined, 'passages must not carry an anchor state')
+    }
+  })
+
+  test('状态只能从 resolve 取，且同一个片段对不同锚点可以是不同状态', () => {
+    const { store } = makeStore()
+    const doc = store.create({ title: '两锚点', body: '## A\n\n内容。' })
+    const passage = store.read(doc.doc_id).passages.find((item) => item.path.join('/') === 'A')
+    assert.ok(passage !== undefined)
+
+    const exact = store.resolve({ doc: doc.doc_id, path: ['A'], hash: hashPassage(passage.text) })
+    assert.equal(exact.state, 'exact')
+
+    // 同一个片段，换一个不存在的哈希 → 变成 drifted（路径还在、内容对不上）。
+    const drifted = store.resolve({ doc: doc.doc_id, path: ['A'], hash: 'ffffffffffffffff' })
+    assert.equal(drifted.state, 'drifted')
+  })
+})
