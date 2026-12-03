@@ -1134,6 +1134,213 @@ export class DocStore {
   }
 
   /**
+   * 从**历史**里真删除一段内容（`U-DOC-04`）。
+   *
+   * ## 与 `retract` 的根本区别
+   *
+   * | | `retract` | `purge`（这里） |
+   * |---|---|---|
+   * | 从哪移除 | 当前正文 | **全部历史** |
+   * | 可恢复 | `git checkout` 能捞回来 | **不能** |
+   * | 审计 | 普通记录 | **required**：写不下去就拒绝执行 |
+   *
+   * ## 为什么"历史没改写就不能算成功"
+   *
+   * 一个"正文删了、历史里还在"的实现**比不做更危险**：用户以为删了，
+   * 实际没删，还可能到处转述"已经删了"。所以这里把历史改写当成**前置条件**
+   * —— 改写不成功就抛错、一个字节都不改。宁可拒绝，绝不撒谎。
+   *
+   * ## 六处级联（设计 §6.1）在本函数里的落点
+   *
+   * | # | 级联项 | 这里怎么办 |
+   * |---|---|---|
+   * | 1 | 正文里的锚点串 | `#scrubAnchorReferences` 把 `锚点: <hash>` 改成"已真删除" |
+   * | 2 | 记忆 `source_anchor` | **不在这里**：store 看不到记忆库，由 `service.purgeDoc` 级联 |
+   * | 3 | 记忆 `content_hash` | 记忆正文没变 ⇒ 不用改 |
+   * | 4 | 记忆 id | **不重算**（设计裁决）。`remappedMemoryIds` 恒 0 |
+   * | 5 | 文档 version / 正文 hash | `#writeLocked` 递增版本 |
+   * | 6 | commit SHA | `redactHistory` 返回 `changedShas` |
+   *
+   * ## 为什么"不重算 id"不会破坏判重
+   *
+   * 判重已改为按 `content_hash` 查索引（`index.findByContentHash`，见
+   * `test/contract/content-hash-index.spec.js`），不再依赖
+   * `memory_id === memoryIdFromContent(content_hash)` 这个等式。所以即使
+   * 某条记忆的 id 与内容的派生值不一致，同样的内容仍然会被合并成一条。
+   * 换句话说：那条裁决的前提**已经偿还**，不是空口承诺。
+   *
+   * @param {object} input
+   * @param {string} input.doc_id
+   * @param {{ path?: string[], hash?: string }} input.target 要真删除的那一段。
+   * @param {string} [input.reason]
+   * @param {string} [input.actor]
+   * @param {(record: Record<string, unknown>) => void} input.audit **必需**的审计写入器。
+   * @param {number} [input.lockTimeoutMs]
+   * @returns {{ doc_id: string, purged: boolean, rewrittenCommits: number, changedShas: { from: string, to: string }[], rehashedAnchors: number, recoverable: false, warned?: string }}
+   */
+  purge(input) {
+    const docId = String(input.doc_id ?? '')
+    const doc = this.read(docId)
+    if (doc === undefined) {
+      throw new MemoryError(ERR.NOT_FOUND, `no document with id ${docId}`, { doc_id: docId })
+    }
+
+    const passage = findPassageIn(doc.body, /** @type {Record<string, unknown>} */ (input.target ?? {}))
+    const needle = String(passage.text ?? '')
+    if (needle.trim().length === 0) {
+      throw new MemoryError(ERR.INVALID_REQUEST, 'refusing to purge an empty passage')
+    }
+
+    // 审计 required —— 先写，写不下去就一个字节都不改。
+    //
+    // 为什么把审计放在最前面而不是"顺手记一下"：真删除是不可逆的，
+    // 事后唯一能回答"谁在什么时候删了什么"的就是这条记录。没有它，
+    // 一次误删将永远无法追溯。
+    if (typeof input.audit !== 'function') {
+      throw new MemoryError(
+        ERR.INVALID_REQUEST,
+        'purge requires an audit writer; refusing to delete without a record of it',
+      )
+    }
+    input.audit({
+      type: 'doc.purge',
+      doc_id: docId,
+      title: doc.title,
+      hash: passage.hash,
+      reason: String(input.reason ?? ''),
+      actor: String(input.actor ?? 'model'),
+      at: this.now(),
+      required: true,
+    })
+
+    this.#ensure()
+    // 整个 purge 在一把锁里做完：改写历史、清理正文、清理锚点引用。
+    //
+    // 内部一律用 `#writeLocked`（不重新取锁）—— `#write` 会再取一次
+    // `.write.lock`，同一进程内重复取锁会直接 LOCKED，那是我第一版的坑。
+    const lock = acquireLock(this.root, {
+      ...(input.lockTimeoutMs === undefined ? {} : { timeoutMs: input.lockTimeoutMs }),
+    })
+
+    try {
+      const redaction = this.repo.redactHistory({ needle })
+      if (!redaction.ok) {
+        throw new MemoryError(
+          ERR.STORAGE_UNAVAILABLE,
+          'could not rewrite the document history: ' +
+            `${redaction.reason ?? 'unknown error'}. The content may still be in the git history, ` +
+            'so nothing was purged.',
+          { doc_id: docId, reason: redaction.reason ?? 'unknown' },
+        )
+      }
+
+      const now = this.now()
+
+      // **必须重读**：`redactHistory` 内部会 `reset --hard` 到改写后的 HEAD，
+      // 于是盘上内容已经变成"含这段文本的版本被抹掉之后"的样子，版本号也
+      // 可能和我们进入函数时读到的不一样。用旧快照去写会直接 VERSION_CONFLICT
+      // —— 那是我第一版的坑，而且错误信息看起来像"别人改了"，很难查。
+      const current = this.read(docId) ?? doc
+      const cleaned = String(current.body ?? '').split(needle).join('')
+      const nextVersion = current.version + 1
+      this.#writeLocked(
+        docId,
+        {
+          doc_id: doc.doc_id,
+          title: doc.title,
+          version: nextVersion,
+          created_at: doc.created_at,
+          updated_at: now,
+        },
+        cleaned,
+        this.#pathOf(docId),
+        {
+          expectedVersion: current.version,
+          commitMessage: `doc: purge ${doc.title}`,
+          commitPaths: [this.#pathOf(docId, doc.version)],
+          op: 'purge',
+          historyNote: '真删除一段：历史已改写',
+        },
+      )
+
+      const rehashedAnchors = this.#scrubAnchorReferences(passage.hash, now)
+      const pruned = this.repo.pruneHistory()
+
+      return {
+        doc_id: docId,
+        // 被真删除那段的哈希：服务层要按它做记忆级联。
+        hash: passage.hash,
+        purged: true,
+        rewrittenCommits: redaction.rewrittenCommits,
+        changedShas: redaction.changedShas,
+        rehashedAnchors,
+        // 恒为 false：让调用方**不可能**把它误解成"还能恢复"。
+        recoverable: /** @type {const} */ (false),
+        ...(pruned.ok
+          ? {}
+          : {
+              warned:
+                'history was rewritten but old objects may still be in the object database ' +
+                `(${pruned.reason ?? 'unknown'}); the old content could be recoverable by SHA until git gc runs`,
+            }),
+      }
+    } finally {
+      lock.release()
+    }
+  }
+
+  /**
+   * 把文档里指向"已被真删除的内容"的锚点串清理掉。
+   *
+   * 只改一种确定的模式：`锚点: <hash>`。别的写法（用户手写的说明文字里恰好
+   * 出现该 hash）**不动** —— 猜着改用户正文比不改更糟。
+   *
+   * 返回被改写的锚点串**个数**（不是文档数）：一个文档里可能有多处引用同一段。
+   *
+   * @param {string} hash 被真删除那段的内容哈希。
+   * @param {string} now
+   * @returns {number}
+   * @private
+   */
+  #scrubAnchorReferences(hash, now) {
+    if (typeof hash !== 'string' || hash.length === 0) return 0
+    const marker = `锚点: ${hash}`
+    let changed = 0
+
+    for (const entry of this.list()) {
+      const docId = String(entry.doc_id ?? '')
+      if (docId.length === 0) continue
+      const doc = this.read(docId)
+      if (doc === undefined) continue
+      if (!doc.body.includes(marker)) continue
+
+      const occurrences = doc.body.split(marker).length - 1
+      const body = doc.body.split(marker).join('锚点: （已真删除）')
+      this.#writeLocked(
+        docId,
+        {
+          doc_id: doc.doc_id,
+          title: doc.title,
+          version: doc.version + 1,
+          created_at: doc.created_at,
+          updated_at: now,
+        },
+        body,
+        this.#pathOf(docId),
+        {
+          expectedVersion: doc.version,
+          commitMessage: `doc: purge anchor cleanup ${doc.title}`,
+          op: 'purge',
+          historyNote: '清理指向已真删除内容的锚点',
+        },
+      )
+      changed += occurrences
+    }
+
+    return changed
+  }
+
+  /**
    * 定位一个锚点在这份文档里的位置。
    *
    * 定位逻辑只有一份实现，在 anchor.js 里（resolveAnchor）。早先这里另有

@@ -29,7 +29,7 @@
  * @module service
  */
 
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { randomBytes } from 'node:crypto'
 import { createHash } from 'node:crypto'
 
@@ -1036,6 +1036,137 @@ export class MemoryService {
   // ══════════════════════════════════════════════════════════════════
   // 文档层
   // ══════════════════════════════════════════════════════════════════
+
+  /**
+   * 从**历史**里真删除一段内容，并完成记忆侧级联（`U-DOC-04`）。
+   *
+   * ## 为什么编排在这一层
+   *
+   * 文档层（`DocStore`）看不到记忆库；记忆层不认识文档。真删除必须**同时**
+   * 处理两边，否则会留下"文档里没了、记忆还指着它"的悬空引用 —— 而那种
+   * 悬空不会报错，只会在某天有人顺着锚点找不到东西时才发现。
+   *
+   * 但级联的**方向**是单向的：service 认识两者，所以只有它能做。这不是
+   * 把文档层的活抢过来，而是"唯一能看到全局的地方负责收口"。
+   *
+   * ## 审计 required（写不下去就拒绝执行）
+   *
+   * 默认把审计写到 `<home>/audit/purge.jsonl`，一行一条 JSON。写不进去
+   * （目录只读、磁盘满）就抛错，**一个字节都不改** —— 真删除不可逆，
+   * 事后唯一能回答"谁在什么时候删了什么"的就是这条记录。
+   *
+   * @param {object} input
+   * @param {string} input.doc_id
+   * @param {{ path?: string[], hash?: string }} input.target
+   * @param {string} [input.reason]
+   * @param {string} [input.actor]
+   * @param {(record: Record<string, unknown>) => void} [input.audit] 覆盖默认审计写入器（测试与排障用）。
+   * @returns {{
+   *   doc_id: string, purged: boolean, rewrittenCommits: number,
+   *   changedShas: { from: string, to: string }[], rehashedAnchors: number,
+   *   updatedMemories: number, remappedMemoryIds: 0, recoverable: false, warned?: string
+   * }}
+   */
+  purgeDoc(input) {
+    this.open()
+    this.#ensureDocsWorkspace()
+
+    const audit =
+      typeof input.audit === 'function'
+        ? input.audit
+        : typeof this.purgeAudit === 'function'
+          ? this.purgeAudit
+          : this.#defaultPurgeAudit()
+
+    const result = this.docs.purge({
+      doc_id: input.doc_id,
+      target: input.target,
+      reason: input.reason,
+      actor: input.actor,
+      lockTimeoutMs: input.lockTimeoutMs,
+      audit,
+    })
+
+    // ── 级联 #2：记忆的 `source_anchor` ──
+    //
+    // 把 hash 换成 `purged` 而不是把整条锚点删空：
+    //   删空 ⇒ 与"这条记忆本来就没有来源"无法区分；
+    //   换 purged ⇒ 解析出来是 `missing`，语义准确："它指向的东西被真删除了"。
+    const purgedHash = String(result.hash ?? '')
+    let updatedMemories = 0
+    if (purgedHash.length > 0) {
+      let scanned
+      try {
+        scanned = this.store.scan()
+      } catch (error) {
+        this.#degrade('purge-memory-cascade', error)
+        scanned = { records: [] }
+      }
+
+      for (const record of scanned.records) {
+        const anchor = record.source_anchor
+        if (typeof anchor !== 'string' || !anchor.includes(purgedHash)) continue
+
+        const parsed = parseAnchor(anchor)
+        const next = { ...record, source_anchor: formatAnchor({ ...parsed, hash: 'purged' }), updated_at: this.now() }
+        try {
+          this.store.write(next)
+        } catch (error) {
+          this.#degrade('purge-memory-cascade', error)
+          continue
+        }
+        try {
+          this.index.upsert(next)
+        } catch (error) {
+          // 索引可重建，失败只降级 —— 与写入路径的语义一致。
+          this.#degrade('index', error)
+        }
+        updatedMemories += 1
+      }
+    }
+
+    this.#audit({
+      type: 'doc.purge.result',
+      doc_id: result.doc_id,
+      rewrittenCommits: result.rewrittenCommits,
+      rehashedAnchors: result.rehashedAnchors,
+      updatedMemories,
+      turn: 0,
+    })
+
+    return {
+      doc_id: result.doc_id,
+      purged: true,
+      rewrittenCommits: result.rewrittenCommits,
+      changedShas: result.changedShas,
+      rehashedAnchors: result.rehashedAnchors,
+      updatedMemories,
+      // 恒为 0 且**字段必须存在**：让"没有重算 id"这件事在读数里可见，
+      // 而不是靠读者相信文档。
+      remappedMemoryIds: /** @type {const} */ (0),
+      // 恒 false：调用方不可能把它误解成"还能恢复"。
+      recoverable: /** @type {const} */ (false),
+      ...(result.warned === undefined ? {} : { warned: result.warned }),
+    }
+  }
+
+  /**
+   * 默认的 purge 审计写入器：`<home>/audit/purge.jsonl`，一行一条 JSON。
+   *
+   * 为什么用追加文件而不是内存缓冲：`#audit` 的缓冲在进程退出时消失，
+   * 而"真删除"的记录必须在**跨进程**之后仍然存在。这里要的是耐久，
+   * 不是可观测。
+   *
+   * @returns {(record: Record<string, unknown>) => void}
+   * @private
+   */
+  #defaultPurgeAudit() {
+    return (record) => {
+      const dir = `${this.home}/audit`
+      mkdirSync(dir, { recursive: true })
+      appendFileSync(`${dir}/purge.jsonl`, `${JSON.stringify(record)}\n`, 'utf8')
+    }
+  }
 
   /**
    * 创建一份文档。

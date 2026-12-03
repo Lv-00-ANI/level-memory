@@ -459,6 +459,333 @@ export function createDocRepo(options) {
   }
 
   /**
+   * 跑一条带 stdin 的 git 命令（hash-object --stdin、mktree、commit-tree -F -）。
+   *
+   * @param {string[]} args
+   * @param {string} input
+   * @param {{ env?: Record<string, string> }} [extra]
+   * @returns {{ ok: boolean, stdout: string, stderr: string }}
+   */
+  function runWithInput(args, input, extra = {}) {
+    const executable = gitBin()
+    if (executable === undefined) return { ok: false, stdout: '', stderr: unavailableReason ?? 'git unavailable' }
+    try {
+      const stdout = execFileSync(executable, args, {
+        cwd: root,
+        encoding: 'utf8',
+        input,
+        stdio: ['pipe', 'pipe', 'pipe'],
+        ...(extra.env === undefined ? {} : { env: { ...process.env, ...extra.env } }),
+      })
+      return { ok: true, stdout: String(stdout ?? ''), stderr: '' }
+    } catch (error) {
+      const anyError = /** @type {any} */ (error)
+      return {
+        ok: false,
+        stdout: String(anyError?.stdout ?? ''),
+        stderr: String(anyError?.stderr ?? (error instanceof Error ? error.message : String(error))),
+      }
+    }
+  }
+
+  /**
+   * 把一组「扁平文件项」拼成一棵 tree，返回 tree 的 sha。
+   *
+   * 为什么要自己拼：改写历史时我们要在**不检出**任何工作区的前提下，
+   * 把某个 blob 换成新内容、其余原样保留。git mktree 就是干这个的，
+   * 而且它是 plumbing —— 不依赖 shell，也不受路径里空格的影响。
+   *
+   * @param {{ mode: string, type: string, sha: string, path: string }[]} entries path 为相对当前层的路径。
+   * @returns {string | undefined}
+   */
+  function mktreeFrom(entries) {
+    /** @type {{ mode: string, type: string, sha: string, path: string }[]} */
+    const files = []
+    /** @type {Map<string, { mode: string, type: string, sha: string, path: string }[]>} */
+    const dirs = new Map()
+
+    for (const entry of entries) {
+      const slash = entry.path.indexOf('/')
+      if (slash < 0) {
+        files.push(entry)
+        continue
+      }
+      const name = entry.path.slice(0, slash)
+      const rest = entry.path.slice(slash + 1)
+      const bucket = dirs.get(name)
+      if (bucket === undefined) dirs.set(name, [{ ...entry, path: rest }])
+      else bucket.push({ ...entry, path: rest })
+    }
+
+    /** @type {string[]} */
+    const lines = []
+    for (const file of files) lines.push(`${file.mode} ${file.type} ${file.sha}\t${file.path}`)
+    for (const [name, children] of dirs) {
+      const sub = mktreeFrom(children)
+      if (sub === undefined) return undefined
+      lines.push(`040000 tree ${sub}\t${name}`)
+    }
+    if (lines.length === 0) return undefined
+
+    const result = runWithInput(['mktree'], `${lines.join('\n')}\n`)
+    return result.ok ? result.stdout.trim() : undefined
+  }
+
+  /**
+   * 读一个提交的元信息（作者、提交者、消息）。
+   *
+   * @param {string} sha
+   * @returns {{ author: string, committer: string, message: string } | undefined}
+   */
+  function commitMeta(sha) {
+    const result = run(['cat-file', 'commit', sha])
+    if (!result.ok) return undefined
+    const [head, ...rest] = result.stdout.split('\n\n')
+    let author = ''
+    let committer = ''
+    for (const line of head.split('\n')) {
+      if (line.startsWith('author ')) author = line.slice('author '.length)
+      else if (line.startsWith('committer ')) committer = line.slice('committer '.length)
+    }
+    if (author.length === 0 || committer.length === 0) return undefined
+    return { author, committer, message: rest.join('\n\n') }
+  }
+
+  /**
+   * 解析 Name &lt;email&gt; &lt;ts&gt; &lt;tz&gt;。
+   *
+   * @param {string} value
+   * @returns {{ name: string, email: string, date: string } | undefined}
+   */
+  function parseIdentity(value) {
+    const match = /^(.*?)\s*<([^>]*)>\s*(\d+)\s+([+-]\d{4})$/.exec(value.trim())
+    if (match === null) return undefined
+    return { name: match[1], email: match[2], date: `${match[3]} ${match[4]}` }
+  }
+
+  /**
+   * 从**全部历史**里抹掉一段文本 —— purge 的核心。
+   *
+   * ## 为什么必须真的改写历史
+   *
+   * 一个"正文删了、历史里还在"的实现比不做更危险：用户以为删了，实际没删。
+   * 所以这里做的是**重写每一个提交的 tree**：凡是含这段文本的 blob 都换成
+   * 不含它的新 blob，然后重建提交对象。改完再 expire reflog + gc --prune=now，
+   * 让旧对象真的从对象库里消失 —— 否则 checkout 旧 SHA 仍能把它捞回来，
+   * 那就不叫真删除。
+   *
+   * ## 为什么不用 git filter-branch
+   *
+   * 它是官方推荐的现成工具，但有两个具体问题：
+   *
+   * 1. **它的 filter 命令必须经 sh -c 执行**。本机 node 路径含空格
+   *    （...\DeepSeek Harness\...），一旦要跑自定义脚本就要在 shell 里正确
+   *    引用带空格的路径 —— 那是最容易出错的地方，且出错方式是"看起来跑了、
+   *    其实没改"。
+   * 2. 它会留下 refs/original/* 备份引用，必须额外删除，否则旧提交仍被引用、
+   *    gc 不肯删。
+   *
+   * 用 plumbing（ls-tree / hash-object / mktree / commit-tree / update-ref）做
+   * 同样的事，全程参数数组、零 shell、零带空格路径问题。
+   *
+   * ## 原子性
+   *
+   * 全部计算完成后**只做一次** update-ref。中途任何一步失败就直接返回失败，
+   * ref 未动 ⇒ 没有半成品。这也是"宁可拒绝，绝不撒谎"的落点。
+   *
+   * @param {object} input
+   * @param {string} input.needle 要抹掉的文本（逐字节精确匹配）。
+   * @returns {{ ok: boolean, rewrittenCommits: number, changedShas: { from: string, to: string }[], reason?: string }}
+   */
+  function redactHistory(input) {
+    const needle = String(input.needle ?? '')
+    if (needle.length === 0) return { ok: false, rewrittenCommits: 0, changedShas: [], reason: 'empty needle' }
+    if (!isRepo()) return { ok: false, rewrittenCommits: 0, changedShas: [], reason: 'not a git repository' }
+
+    const branchResult = run(['symbolic-ref', '--short', 'HEAD'])
+    if (!branchResult.ok) {
+      return { ok: false, rewrittenCommits: 0, changedShas: [], reason: 'HEAD is detached; refusing to rewrite history' }
+    }
+    const branch = branchResult.stdout.trim()
+    if (branch.length === 0) {
+      return { ok: false, rewrittenCommits: 0, changedShas: [], reason: 'could not determine the current branch' }
+    }
+
+    const listResult = run(['rev-list', '--reverse', 'HEAD'])
+    if (!listResult.ok) {
+      return { ok: false, rewrittenCommits: 0, changedShas: [], reason: listResult.stderr.trim() || 'rev-list failed' }
+    }
+    const commits = listResult.stdout.split('\n').map((line) => line.trim()).filter((line) => line.length > 0)
+    if (commits.length === 0) return { ok: true, rewrittenCommits: 0, changedShas: [] }
+
+    /** @type {Map<string, string>} 旧提交 -> 新提交 */
+    const mapping = new Map()
+    /** @type {{ from: string, to: string }[]} */
+    const changedShas = []
+    let rewritten = 0
+
+    for (const commit of commits) {
+      const parentsResult = run(['rev-list', '--parents', '-n', '1', commit])
+      if (!parentsResult.ok) {
+        return { ok: false, rewrittenCommits: 0, changedShas: [], reason: `cannot read parents of ${commit}` }
+      }
+      const parts = parentsResult.stdout.trim().split(/\s+/)
+      const parentShas = parts.slice(1)
+      if (parentShas.length > 1) {
+        return {
+          ok: false,
+          rewrittenCommits: 0,
+          changedShas: [],
+          reason: `commit ${commit} is a merge commit; refusing to rewrite merged history`,
+        }
+      }
+
+      const treeResult = run(['rev-parse', `${commit}^{tree}`])
+      if (!treeResult.ok) {
+        return { ok: false, rewrittenCommits: 0, changedShas: [], reason: `cannot read tree of ${commit}` }
+      }
+      const originalTree = treeResult.stdout.trim()
+
+      const listingResult = run(['ls-tree', '-r', originalTree])
+      if (!listingResult.ok) {
+        return { ok: false, rewrittenCommits: 0, changedShas: [], reason: `cannot list tree of ${commit}` }
+      }
+
+      /** @type {Map<string, string>} path -> 新 blob sha */
+      const replacements = new Map()
+      /** @type {{ mode: string, type: string, sha: string, path: string }[]} */
+      const entries = []
+      for (const line of listingResult.stdout.split('\n')) {
+        if (line.trim().length === 0) continue
+        const tab = line.indexOf('\t')
+        if (tab < 0) continue
+        const meta = line.slice(0, tab).split(/\s+/)
+        const path = line.slice(tab + 1)
+        const [mode, type, sha] = meta
+        entries.push({ mode, type, sha, path })
+
+        if (type !== 'blob') continue
+        const blob = run(['cat-file', 'blob', sha])
+        if (!blob.ok) continue
+        if (!blob.stdout.includes(needle)) continue
+        const redacted = blob.stdout.split(needle).join('')
+        const written = runWithInput(['hash-object', '-w', '--stdin'], redacted)
+        if (!written.ok) {
+          return {
+            ok: false,
+            rewrittenCommits: 0,
+            changedShas: [],
+            reason: `cannot write redacted blob: ${written.stderr.trim()}`,
+          }
+        }
+        replacements.set(path, written.stdout.trim())
+      }
+
+      const nextTree =
+        replacements.size === 0
+          ? originalTree
+          : mktreeFrom(entries.map((entry) => ({ ...entry, sha: replacements.get(entry.path) ?? entry.sha })))
+      if (nextTree === undefined) {
+        return { ok: false, rewrittenCommits: 0, changedShas: [], reason: `cannot rebuild tree of ${commit}` }
+      }
+
+      const mappedParent = parentShas.length === 1 ? mapping.get(parentShas[0]) : undefined
+      if (parentShas.length === 1 && mappedParent === undefined) {
+        return { ok: false, rewrittenCommits: 0, changedShas: [], reason: `parent of ${commit} was never rewritten` }
+      }
+
+      // 树与父都没变 ⇒ 原样复用，避免无意义地重建提交。
+      if (
+        nextTree === originalTree &&
+        (parentShas.length === 0 || mappedParent === parentShas[0])
+      ) {
+        mapping.set(commit, commit)
+        continue
+      }
+
+      const meta = commitMeta(commit)
+      if (meta === undefined) {
+        return { ok: false, rewrittenCommits: 0, changedShas: [], reason: `cannot read metadata of ${commit}` }
+      }
+      const author = parseIdentity(meta.author)
+      const committer = parseIdentity(meta.committer)
+      if (author === undefined || committer === undefined) {
+        return { ok: false, rewrittenCommits: 0, changedShas: [], reason: `cannot parse identity of ${commit}` }
+      }
+
+      const args = ['commit-tree', nextTree]
+      if (mappedParent !== undefined) args.push('-p', mappedParent)
+      args.push('-F', '-')
+      const created = runWithInput(args, meta.message, {
+        env: {
+          GIT_AUTHOR_NAME: author.name,
+          GIT_AUTHOR_EMAIL: author.email,
+          GIT_AUTHOR_DATE: author.date,
+          GIT_COMMITTER_NAME: committer.name,
+          GIT_COMMITTER_EMAIL: committer.email,
+          GIT_COMMITTER_DATE: committer.date,
+        },
+      })
+      if (!created.ok) {
+        return { ok: false, rewrittenCommits: 0, changedShas: [], reason: `cannot create commit: ${created.stderr.trim()}` }
+      }
+      const nextCommit = created.stdout.trim()
+      mapping.set(commit, nextCommit)
+      if (nextCommit !== commit) {
+        changedShas.push({ from: commit, to: nextCommit })
+        rewritten += 1
+      }
+    }
+
+    const newHead = mapping.get(commits[commits.length - 1])
+    if (newHead === undefined) {
+      return { ok: false, rewrittenCommits: 0, changedShas: [], reason: 'no rewritten head' }
+    }
+    if (newHead === commits[commits.length - 1]) {
+      // 一个提交都没变 = 历史里本来就没有这段文本。
+      return { ok: true, rewrittenCommits: 0, changedShas: [] }
+    }
+
+    const updated = run(['update-ref', `refs/heads/${branch}`, newHead])
+    if (!updated.ok) {
+      return { ok: false, rewrittenCommits: 0, changedShas: [], reason: updated.stderr.trim() || 'update-ref failed' }
+    }
+    // 工作区必须跟上新 HEAD，否则盘上是旧内容、历史里是新内容。
+    run(['reset', '--hard', newHead])
+
+    return { ok: true, rewrittenCommits: rewritten, changedShas }
+  }
+
+  /**
+   * 让旧对象**真的消失**（purge 的"不可恢复"就靠这一步）。
+   *
+   * ## 为什么 gc 还不够
+   *
+   * 改写历史只是让旧提交**不可达**。只要 reflog 还记着它们，gc 就不会删；
+   * 而只要对象还在，checkout 旧 SHA 依然能把内容捞回来 —— 那就不叫"不可恢复"。
+   *
+   * 所以：先清 reflog，再 gc --prune=now。
+   *
+   * @returns {{ ok: boolean, reason?: string }}
+   */
+  function pruneHistory() {
+    if (gitBin() === undefined) return { ok: false, reason: unavailableReason }
+    // 删掉 filter-branch 风格的备份引用（我们没有，但用户可能手动跑过）。
+    const refs = run(['for-each-ref', '--format=%(refname)', 'refs/original/'])
+    if (refs.ok) {
+      for (const ref of refs.stdout.split('\n').map((line) => line.trim()).filter((line) => line.length > 0)) {
+        run(['update-ref', '-d', ref])
+      }
+    }
+
+    const expired = run(['reflog', 'expire', '--expire=now', '--all'])
+    if (!expired.ok) return { ok: false, reason: expired.stderr.trim() || 'reflog expire failed' }
+    const collected = run(['gc', '--prune=now', '--quiet'])
+    if (!collected.ok) return { ok: false, reason: collected.stderr.trim() || 'gc failed' }
+    return { ok: true }
+  }
+
+  /**
    * 仓库状态。
    *
    * 三态刻意分开，因为下游该做的事不同：
@@ -503,6 +830,8 @@ export function createDocRepo(options) {
     head,
     show,
     checkout,
+    redactHistory,
+    pruneHistory,
     status,
     describe,
   }
