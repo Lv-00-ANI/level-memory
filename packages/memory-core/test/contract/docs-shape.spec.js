@@ -324,6 +324,19 @@ describe('空表格的处理', () => {
       assert.equal(passages.filter((passage) => passage.path[0] === title).length, 1)
     }
   })
+
+  test('**空 history + 非空 body**：占位符不能被吞进正文', () => {
+    const text = renderShapedDoc(sample({ relations: [], history: [], body: '正文第一行' }))
+    const back = parseShapedDoc(text)
+    assert.equal(back?.body, '正文第一行', 'the （无） placeholder belongs to the header, not the body')
+    assert.deepEqual(back?.history, [])
+    assert.deepEqual(back?.relations, [])
+  })
+
+  test('**空 relations + 空 history + 空 body**：body 为 `\'`\'`，不是占位符', () => {
+    const back = parseShapedDoc(renderShapedDoc(sample({ relations: [], history: [], body: '' })))
+    assert.equal(back?.body, '')
+  })
 })
 
 describe('renderHistoryRow / parseHistoryRows', () => {

@@ -518,6 +518,12 @@ export function parseShapedDoc(text) {
   if (historyHeadingInHead >= 0) {
     let index = historyHeadingInHead + 1
     while (index < headAndBody.length && headAndBody[index].trim().length === 0) index += 1
+    // 空历史渲染成占位符 `（无）`，它属于文件头，**不能算正文开头**。
+    // （这个 bug 是"空 history + 非空 body"这一组合暴露出来的。）
+    if (index < headAndBody.length && headAndBody[index].trim() === EMPTY_PLACEHOLDER) {
+      index += 1
+      while (index < headAndBody.length && headAndBody[index].trim().length === 0) index += 1
+    }
     while (index < headAndBody.length && headAndBody[index].trim().startsWith('|')) index += 1
     while (index < headAndBody.length && headAndBody[index].trim().length === 0) index += 1
     body = headAndBody.slice(index).join('\n').trim()
