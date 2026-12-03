@@ -1,4 +1,4 @@
-﻿/**
+/**
  * 文档层测试 —— 钉住"结构上不可能删除"这个核心承诺。
  *
  * 用户的要求是「仅增量，防止模型删除重要记忆」。
@@ -199,7 +199,11 @@ describe('锚点：内容哈希而不是行号', () => {
   test('**内容被取代返回 superseded 而不是 missing**', () => {
     const doc = makeDoc()
     const loaded = store.read(doc.doc_id)
-    const passage = loaded.passages[0]
+    // 三部分形态之后，`passages` 里**前几段是文件头**（内容简介 / 文档关系 /
+    // 编辑历史）。所以这里按路径挑出正文段落，而不是拿 `passages[0]` ——
+    // 后者现在是「内容简介」，与本节要测的「包管理」无关。
+    const passage = loaded.passages.find((entry) => entry.path.at(-1) === '包管理')
+    assert.ok(passage !== undefined, 'the body section must be among the passages')
     const anchor = createAnchor({ doc: doc.doc_id, path: passage.path, text: passage.text, line: passage.line })
 
     // 改掉这一节的内容。

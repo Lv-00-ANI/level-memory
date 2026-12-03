@@ -178,7 +178,27 @@ export class MemoryService {
      * 根目录由 `resolveDocsRoot` 决定（工作区优先，回退到 home）。
      * @type {DocStore}
      */
-    this.docs = options.docs ?? new DocStore({ root: this.docsRoot.root, now: this.now })
+    this.docs =
+      options.docs ??
+      new DocStore({
+        root: this.docsRoot.root,
+        now: this.now,
+        /**
+         * ## 为什么必须在这里传 `degrade`（I6：不静默降级）
+         *
+         * 文档写入是"文件成功即成功，git 提交失败只降级"。若不给这个回调，
+         * git 失败就只活在 `docs.gitStatus().lastDegrade` 里 —— 而那个字段
+         * 没有任何地方汇总进 `memory_stats.degradations`，于是用户看到的是一个
+         * **正常**的 stats，实际上他的文档历史已经停止推进了。
+         *
+         * ## 顺序问题（值得写下来）
+         *
+         * `this.degradations` 在本行**之后**才初始化（见下面 `[]`）。这里安全，
+         * 因为回调只在**运行期写入**时触发，而那时构造早已完成。
+         * 同样的推理也适用于紧随其后的 `scopeAlias`。
+         */
+        degrade: (kind, error) => this.#degrade(kind, error),
+      })
     /** @type {(level: string, message: string, detail?: unknown) => void} */
     this.log = options.log ?? (() => {})
 
@@ -1219,6 +1239,15 @@ export class MemoryService {
       version: doc.version,
       body: doc.body,
       passages: doc.passages.length,
+      /**
+       * 形态标记：`shaped`（三部分）或 `legacy`（旧的扁平形态，待迁移）。
+       *
+       * 为什么不在这里回整文件 `text` 与完整 `shaped`：这个方法是**工具面**的，
+       * 它返回的每个字节都会进模型上下文。整文件与正文是重复的，而摘要/历史
+       * 这类字段该由专门的工具按需取。需要全量的内部调用方直接用
+       * `service.docs.read(docId)`（那里有 `text` 与 `shaped`）。
+       */
+      shape: doc.shape,
     }
   }
 
@@ -1751,6 +1780,48 @@ export class MemoryService {
               readmeWritten: this.docsWorkspace.readmeWritten,
             }),
       },
+      /**
+       * 文档层的形态与 git 状态。
+       *
+       * | 字段 | 回答什么 |
+       * |---|---|
+       * | `shape` | 我们现在**写成什么形态**（三部分）。旧文档仍可读，由 `legacy` 计数反映 |
+       * | `git.state` | `ok` / `absent`（目录还不是仓库，下次写入会自动 init）/ `unavailable`（没有 git） |
+       * | `git.head` | 当前 HEAD 的 sha（没有提交时为空串） |
+       * | `git.lastCommit` | 最近一次提交结果 —— `committed: false` 且带 `reason` 时说明历史没推进 |
+       *
+       * 这一段存在的理由和 `docsRoot` 一样：**git 失败必须可见**。
+       * 它同时是 §I6（不静默降级）在文档层的落点。
+       */
+      docs: this.#docsDescription(),
+    }
+  }
+
+  /**
+   * 描述文档层的形态与 git 状态（`memory_stats.docs`）。
+   *
+   * 任何一步出错都**不抛**：stats 是诊断工具，它自己崩掉会把用户仅有的
+   * 观察手段也一起弄没了。取不到的字段就报 `unknown`。
+   *
+   * @returns {Record<string, unknown>}
+   * @private
+   */
+  #docsDescription() {
+    try {
+      const status = this.docs.gitStatus()
+      const head = this.docs.repo?.head?.()
+      return {
+        shape: 'shaped',
+        git: {
+          state: String(status.repo?.state ?? 'unknown'),
+          ...(status.repo?.reason === undefined ? {} : { reason: status.repo.reason }),
+          head: typeof head === 'string' ? head : '',
+          lastCommit: status.lastCommit ?? undefined,
+          ...(status.lastDegrade === undefined ? {} : { lastDegrade: status.lastDegrade }),
+        },
+      }
+    } catch (error) {
+      return { shape: 'unknown', git: { state: 'unknown', reason: error instanceof Error ? error.message : String(error) } }
     }
   }
 

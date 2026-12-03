@@ -47,9 +47,52 @@ import { sanitizeForWrite } from '../contract/sanitize.js'
 import { hashPassage, resolveAnchor as resolveAnchorImpl, splitPassages } from './anchor.js'
 import { createDocRepo } from './git.js'
 import { acquireLock } from './lock.js'
+import { SHAPE_SECTIONS, parseShapedDoc, renderShapedDoc } from './shape.js'
 
 /** 允许的修改操作（封闭集合）。 */
 export const DOC_OPERATIONS = Object.freeze(['append', 'annotate', 'supersede'])
+
+/**
+ * 正文所在段的标题。
+ *
+ * ## 它为什么必须存在（不是排版偏好）
+ *
+ * `anchor.js` 的 `splitPassages` 按标题维护**路径栈**：一个片段属于哪个章节，
+ * 由它前面最近的标题决定。文件头最后一段是「编辑历史」，如果正文径直跟在
+ * 它后面而不重开一个标题，**正文第一段会被归到「编辑历史」路径下** ——
+ * 于是"在编辑历史里追加了一行"和"在正文里写了第一段"变成同一个路径下的
+ * 两个片段，锚点解析会把它们混起来。
+ *
+ * 这个标题把路径栈重置到「文件内容」，使正文与头部结构上分家。
+ *
+ * 顺带一个好处：人打开文件能一眼看出三部分的边界。
+ */
+export const CONTENT_SECTION = '文件内容'
+
+/**
+ * 把正文渲染进文件时的前缀（标题 + 一个空行）。
+ *
+ * 单独抽出来，是为了让"写入时加、读取时剥"这两处**用同一个常量** ——
+ * 两处各写一遍字符串，改一处忘另一处就会让 `body` 多出/少掉一行标题。
+ */
+const CONTENT_PREFIX = `## ${CONTENT_SECTION}\n\n`
+
+/**
+ * 剥掉正文前面的 `## 文件内容` 标题。
+ *
+ * 为什么读出来要剥：`body` 的语义是"用户写的内容"，而那个标题是我们为了
+ * 片段路径加的**结构标记**。把它混进 `body`，会让 `appendToSection(body, [], text)`
+ * 之类的操作把内容追加到结构标记后面，也让调用方看到不属于自己的东西。
+ *
+ * @param {string} body
+ * @returns {string}
+ */
+function stripContentHeading(body) {
+  const text = String(body ?? '').replace(/\r\n?/g, '\n')
+  const match = /^\s*##\s+文件内容\s*(?:\n|$)/.exec(text)
+  if (match === null) return text
+  return text.slice(match[0].length).replace(/^\n+/, '')
+}
 
 /**
  * 文档 id：按标题派生，稳定且可读。
@@ -88,6 +131,13 @@ export function docIdFromTitle(title) {
  * @returns {{ meta: Record<string, string>, body: string }}
  */
 export function parseDocText(raw) {
+  // **先归一换行**。`startsWith('---\n')` 对 CRLF 文件永远为假，于是整篇
+  // frontmatter 会被当成正文 —— 后果是 meta 为空、`version` 读不出来，
+  // 而 `#onDiskVersion` 会把这种文件判成 `null`（"存在但读不出"），
+  // 于是每次写入都抛 `VERSION_CONFLICT`，看起来像"别人一直在改"。
+  //
+  // 谁会产生 CRLF？用户在 Windows 上手工编辑过、或别的工具重写过。
+  // 这不是假想：迁移工具第一次跑实测就撞上了。
   const text = String(raw ?? '').replace(/\r\n?/g, '\n')
   if (!text.startsWith('---\n')) return { meta: {}, body: text }
   const end = text.indexOf('\n---\n', 4)
@@ -193,6 +243,32 @@ export class DocStore {
     const path = this.#pathOf(docId)
     if (!existsSync(path)) return undefined
     const raw = readFileSync(path, 'utf8')
+
+    // ── 新形态（三部分）──
+    const shaped = parseShapedDoc(raw)
+    if (shaped !== undefined) {
+      return {
+        doc_id: docId,
+        title: String(shaped.meta.title ?? ''),
+        version: Number(shaped.meta.version ?? 1),
+        created_at: String(shaped.meta.created_at ?? ''),
+        updated_at: String(shaped.meta.updated_at ?? ''),
+        body: stripContentHeading(shaped.body),
+        passages: this.passagesOf(raw),
+        /** 形态标记：调用方据此知道 `body` 是否经过结构化剥离。 */
+        shape: /** @type {'shaped'} */ ('shaped'),
+        /** 整文件原文（`body` 只是其中一段，meta 在 frontmatter 里）。 */
+        text: raw,
+        /** 解析结果（摘要 / 关系 / 历史 / 元评论 / 状态）。 */
+        shaped,
+      }
+    }
+
+    // ── 旧形态（扁平）：保持原行为，**不**在读取时"顺手升级" ──
+    //
+    // 读取时改写用户文件是越界的：读操作必须无副作用，否则一次 `memory_docs`
+    // 查询就会改动磁盘、产生提交。升级只由显式的迁移工具做
+    // （`scripts/migrate-docs-shape.mjs`）。
     const { meta, body } = parseDocText(raw)
     return {
       doc_id: docId,
@@ -202,7 +278,56 @@ export class DocStore {
       updated_at: meta.updated_at ?? '',
       body,
       passages: splitPassages(body),
+      shape: /** @type {'legacy'} */ ('legacy'),
+      text: raw,
+      shaped: undefined,
     }
+  }
+
+  /**
+   * 按**段**切出一份文档的片段，`line` 是文件绝对行号。
+   *
+   * ## 为什么不能对整文件调 `splitPassages`
+   *
+   * `splitPassages` 从文件第 1 行开始维护路径栈与行号。直接喂整文件有两个坑：
+   *
+   * 1. **frontmatter 会变成一个"路径为空"的片段** —— 它是一段独立的 YAML，
+   *    前后都有空行，于是被当成一个自然段。它既不是正文，也不该参与检索。
+   * 2. **正文首段会继承「编辑历史」的路径** —— 除非正文有自己的标题
+   *    （`## 文件内容`，见 `CONTENT_SECTION`）。
+   *
+   * 所以做法是：切掉 frontmatter 再整体切，然后**把行号加回去**。
+   * 加回去这一步是必要的 —— `resolveAnchor` 把 `line` 当作"同路径下的漂移候选"
+   * 的排序提示；若给的是相对行号（每个文件都从 1 开始），提示就失真，
+   * 多版本快照之间更容易挑错候选。
+   *
+   * ## 旧形态怎么办
+   *
+   * 旧文档没有结构段可分，退回整文件切分（历史行为）。这条分支必须保留：
+   * 存量的旧文档还要能读，直到用户跑迁移工具。
+   *
+   * @param {string} text 整文件文本。
+   * @returns {{ path: string[], text: string, line: number, ordinal: number }[]}
+   */
+  passagesOf(text) {
+    const raw = String(text ?? '').replace(/\r\n?/g, '\n')
+    if (parseShapedDoc(raw) === undefined) return splitPassages(raw)
+
+    const lines = raw.split('\n')
+    let frontmatterEnd = -1
+    if (lines[0] === '---') {
+      for (let index = 1; index < lines.length; index += 1) {
+        if (lines[index] === '---') {
+          frontmatterEnd = index
+          break
+        }
+      }
+    }
+    // frontmatterEnd 是闭合 `---` 的下标（0 基）。切掉它及之前所有行，
+    // 剩下的第一行在原文件里的 1 基行号就是 frontmatterEnd + 2。
+    const offset = frontmatterEnd + 1
+    const sliced = lines.slice(offset).join('\n')
+    return splitPassages(sliced).map((passage) => ({ ...passage, line: passage.line + offset }))
   }
 
   /**
@@ -217,9 +342,30 @@ export class DocStore {
     for (const name of readdirSync(this.root)) {
       // 只看当前版本文件：`<id>.md`，跳过 `<id>.v<N>.md`。
       if (!name.endsWith('.md') || /\.v\d+\.md$/.test(name)) continue
+      /**
+       * 跳过**不是文档**的 `.md` 文件。
+       *
+       * 文档目录里还住着两样东西，它们不是文档集合的成员：
+       *
+       * | 文件 | 为什么不是文档 |
+       * |---|---|
+       * | `README.md` | 工作区说明，给**人**看的（`docs/workspace.js` 写的） |
+       * | `.agent.md` | 工作区指令，自带一整套语义与注入路径 |
+       *
+       * 早先这里只按 `.md` 后缀过滤，于是 `memory_docs list` 会多出一条
+       * **标题为空**的幽灵文档 —— 它没有 `doc_id`，点进去也读不出正文，
+       * 但会占一个条目、让"文档总数"这类读数偏大。
+       *
+       * 点开头一律跳过：这与 `.agent.md` 用隐藏名规避"被当成普通文档递归处理"
+       * 是同一个道理（见 `docs/agent.js`），在这里是它的第二道保险。
+       */
+      if (name.startsWith('.') || name === 'README.md') continue
       const docId = name.slice(0, -3)
       const doc = this.read(docId)
       if (doc === undefined) continue
+      // 没有 frontmatter 的 `.md` 被 `parseDocText` 读成 `title: ''`。
+      // 我们的文档一定有标题（`create` 强制要求），所以空的就不是我们的。
+      if (doc.title.length === 0) continue
       docs.push({ doc_id: doc.doc_id, title: doc.title, version: doc.version, updated_at: doc.updated_at })
     }
     return docs.sort((a, b) => (a.doc_id < b.doc_id ? -1 : 1))
@@ -262,7 +408,7 @@ export class DocStore {
    * @param {string} docId
    * @param {Record<string, string | number>} meta
    * @param {string} body
-   * @param {{ expectedVersion?: number, commitMessage?: string, commitPaths?: string[] }} [options]
+   * @param {{ expectedVersion?: number, commitMessage?: string, commitPaths?: string[], op?: string, historyNote?: string, summary?: string, recordHistory?: boolean, lockTimeoutMs?: number, lockStaleMs?: number }} [options]
    *   `expectedVersion`：期望的当前版本。`0` 表示"期望文件不存在"。
    *   不给则不做校验（仅供内部无条件写入使用）。
    *   commitMessage：这次写入在文档仓库里的提交消息。缺省 doc: update。
@@ -288,6 +434,77 @@ export class DocStore {
   }
 
   /**
+   * 把元信息 + 正文渲染成**三部分形态**的完整文件文本。
+   *
+   * ## 为什么渲染要读一遍旧文件
+   *
+   * 三部分里有几段**不是由本次写入产生的**，却必须原样保留：
+   *
+   * | 段 | 谁写的 | 渲染时怎么办 |
+   * |---|---|---|
+   * | 内容简介 | 调用方（可选） | 没给就沿用旧的；都没有就留空 |
+   * | 文档关系 | 将来的关系维护逻辑 / 人 | **沿用旧的** |
+   * | 编辑历史 | 本 store 自己追加 | 读旧 + 追加一行 |
+   * | 元评论 | 人或审核服务 | **沿用旧的** |
+   * | 文件状态 | 人或流程 | **沿用旧的**，缺省 `active` |
+   *
+   * 如果每写一次就把这几段重置成空，那么"往文档里追加一段"就会顺手抹掉
+   * 它的元评论与状态 —— 那是最难被发现的数据丢失：文件还在，内容没了，
+   * 而且没有任何报错。
+   *
+   * ## 编辑历史为什么不记 commit SHA
+   *
+   * 记了自己 SHA 的文本无法包含"写下这条记录的那个提交"的 SHA：写进去 →
+   * 内容变 → SHA 变 → 记录立刻过期；`commit --amend` 又会再变一次。
+   * 所以只记 `#序号 / 时间 / 操作 / 改了什么`，与提交的对应靠
+   * **`#序号` ↔ 第 N 次触碰该文件的 commit**（设计 §4.3）。
+   *
+   * @param {Record<string, string | number | boolean | string[]>} meta
+   * @param {string} body 用户正文（不含 `## 文件内容` 标题）。
+   * @param {{ op?: string, historyNote?: string, summary?: string, recordHistory?: boolean }} [options]
+   * @returns {string}
+   * @private
+   */
+  #render(meta, body, options = {}) {
+    const docId = String(meta.doc_id ?? '')
+    const path = this.#pathOf(docId)
+    /** @type {ReturnType<typeof parseShapedDoc>} */
+    let previous
+    if (docId.length > 0 && existsSync(path)) {
+      previous = parseShapedDoc(readFileSync(path, 'utf8'))
+    }
+
+    const previousHistory = previous?.history ?? []
+    /** @type {{ index: number, at: string, op: string, note: string }[]} */
+    let history = previousHistory
+    if (options.recordHistory !== false) {
+      const nextIndex = previousHistory.reduce((max, row) => Math.max(max, Number(row.index) || 0), 0) + 1
+      history = [
+        {
+          index: nextIndex,
+          at: String(meta.updated_at ?? meta.created_at ?? this.now()),
+          op: String(options.op ?? 'update'),
+          note: String(options.historyNote ?? ''),
+        },
+        ...previousHistory,
+      ]
+    }
+
+    const summary = options.summary ?? previous?.summary ?? ''
+    const text = String(body ?? '').replace(/^\n+/, '')
+
+    return renderShapedDoc({
+      meta,
+      summary,
+      relations: previous?.relations ?? [],
+      history,
+      body: `${CONTENT_PREFIX}${text}`,
+      metaComment: previous?.metaComment ?? '',
+      status: previous?.status !== undefined && previous.status.length > 0 ? previous.status : 'active',
+    })
+  }
+
+  /**
    * 拿到锁之后的实际写入。
    *
    * 抽出来是为了让 `#write` 的锁范围**一眼可见**：从这个方法进来就一定
@@ -298,7 +515,7 @@ export class DocStore {
    * @param {Record<string, string | number>} meta
    * @param {string} body
    * @param {string} path
-   * @param {{ expectedVersion?: number, commitMessage?: string, commitPaths?: string[] }} options
+   * @param {{ expectedVersion?: number, commitMessage?: string, commitPaths?: string[], op?: string, historyNote?: string, summary?: string, recordHistory?: boolean, lockTimeoutMs?: number, lockStaleMs?: number }} options
    */
   #writeLocked(docId, meta, body, path, options) {
     const expected = options.expectedVersion
@@ -344,7 +561,7 @@ export class DocStore {
     // pid + 单调计数器足够区分同进程的多实例与不同进程；不需要随机数。
     this.tempCounter = (this.tempCounter ?? 0) + 1
     const temp = `${path}.${process.pid}.${this.tempCounter}.tmp`
-    writeFileSync(temp, renderDocText(meta, body), 'utf8')
+    writeFileSync(temp, this.#render(meta, body, options), 'utf8')
     try {
       renameSync(temp, path)
     } catch (error) {
@@ -519,6 +736,8 @@ export class DocStore {
    * @param {object} input
    * @param {string} input.title
    * @param {string} [input.body] 初始正文。
+   * @param {string} [input.summary] 内容简介（一句话）。不给就留空 ——
+   *   **不要替调用方编一句**：摘要写错了比没有更糟，它会被注入给模型当依据。
    * @returns {{ doc_id: string, title: string, version: number }}
    */
   create(input) {
@@ -542,7 +761,15 @@ export class DocStore {
       docId,
       { doc_id: docId, title, version: 1, created_at: now, updated_at: now },
       body,
-      { expectedVersion: 0, commitMessage: `doc: create ${title}` },
+      {
+        expectedVersion: 0,
+        commitMessage: `doc: create ${title}`,
+        op: 'create',
+        historyNote: '建立本文',
+        ...(typeof input.summary === 'string' && input.summary.trim().length > 0
+          ? { summary: input.summary.trim() }
+          : {}),
+      },
     )
     return { doc_id: docId, title, version: 1 }
   }
@@ -607,11 +834,20 @@ export class DocStore {
     const now = this.now()
 
     // 先把当前版本存成历史（与记忆层的版本策略一致）。
+    //
+    // 快照也渲染成三部分形态：它是"这一版的完整样子"，形态不一致会让
+    // 恢复出来的旧版读不出正文段。但**不追加历史行** —— 快照记录的是
+    // 已经发生过的那一版，历史表里已经有对应条目了。
     this.#ensure()
-    writeFileSync(this.#pathOf(doc.doc_id, doc.version), renderDocText(
-      { doc_id: doc.doc_id, title: doc.title, version: doc.version, created_at: doc.created_at, updated_at: doc.updated_at },
-      doc.body,
-    ), 'utf8')
+    writeFileSync(
+      this.#pathOf(doc.doc_id, doc.version),
+      this.#render(
+        { doc_id: doc.doc_id, title: doc.title, version: doc.version, created_at: doc.created_at, updated_at: doc.updated_at },
+        doc.body,
+        { recordHistory: false },
+      ),
+      'utf8',
+    )
 
     /** @type {string} */
     let body = doc.body
@@ -649,6 +885,8 @@ export class DocStore {
         commitMessage: `doc: ${operation} ${doc.title}`,
         // 快照是本次产物：不带上它就永久未跟踪，且历史里缺一版。
         commitPaths: [this.#pathOf(doc.doc_id, doc.version)],
+        op: operation,
+        historyNote: historyNoteOf(operation, payload),
       },
     )
     return { doc_id: doc.doc_id, version: nextVersion, operation }
@@ -671,6 +909,31 @@ export class DocStore {
 // ──────────────────────────────────────────────────────────────────
 // 三种操作的具体实现（独立函数，便于单独测试）
 // ──────────────────────────────────────────────────────────────────
+
+/** 编辑历史里一条 note 的最大显示长度。 */
+const HISTORY_NOTE_MAX = 40
+
+/**
+ * 从一次修改的 payload 里提炼一句可读的编辑历史 note。
+ *
+ * ## 为什么存"一句话"而不是完整内容
+ *
+ * 历史表是**无限增长**的一段（见设计 §4.2：它必须始终只有一个片段）。
+ * 把每次修改的全文塞进去，会让这份文档的头部迅速膨胀到超过正文，
+ * 而它的作用只是"让人知道第 N 次改了什么"。
+ *
+ * 完整内容在版本快照（`<id>.v<N>.md`）与 git 历史里 —— 那里才是查真相的地方。
+ *
+ * @param {string} operation
+ * @param {Record<string, unknown>} payload
+ * @returns {string}
+ */
+function historyNoteOf(operation, payload) {
+  const pick = operation === 'append' ? payload.text : operation === 'annotate' ? payload.note : payload.replacement
+  const text = typeof pick === 'string' ? pick.replace(/\s+/g, ' ').trim() : ''
+  if (text.length === 0) return ''
+  return text.length <= HISTORY_NOTE_MAX ? text : `${text.slice(0, HISTORY_NOTE_MAX)}…`
+}
 
 /**
  * 在指定章节末尾追加内容。
