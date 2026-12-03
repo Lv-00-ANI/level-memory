@@ -50,7 +50,7 @@ import { acquireLock } from './lock.js'
 import { SHAPE_SECTIONS, parseShapedDoc, renderShapedDoc } from './shape.js'
 
 /** 允许的修改操作（封闭集合）。 */
-export const DOC_OPERATIONS = Object.freeze(['append', 'annotate', 'supersede'])
+export const DOC_OPERATIONS = Object.freeze(['append', 'annotate', 'supersede', 'retract'])
 
 /**
  * 正文所在段的标题。
@@ -188,6 +188,28 @@ export class DocStore {
     /** @type {((kind: string, error: Error) => void) | undefined} */
     this.degrade = options.degrade
     /**
+     * 项目根（`U-DOC-03` 的 `move` 需要）。
+     *
+     * ## 为什么 store 需要知道"项目根"
+     *
+     * 文档之间的引用写成**从项目根算起的路径**（设计 §5.1），例如
+     * `.level-memory/build/工具链.md`。`move` 要改写入边，就必须能判断
+     * "这条 `target` 指向的是不是我要移动的那份文档"。
+     *
+     * 而文档根（`root`）通常**不等于**项目根：`root` 是 `<项目根>/.level-memory`。
+     * 两者差一层，所以 `root` 无法推出项目根。
+     *
+     * ## 拿不到就拒绝，不猜
+     *
+     * 没有 `projectRoot` 时 `move` **直接报错**。猜一个"大概是上一层"的路径，
+     * 在用户把文档根放到别处（显式 `docsRoot`、或回退到 `<home>/docs`）时
+     * 会改错文件 —— 而改错别人的入边是不可逆的（它的原文我们没有备份）。
+     * @type {string | undefined}
+     */
+    this.projectRoot = typeof options.projectRoot === 'string' && options.projectRoot.trim().length > 0
+      ? options.projectRoot.trim()
+      : undefined
+    /**
      * 文档仓库句柄（`U-DOC-01`，「删除可恢复」的实现）。
      *
      * 句柄本身**惰性**探测 git（`docs/git.js` 里 `gitBin()` 第一次调用才动手），
@@ -305,6 +327,19 @@ export class DocStore {
    *
    * 旧文档没有结构段可分，退回整文件切分（历史行为）。这条分支必须保留：
    * 存量的旧文档还要能读，直到用户跑迁移工具。
+   *
+   * ## ⚠️ 这里**不**带锚点状态
+   *
+   * 返回的片段只有 `{ path, text, line, ordinal }` —— **没有 `state` 字段**。
+   *
+   * 状态（`exact` / `superseded` / `drifted` / `missing`）需要**一个锚点**才能判定：
+   * 同一个片段对锚点 A 是 `exact`、对锚点 B 可能是 `drifted`。所以它不属于片段，
+   * 而属于"片段 × 锚点"这一对。要状态请调 `resolve(anchor)`
+   * （或直接用 `anchor.js` 的 `resolveAnchor`）。
+   *
+   * 写在这里是因为它已经被误用一次：接线的人看到 `passages` 是个数组，
+   * 很自然以为 `passages[i].state` 可用，而它是 `undefined` —— 那种 `undefined`
+   * 不报错，只会让"已作废"的分支永远不生效。
    *
    * @param {string} text 整文件文本。
    * @returns {{ path: string[], text: string, line: number, ordinal: number }[]}
@@ -461,7 +496,7 @@ export class DocStore {
    *
    * @param {Record<string, string | number | boolean | string[]>} meta
    * @param {string} body 用户正文（不含 `## 文件内容` 标题）。
-   * @param {{ op?: string, historyNote?: string, summary?: string, recordHistory?: boolean }} [options]
+   * @param {{ op?: string, historyNote?: string, summary?: string, recordHistory?: boolean, relations?: { kind: string, target: string, note: string }[] }} [options]
    * @returns {string}
    * @private
    */
@@ -496,7 +531,14 @@ export class DocStore {
     return renderShapedDoc({
       meta,
       summary,
-      relations: previous?.relations ?? [],
+      /**
+       * 文档关系：默认沿用旧的（普通写入不该动关系）。
+       *
+       * `options.relations` 是给 `move` 用的覆盖口 —— 移动必须改写入边，
+       * 而"改写入边"与"写正文"要在**同一次渲染**里完成，否则会多出一个
+       * 只改了关系的中间版本。
+       */
+      relations: options.relations ?? previous?.relations ?? [],
       history,
       body: `${CONTENT_PREFIX}${text}`,
       metaComment: previous?.metaComment ?? '',
@@ -738,11 +780,23 @@ export class DocStore {
    * @param {string} [input.body] 初始正文。
    * @param {string} [input.summary] 内容简介（一句话）。不给就留空 ——
    *   **不要替调用方编一句**：摘要写错了比没有更糟，它会被注入给模型当依据。
+   * @param {string} [input.path] 逻辑路径（**项目根相对**），例如
+   *   `build/构建约定.md`。它决定"文档之间的关系怎么写"以及 `move` 能不能追踪它。
+   *
+   *   | 传什么 | 结果 |
+   *   |---|---|
+   *   | 不传 | 文档没有逻辑路径（**合法**，老文档都这样）；此时 `move` 会拒绝 |
+   *   | 合法相对路径 | 归一化后写进 frontmatter 的 `path` |
+   *   | 绝对路径 / 含 `..` / 空串 | 抛 `E_INVALID_REQUEST`（原因见 `validateLogicalPath`） |
    * @returns {{ doc_id: string, title: string, version: number }}
    */
   create(input) {
     const title = String(input.title ?? '').trim()
     const docId = docIdFromTitle(title)
+    // 先校验逻辑路径：**在写任何东西之前**失败。
+    // 校验放在这里而不是 `#write` 里，是为了让"参数不合法"这一类错误
+    // 与"文档已存在"这类错误处在同一个阶段 —— 都不留下半成品。
+    const logicalPath = validateLogicalPath(input.path)
     if (existsSync(this.#pathOf(docId))) {
       throw new MemoryError(ERR.LABEL_CONFLICT, `a document titled ${JSON.stringify(title)} already exists`, { doc_id: docId })
     }
@@ -759,7 +813,17 @@ export class DocStore {
     // 两个创建者同时进来时，后一个会拿到 VERSION_CONFLICT，而不是静默覆盖前一个。
     this.#write(
       docId,
-      { doc_id: docId, title, version: 1, created_at: now, updated_at: now },
+      {
+        doc_id: docId,
+        title,
+        version: 1,
+        created_at: now,
+        updated_at: now,
+        // 逻辑路径（项目根相对）。必须进 **meta**（第二个参数，写进 frontmatter），
+        // 不是 options —— 放错位置的后果很隐蔽：`path` 会被静默忽略，
+        // 直到有人调 `move` 才报"这份文档没有逻辑路径"，而那时已经写了一堆文档。
+        ...(logicalPath === undefined ? {} : { path: logicalPath }),
+      },
       body,
       {
         expectedVersion: 0,
@@ -861,6 +925,10 @@ export class DocStore {
       const note = String(payload.note ?? '').trim()
       if (note.length === 0) throw new MemoryError(ERR.INVALID_REQUEST, 'annotate needs a non-empty note')
       body = annotateSection(body, payload, note, String(input.actor ?? 'model'))
+    } else if (operation === 'retract') {
+      // 撤回：从**当前正文**移除该段，原位留墓碑（见 `retractSection`）。
+      // 与 `supersede` 的区别只有一句：原文留不留。留 = 取代，走 = 撤回。
+      body = retractSection(body, payload, String(payload.reason ?? ''), String(input.actor ?? 'model'))
     } else {
       const replacement = String(payload.replacement ?? '').trim()
       if (replacement.length === 0) throw new MemoryError(ERR.INVALID_REQUEST, 'supersede needs a non-empty replacement')
@@ -893,6 +961,179 @@ export class DocStore {
   }
 
   /**
+   * 移动一份文档的**逻辑地址**，并在**同一个提交**里改完所有入边。
+   *
+   * ## 为什么移动必须是一个原子操作（设计 §5.2）
+   *
+   * 引用是路径 ⇒ 移动一篇文档会让所有指向它的路径失效。若"先移了再说"，
+   * 中间状态是一个**没有入边的孤儿**：别处的「文档关系」还指着老地址，
+   * 而那些地址已经不存在了。这种断链不会报错，只会在某天有人顺着链接
+   * 找不到东西时才发现。
+   *
+   * 所以这里一次做完三件事，且只提交一次：
+   *
+   * 1. 被移动文档：`meta.path` 改成新地址 + 追加一条编辑历史；
+   * 2. 每个入边被改写的文档：改 `文档关系` 的 `target` + 追加一条编辑历史；
+   * 3. 一次 `repo.commit`。
+   *
+   * ## 物理文件不动
+   *
+   * 当前存储是**按 `doc_id` 平铺**（`<root>/<doc_id>.md`），还没有语义目录布局。
+   * 所以这次移动动的是**逻辑地址**（`meta.path` 与所有引用），不是磁盘路径。
+   * 这不是偷懒：在平铺布局下"把文件挪到语义目录"会同时破坏 `#pathOf` 的
+   * 全部调用点与所有既有测试，属于另一件事（存储布局），不该混进 `move`。
+   *
+   * 因此 `move` 现在**不会**让任何文件改名。它的价值在于：**引用不断链**。
+   *
+   * ## 不做的事（留给 service 层）
+   *
+   * 记忆里的 `source_anchor` 也带路径。store 看不到记忆库，所以这里**不碰**，
+   * 而是把受影响的地址作为 `pendingMemoryUpdates` 返回，由 `service` 处理。
+   * 越界去改记忆会让"文档层"反向依赖"记忆层"，依赖方向就反了。
+   *
+   * @param {object} input
+   * @param {string} input.doc_id
+   * @param {string} input.to 新地址（项目根相对）。
+   * @param {string} [input.actor]
+   * @param {number} [input.lockTimeoutMs]
+   * @returns {{ doc_id: string, from: string, to: string, rewroteInbound: number, commit?: string, pendingMemoryUpdates: { doc_id: string, from: string, to: string }[], degraded?: string }}
+   */
+  move(input) {
+    const docId = String(input.doc_id ?? '')
+    const to = normalizeRef(String(input.to ?? ''))
+    if (to.length === 0) {
+      throw new MemoryError(ERR.INVALID_REQUEST, 'move needs a non-empty destination path', { doc_id: docId })
+    }
+    if (this.projectRoot === undefined) {
+      throw new MemoryError(
+        ERR.INVALID_REQUEST,
+        'refusing to move: this DocStore was created without `projectRoot`, so project-root-relative ' +
+          'references cannot be resolved. Pass `projectRoot` when constructing DocStore instead of guessing.',
+        { doc_id: docId, to },
+      )
+    }
+
+    const doc = this.read(docId)
+    if (doc === undefined) {
+      throw new MemoryError(ERR.NOT_FOUND, `no document with id ${docId}`, { doc_id: docId })
+    }
+    if (doc.shape !== 'shaped') {
+      throw new MemoryError(
+        ERR.INVALID_REQUEST,
+        'only shaped documents have a logical path; migrate this document first ' +
+          '(scripts/migrate-docs-shape.mjs), or pass `path` when creating new documents',
+        { doc_id: docId, shape: doc.shape },
+      )
+    }
+
+    const from = normalizeRef(String(doc.shaped?.meta?.path ?? ''))
+    if (from.length === 0) {
+      throw new MemoryError(
+        ERR.INVALID_REQUEST,
+        'this document has no logical path (`path` in frontmatter), so there is nothing for inbound ' +
+          'references to have pointed at; set `path` first',
+        { doc_id: docId },
+      )
+    }
+    if (from === to) {
+      return { doc_id: docId, from, to, rewroteInbound: 0, pendingMemoryUpdates: [] }
+    }
+
+    // ── 扫全部入边（读操作，不持锁）──
+    /** @type {{ docId: string, meta: Record<string, unknown>, body: string, relations: { kind: string, target: string, note: string }[] }[]} */
+    const affected = []
+    for (const entry of this.list()) {
+      if (entry.doc_id === docId) continue
+      const other = this.read(entry.doc_id)
+      if (other === undefined || other.shape !== 'shaped') continue
+      const relations = other.shaped?.relations ?? []
+      let changed = false
+      const nextRelations = relations.map((relation) => {
+        if (normalizeRef(relation.target) !== from) return relation
+        changed = true
+        return { ...relation, target: to }
+      })
+      if (changed) {
+        affected.push({
+          docId: entry.doc_id,
+          meta: /** @type {Record<string, unknown>} */ (other.shaped?.meta ?? {}),
+          body: other.body,
+          relations: nextRelations,
+        })
+      }
+    }
+
+    // ── 写：全在一个锁里，最后只提交一次 ──
+    const lock = acquireLock(this.root, {
+      ...(input.lockTimeoutMs === undefined ? {} : { timeoutMs: input.lockTimeoutMs }),
+    })
+    /** @type {Map<string, string>} 回滚用的原文（路径 → 内容） */
+    const originals = new Map()
+
+    try {
+      const movedPath = this.#pathOf(docId)
+      originals.set(movedPath, readFileSync(movedPath, 'utf8'))
+      writeFileSync(
+        movedPath,
+        this.#render(
+          { .../** @type {Record<string, any>} */ (doc.shaped?.meta ?? {}), path: to, updated_at: this.now() },
+          doc.body,
+          { op: 'move', historyNote: `移动：${from} → ${to}` },
+        ),
+        'utf8',
+      )
+
+      for (const item of affected) {
+        const path = this.#pathOf(item.docId)
+        originals.set(path, readFileSync(path, 'utf8'))
+        writeFileSync(
+          path,
+          this.#render(
+            { .../** @type {Record<string, any>} */ (item.meta), updated_at: this.now() },
+            item.body,
+            { op: 'move-inbound', historyNote: `入边改写：${from} → ${to}`, relations: item.relations },
+          ),
+          'utf8',
+        )
+      }
+
+      // 一次提交：被移动的 + 每个被改写的，都算本次产物。
+      const committed = this.repo.commit({
+        paths: [...originals.keys()],
+        message: `doc: move ${from} -> ${to}`,
+        at: this.now(),
+      })
+      this.lastCommit = { ...committed, at: this.now() }
+      if (committed.committed !== true) {
+        this.#recordGitDegrade('docs-git-commit', String(committed.reason ?? 'commit failed'))
+      }
+
+      return {
+        doc_id: docId,
+        from,
+        to,
+        rewroteInbound: affected.length,
+        ...(committed.sha === undefined ? {} : { commit: committed.sha }),
+        pendingMemoryUpdates: [{ doc_id: docId, from, to }],
+        ...(committed.committed === true ? {} : { degraded: String(committed.reason ?? 'commit failed') }),
+      }
+    } catch (error) {
+      // 任何一步失败 → 把已经写过的全部恢复。移动是原子的：
+      // 宁可什么都不发生，也不要留下"改了一半的入边"。
+      for (const [path, raw] of originals) {
+        try {
+          writeFileSync(path, raw, 'utf8')
+        } catch {
+          // 恢复也失败时，只能把原始错误抛出去 —— 掩盖它更糟。
+        }
+      }
+      throw error
+    } finally {
+      lock.release()
+    }
+  }
+
+  /**
    * 定位一个锚点在这份文档里的位置。
    *
    * 定位逻辑只有一份实现，在 anchor.js 里（resolveAnchor）。早先这里另有
@@ -912,6 +1153,108 @@ export class DocStore {
 
 /** 编辑历史里一条 note 的最大显示长度。 */
 const HISTORY_NOTE_MAX = 40
+
+/**
+ * 引用路径的规范化形式，用于**比较**。
+ *
+ * 三件事：反斜杠转正斜杠、去掉开头的 `./`、去掉重复斜杠。
+ *
+ * 为什么要规范化再比：同一个目标在文本里可能有多种写法
+ * （`./.level-memory/a.md`、`.level-memory/a.md`、`.level-memory\\a.md`），
+ * 而它们指的是同一份文档。逐字比较会漏掉后两种，于是 `move` 后
+ * **一部分入边没被改写** —— 那正是这个功能要防的事。
+ *
+ * 注意：规范化只用于**比较**，写回时用的是调用方给的 `to`
+ * （见 `move` 的返回值 `to`）。擅自改写用户的写法是越界的。
+ *
+ * @param {string} value
+ * @returns {string}
+ */
+export function normalizeRef(value) {
+  return String(value ?? '')
+    .trim()
+    .replace(/\\/g, '/')
+    .replace(/^\.\//, '')
+    .replace(/\/{2,}/g, '/')
+}
+
+/**
+ * 校验并归一化一条**逻辑路径**（项目根相对）。
+ *
+ * ## 为什么要校验，而不只是 `normalizeRef`
+ *
+ * `normalizeRef` 是给**比较**用的：它只负责让两种写法能对上，不判断合法性。
+ * 把它的输出直接落进 frontmatter 会接受三类危险输入：
+ *
+ * | 输入 | 后果 |
+ * |---|---|
+ * | 绝对路径（`/etc/x.md`、`C:\x.md`） | 引用变成"这台机器上的某个位置"，换机器即失效；还可能把读者指到文档工作区**之外** |
+ * | 含 `..` 的路径（`../../x.md`） | 逃出项目根。`move` 之后入边会指向项目外，等于制造悬空引用 |
+ * | 空串 / 只有空白 | frontmatter 里出现一个"有但不指向任何东西"的 `path`，比没有更糟：`move` 会认为它有地址 |
+ *
+ * ## 为什么"缺省"与"给了空串"要区别对待
+ *
+ * 没给 `path` = 用户不想设地址，**合法**（老文档都这样）。
+ * 给了 `path: '   '` = 他以为设了，其实没有 —— 这种情况必须报错，
+ * 否则 `move` 会在很久以后才告诉他"这份文档没有逻辑路径"。
+ *
+ * @param {unknown} value
+ * @returns {string | undefined} 归一化后的路径；未提供时返回 `undefined`。
+ * @throws {MemoryError} 提供了但不合法。
+ */
+function validateLogicalPath(value) {
+  if (value === undefined || value === null) return undefined
+  if (typeof value !== 'string') {
+    throw new MemoryError(ERR.INVALID_REQUEST, `path must be a string, got ${typeof value}`, {
+      field: 'path',
+    })
+  }
+  const raw = value.trim()
+  if (raw.length === 0) {
+    throw new MemoryError(
+      ERR.INVALID_REQUEST,
+      'path was provided but is empty; omit it entirely if this document should have no logical path',
+      { field: 'path' },
+    )
+  }
+  if (/^[A-Za-z]:/.test(raw) || raw.startsWith('/') || raw.startsWith('\\')) {
+    throw new MemoryError(
+      ERR.INVALID_REQUEST,
+      `path must be relative to the project root, not absolute: ${JSON.stringify(raw)}`,
+      { field: 'path', value: raw },
+    )
+  }
+  const normalized = normalizeRef(raw)
+  if (normalized.length === 0) {
+    throw new MemoryError(ERR.INVALID_REQUEST, `path normalizes to nothing: ${JSON.stringify(raw)}`, {
+      field: 'path',
+      value: raw,
+    })
+  }
+  const segments = normalized.split('/')
+  if (segments.includes('..')) {
+    throw new MemoryError(
+      ERR.INVALID_REQUEST,
+      `path must not escape the project root with "..": ${JSON.stringify(raw)}`,
+      { field: 'path', value: raw },
+    )
+  }
+  return normalized
+}
+
+/**
+ * 机器维护的结构段（`## 内容简介` 等）。
+ *
+ * 列成常量而不是散在判断里：`retract` 要据此拒绝（不许用"撤回"绕开结构约束），
+ * 将来加段只改这一处。`CONTENT_SECTION` **不在**其中 —— 它下面是用户正文。
+ */
+const STRUCTURAL_SECTIONS = Object.freeze([
+  SHAPE_SECTIONS.SUMMARY,
+  SHAPE_SECTIONS.RELATIONS,
+  SHAPE_SECTIONS.HISTORY,
+  SHAPE_SECTIONS.META,
+  SHAPE_SECTIONS.STATUS,
+])
 
 /**
  * 从一次修改的 payload 里提炼一句可读的编辑历史 note。
@@ -1038,6 +1381,78 @@ export function supersedeSection(body, payload, replacement, actor) {
   const insertAt = Math.min(lines.length, passage.line - 1 + passage.lines)
   const before = lines.slice(0, insertAt).join('\n').trimEnd()
   const after = lines.slice(insertAt).join('\n')
+  return after.trim().length > 0 ? `${before}\n\n${block}\n\n${after}` : `${before}\n\n${block}\n`
+}
+
+/**
+ * 撤回某一段：把它**从当前正文移除**，原位留一块墓碑。
+ *
+ * ## 与 `supersede` 的区别（这是本函数存在的理由）
+ *
+ * | | `supersede` | `retract` |
+ * |---|---|---|
+ * | 原文 | **保留**在上方 | **移除** |
+ * | 语义 | 有更好的替代 | 这段不该再出现了 |
+ * | 锚点 | `superseded`（下方紧跟标记） | `superseded`（墓碑里带着哈希） |
+ *
+ * 两条都会让锚点变成 `superseded`，但达到的方式不同：`supersede` 靠"原文还在，
+ * 下一个段落是标记"；`retract` 靠"原文不在了，但墓碑里记着它的哈希"。
+ * `anchor.js` 的 `resolveAnchor` 两条都认。
+ *
+ * ## 为什么不是"让它凭空消失"
+ *
+ * 凭空消失 → 锚点落 `missing` → 调用方分不清"被撤回了"与"文档被改坏了"。
+ * 前者该停止引用，后者该去查事故。混成一种状态就是把可诊断性丢掉。
+ *
+ * ## 为什么拒绝改结构段
+ *
+ * 内容简介 / 文档关系 / 编辑历史 / 元评论 / 文件状态这五段是**机器维护**的
+ * （编辑历史由 store 自己追加、文档关系决定断链）。撤回它们等于让人用"撤回"
+ * 绕开所有结构约束，那是一条不该存在的旁路。要改就改正文。
+ *
+ * @param {string} body
+ * @param {Record<string, unknown>} payload `{ path: string[], hash?: string, reason?: string }`
+ * @param {string} [reason] 撤回原因（进墓碑，便于人查）
+ * @param {string} [actor]
+ * @returns {string}
+ */
+export function retractSection(body, payload, reason, actor) {
+  // ## 路径坐标系（这里必须统一，否则会"找不到段落"）
+  //
+  // `mutate` 拿到的是**剥掉了** `## 文件内容` 标题的正文（`read().body`），
+  // 而 `read().passages` 里的路径是**带**那个标题的（`['文件内容','构建']`）。
+  //
+  // 两种写法调用方都会用：从 `read().passages` 拿到的路径直接回传是最自然的，
+  // 所以这里把开头的 `文件内容` 去掉再查。**不**要求调用方自己转换 ——
+  // 那是一个只有实现者知道的坐标系细节，不该外泄成 API 要求。
+  const rawPath = Array.isArray(payload.path) ? payload.path.map(String) : []
+  const lookupPath = rawPath[0] === CONTENT_SECTION ? rawPath.slice(1) : rawPath
+
+  // 结构段检查用**原始路径**：`['内容简介']` 与 `['文件内容','内容简介']` 都该被拒。
+  const head = rawPath[0] ?? ''
+  if (head !== CONTENT_SECTION && STRUCTURAL_SECTIONS.includes(head)) {
+    throw new MemoryError(
+      ERR.INVALID_REQUEST,
+      `refusing to retract the structural section "${head}"; only body content can be retracted`,
+      { path: [...rawPath], structural: head },
+    )
+  }
+
+  const passage = findPassageIn(body, { ...payload, path: lookupPath })
+
+  const lines = String(body).split('\n')
+  const startAt = passage.line - 1
+  const endAt = startAt + passage.lines
+  const before = lines.slice(0, startAt).join('\n').trimEnd()
+  const after = lines.slice(endAt).join('\n').trimStart()
+
+  const block = [
+    `> **已撤回**（${actor ?? 'model'}）`,
+    `> 原内容已从当前正文移除，保留此记录以备追溯。锚点: ${passage.hash}`,
+    ...(typeof reason === 'string' && reason.trim().length > 0 ? [`> 原因：${reason.trim()}`] : []),
+  ].join('\n')
+
+  if (before.length === 0) return after.trim().length > 0 ? `${block}\n\n${after}` : `${block}\n`
   return after.trim().length > 0 ? `${before}\n\n${block}\n\n${after}` : `${before}\n\n${block}\n`
 }
 

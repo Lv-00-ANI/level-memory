@@ -58,6 +58,28 @@ export const ANCHOR_STATES = Object.freeze(['exact', 'superseded', 'drifted', 'm
 const SUPERSEDE_MARK = '**已被取代**'
 
 /**
+ * 撤回标记的识别串（与 `docs/store` 的 `retractSection` 一致）。
+ *
+ * ## 为什么撤回要用"标记"而不是"让段落消失"
+ *
+ * 段落凭空消失时，指向它的锚点会落到 `missing` —— 调用方只能知道"没了"，
+ * 却不知道"是被撤回了"还是"文档被改坏了"。前者的正确处置是**不要引用**，
+ * 后者是**去查出了什么事**。把它们混成一种状态，等于把可诊断性丢掉。
+ *
+ * 所以撤回在原文位置留下一块墓碑，锚点解析为 `superseded`（已作废），
+ * 并把原段落的哈希写进墓碑 —— 这样即便原文已不在，也能按哈希对上。
+ */
+export const RETRACT_MARK = '**已撤回**'
+
+/**
+ * 从标记块里取出被记录的原始段落哈希。
+ *
+ * 兼容两种冒号（半角/全角）：这个串是人也会读的中文文本，用户手改时
+ * 很可能打出全角冒号。
+ */
+const MARKER_HASH_RE = /锚点[:：]\s*([0-9a-f]{16})/
+
+/**
  * 段落文本的规范化哈希。
  *
  * 规范化：去首尾空白、行内连续空白折叠成一个空格、统一换行符。
@@ -194,16 +216,32 @@ export function resolveAnchor(anchor, passages) {
     const passage = passages[index]
     if ([...passage.path].join('\u0000') !== wantedPath) continue
     if (hashPassage(passage.text) !== anchor.hash) continue
-    // 紧跟着的段落（同路径）里有取代标记 → 这一段已作废。
+    // 紧跟着的段落（同路径）里有取代/撤回标记 → 这一段已作废。
     const next = passages[index + 1]
     if (
       next !== undefined &&
       [...next.path].join('\u0000') === wantedPath &&
-      next.text.includes('**已被取代**')
+      (next.text.includes(SUPERSEDE_MARK) || next.text.includes(RETRACT_MARK))
     ) {
       return { state: 'superseded', passage, replacement: passages[index + 2] }
     }
     return { state: 'exact', passage }
+  }
+
+  // ①b 段落已被**撤回**：原文不在正文里了，但墓碑带着它的哈希。
+  //
+  // 为什么要单独一轮而不是塞进 ①：`retract` 会把原段落**从正文移除**，
+  // 所以按"路径 + 哈希"永远匹配不到原文。能对上的只剩墓碑里记的那个哈希 ——
+  // 那是这条链上**唯一**还认识"原来这里是什么"的东西。
+  //
+  // 顺序也重要：先试精确匹配（原文可能还在，例如 `supersede`），
+  // 再试墓碑。反过来的话，一份既被取代又被撤回的文档会优先报撤回。
+  for (const passage of passages) {
+    if (!passage.text.includes(RETRACT_MARK)) continue
+    const match = MARKER_HASH_RE.exec(passage.text)
+    if (match === null) continue
+    if (match[1] !== anchor.hash) continue
+    return { state: 'superseded', passage, withdrawn: true }
   }
 
   // ② 章节还在、内容变了：漂移。
