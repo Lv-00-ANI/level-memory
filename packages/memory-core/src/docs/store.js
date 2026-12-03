@@ -1,4 +1,4 @@
-﻿/**
+/**
  * 文档层 —— 结构化正文，记忆是它的索引卡片。
  *
  * ## 为什么要有文档层
@@ -45,6 +45,7 @@ import { join } from 'node:path'
 import { ERR, MemoryError } from '../contract/errors.js'
 import { sanitizeForWrite } from '../contract/sanitize.js'
 import { hashPassage, resolveAnchor as resolveAnchorImpl, splitPassages } from './anchor.js'
+import { createDocRepo } from './git.js'
 import { acquireLock } from './lock.js'
 
 /** 允许的修改操作（封闭集合）。 */
@@ -124,12 +125,44 @@ export class DocStore {
    * @param {object} options
    * @param {string} options.root 文档根目录。
    * @param {() => string} [options.now]
+   * @param {(kind: string, error: Error) => void} [options.degrade]
+   *   降级上报回调。文档写入成功但 git 提交失败时调用 —— 见 `#commitDoc`。
+   * @param {string} [options.gitBin] git 可执行文件（测试降级路径用）。
+   * @param {boolean} [options.allowGitFallback] 是否允许试探 Windows 默认安装位置。
    */
   constructor(options) {
     /** @type {string} */
     this.root = options.root
     /** @type {() => string} */
     this.now = options.now ?? (() => new Date().toISOString())
+    /** @type {((kind: string, error: Error) => void) | undefined} */
+    this.degrade = options.degrade
+    /**
+     * 文档仓库句柄（`U-DOC-01`，「删除可恢复」的实现）。
+     *
+     * 句柄本身**惰性**探测 git（`docs/git.js` 里 `gitBin()` 第一次调用才动手），
+     * 所以在这里构造不会有任何 IO —— 构造时期文档目录可能还不存在。
+     */
+    this.repo = createDocRepo({
+      root: options.root,
+      now: this.now,
+      ...(options.gitBin === undefined ? {} : { gitBin: options.gitBin }),
+      ...(options.allowGitFallback === undefined ? {} : { allowGitFallback: options.allowGitFallback }),
+    })
+    /**
+     * 最近一次提交的结果。
+     *
+     * 为什么留成**可读状态**而不是只在失败时喊一声：降级必须可诊断
+     * （I6：不静默降级）。上层 `memory_stats` 直接读这个字段，
+     * 不需要我们额外维护一份计数。
+     * @type {{ committed: boolean, sha?: string, reason?: string, at: string } | undefined}
+     */
+    this.lastCommit = undefined
+    /**
+     * 最近一次 git 降级的痕迹（提交失败 / 初始化失败）。
+     * @type {{ kind: string, reason: string, at: string } | undefined}
+     */
+    this.lastGitDegrade = undefined
   }
 
   /** 确保目录存在。 */
@@ -205,6 +238,10 @@ export class DocStore {
    * 3. **不会有两个写者同时处在临界区内**：`acquireLock` 用独占创建
    *    （`open(..., 'wx')`）做互斥，把"重读 → 校验 → rename"整段包起来。
    *
+   * 4. **落盘之后尝试提交到文档仓库**（`U-DOC-01`）：这次提交让"删除可恢复"
+   *    成为可能。它**失败只降级**（`lastGitDegrade` 可读）—— 文件写成功就是
+   *    成功，历史是派生物。
+   *
    * ## 为什么第 3 条必要（而不是"乐观控制就够了"）
    *
    * 版本校验只能**缩小**覆盖窗口，关不掉它：
@@ -225,9 +262,11 @@ export class DocStore {
    * @param {string} docId
    * @param {Record<string, string | number>} meta
    * @param {string} body
-   * @param {{ expectedVersion?: number }} [options]
+   * @param {{ expectedVersion?: number, commitMessage?: string, commitPaths?: string[] }} [options]
    *   `expectedVersion`：期望的当前版本。`0` 表示"期望文件不存在"。
    *   不给则不做校验（仅供内部无条件写入使用）。
+   *   commitMessage：这次写入在文档仓库里的提交消息。缺省 doc: update。
+   *   commitPaths：除主文件外，本次还产出的路径（如版本快照）。
    */
   #write(docId, meta, body, options = {}) {
     this.#ensure()
@@ -259,7 +298,7 @@ export class DocStore {
    * @param {Record<string, string | number>} meta
    * @param {string} body
    * @param {string} path
-   * @param {{ expectedVersion?: number }} options
+   * @param {{ expectedVersion?: number, commitMessage?: string, commitPaths?: string[] }} options
    */
   #writeLocked(docId, meta, body, path, options) {
     const expected = options.expectedVersion
@@ -318,6 +357,127 @@ export class DocStore {
         // 清理失败不该掩盖真正的错误。
       }
       throw error
+    }
+
+    // ── 落盘成功之后立刻提交（`U-DOC-01`）──
+    //
+    // ## 为什么提交放在**锁内**（就是这里，`#writeLocked` 里）
+    //
+    // 两个选择都有代价，逐个算过：
+    //
+    // | 放在哪 | 好处 | 代价 |
+    // |---|---|---|
+    // | **锁内**（现在） | 每个 commit 的树内容与该次写入**严格对应**；两次提交不会交错 | 持锁时间多出一次 git spawn（Windows 上实测几十毫秒） |
+    // | 锁外 | 持锁时间保持纯文件写入那么短 | 两个进程可能同时 `git add`/`commit`，撞上 git 自己的 `index.lock` → 其中一个失败；失败方那条变更留在工作区未提交，若该文档此后再不被触碰，它就**永远不进历史** |
+    //
+    // 选锁内，理由是**后者的失败是静默丢历史**，而前者的代价只是吞吐：
+    // 锁的默认超时是 2 秒，一次提交几十毫秒，意味着单目录仍有几十次写/秒的
+    // 上限 —— 对"文档层"这个量级完全够用。而"历史里少了一次变更"是不可逆的，
+    // 且要到用户想恢复时才会发现。
+    //
+    // 另外：锁内提交顺带让 git 的 `index.lock` 与我们的 `.write.lock` 覆盖同一
+    // 临界区，两个锁不会互相竞争 —— 只有一把锁在管事。
+    this.#commitDoc(path, options, meta)
+  }
+
+  /**
+   * 提交一次文档变更。**失败只降级，绝不抛错。**
+   *
+   * 为什么不能抛：文件已经写成功了。设计与本项目的一条硬规则是同构的 ——
+   * **markdown 是真相，git 只是历史**。因为历史写不下去就让"保存一份文档"失败，
+   * 是把可重建的派生数据提到了真相之上。
+   *
+   * 缺失的历史由下一次提交补上：`git add` 暂存的是**文件的当前内容**，
+   * 所以即使这次提交失败，下次对该路径的提交会把这份内容一起带进历史。
+   *
+   * ## 为什么路径是显式给的，而不是 `git add --all`
+   *
+   * `--all` 会把**同一时刻别人刚写、还没轮到提交的文件**一并卷进这次提交。
+   * 那不会丢数据，但会让历史把别人的改动记在我们的提交消息下 ——
+   * 而"这次提交改了什么"是这条历史唯一的价值。所以只提交本次确实碰过的路径。
+   *
+   * 顺带一个必须显式列的点：`mutate` 会先写一份 `docId.v<旧版本>.md` 快照
+   * （保留旧版正文），它也是本次的产物。漏了它，快照会永久显示为未跟踪，
+   * 而且历史里少一份 —— 靠 `#write` 的 `commitPaths` 传进来。
+   *
+   * @param {string} path 本次写入的文件绝对路径。
+   * @param {{ commitMessage?: string, commitPaths?: string[] }} options
+   * @param {Record<string, string | number>} meta
+   * @private
+   */
+  #commitDoc(path, options, meta) {
+    const at = String(meta.updated_at ?? meta.created_at ?? this.now())
+    const message = options.commitMessage ?? 'doc: update'
+
+    // 只提交**此刻真实存在**的路径：快照可能因并发被别的写者先提交掉，
+    // 让 `git add` 去报一个不存在的路径会白白失败一次。
+    const paths = [path, ...(options.commitPaths ?? [])].filter((candidate) => existsSync(candidate))
+
+    const current = this.repo.status()
+
+    // git 跑不起来：不是错误。文档照写，历史缺席，状态可读。
+    if (current.state === 'unavailable') {
+      this.#recordGitDegrade('docs-git-unavailable', current.reason ?? 'git is unavailable')
+      return
+    }
+
+    // 目录存在但还不是仓库：**自动初始化**，用户不必手动。
+    // 设计上这是必要的 —— 否则每个用户都要在自己项目里先跑一遍
+    // `git init`，而"文档层需要 git"这件事本身不该由用户承担。
+    if (current.state === 'absent') {
+      const initialised = this.repo.init()
+      if (!initialised.ok) {
+        this.#recordGitDegrade('docs-git-init', initialised.reason ?? 'git init failed')
+        return
+      }
+    }
+
+    const result = this.repo.commit({ paths, message, at })
+    this.lastCommit = {
+      committed: result.committed,
+      ...(result.sha === undefined ? {} : { sha: result.sha }),
+      ...(result.reason === undefined ? {} : { reason: result.reason }),
+      at,
+    }
+
+    // "nothing to commit" 不是失败：同内容重复写入时 git 本来就没有变更。
+    if (!result.committed && result.reason !== 'nothing to commit') {
+      this.#recordGitDegrade('docs-git-commit', result.reason ?? 'commit failed')
+    }
+  }
+
+  /**
+   * 记一条 git 降级。
+   *
+   * 三处都写：内存状态（`lastGitDegrade`，给 `memory_stats` 读）、
+   * 注入回调（给插件侧汇总）、不抛错（因为调用它的路径已经成功写盘了）。
+   *
+   * @param {string} kind
+   * @param {string} reason
+   * @private
+   */
+  #recordGitDegrade(kind, reason) {
+    const at = this.now()
+    this.lastGitDegrade = { kind, reason, at }
+    try {
+      this.degrade?.(kind, new Error(reason))
+    } catch {
+      // 上报本身失败不该改变"文档写成功了"这个事实。这里刻意吞掉，
+      // 且**不**再记一条降级 —— 否则上报失败会递归地需要上报。
+      // 诊断价值已由 `lastGitDegrade` 保全。
+    }
+  }
+
+  /**
+   * git 层状态（给 `memory_stats` 与测试读）。
+   *
+   * @returns {{ repo: { state: string, reason?: string, bin?: string }, lastCommit: { committed: boolean, sha?: string, reason?: string, at: string } | undefined, lastDegrade: { kind: string, reason: string, at: string } | undefined }}
+   */
+  gitStatus() {
+    return {
+      repo: this.repo.status(),
+      lastCommit: this.lastCommit,
+      lastDegrade: this.lastGitDegrade,
     }
   }
 
@@ -382,7 +542,7 @@ export class DocStore {
       docId,
       { doc_id: docId, title, version: 1, created_at: now, updated_at: now },
       body,
-      { expectedVersion: 0 },
+      { expectedVersion: 0, commitMessage: `doc: create ${title}` },
     )
     return { doc_id: docId, title, version: 1 }
   }
@@ -484,7 +644,12 @@ export class DocStore {
       doc.doc_id,
       { doc_id: doc.doc_id, title: doc.title, version: nextVersion, created_at: doc.created_at, updated_at: now },
       body,
-      { expectedVersion },
+      {
+        expectedVersion,
+        commitMessage: `doc: ${operation} ${doc.title}`,
+        // 快照是本次产物：不带上它就永久未跟踪，且历史里缺一版。
+        commitPaths: [this.#pathOf(doc.doc_id, doc.version)],
+      },
     )
     return { doc_id: doc.doc_id, version: nextVersion, operation }
   }
