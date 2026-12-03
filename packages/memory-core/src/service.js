@@ -198,6 +198,19 @@ export class MemoryService {
          * 同样的推理也适用于紧随其后的 `scopeAlias`。
          */
         degrade: (kind, error) => this.#degrade(kind, error),
+        /**
+         * 项目根：给 `move` 解析"项目根相对"的引用用（设计 §5.1）。
+         *
+         * ## 为什么要把 workspace 传下去
+         *
+         * 文档根是 `<项目根>/.level-memory`（或被显式指定、或回退到 `<home>/docs`）。
+         * 引用写的是**从项目根算起**的路径，所以 `move` 要判断"这条 target 是不是
+         * 指向我要移动的那份文档"，必须知道项目根 —— 它**无法**从文档根推出。
+         *
+         * 没有工作区（回退到 `<home>/docs`）时**不传**：那时没有"项目根"可言，
+         * `move` 会明确拒绝而不是猜一个。
+         */
+        ...(this.docsRoot.workspace.length > 0 ? { projectRoot: this.docsRoot.workspace } : {}),
       })
     /** @type {(level: string, message: string, detail?: unknown) => void} */
     this.log = options.log ?? (() => {})
@@ -1104,6 +1117,10 @@ export class MemoryService {
     // 显式根永不因为工作区变化而改 —— 那是人的明确选择。
     this.docsRoot = resolved
     this.docs.root = resolved.root
+    // 项目根同步给 `move`（它要解析项目根相对的引用）。
+    // 定型之后再换工作区不会走到这里（`docsRootFrozen` 已置位），
+    // 所以这里赋值不会让一个已经移动过的文档根产生第二次搬家。
+    this.docs.projectRoot = resolved.workspace.length > 0 ? resolved.workspace : undefined
     this.docsRootFrozen = true
   }
 
@@ -1207,6 +1224,35 @@ export class MemoryService {
     })
     // 文档变了，指向它的锚点状态可能变化。这里**不**去批量重算
     // （那是 O(记忆数) 的活），而是在读取时按需解析——见 `resolveSource`。
+    return result
+  }
+
+  /**
+   * 移动一份文档的逻辑地址，并原子地改完所有入边（`U-DOC-03`）。
+   *
+   * ## 只做"文档层"的部分
+   *
+   * store 会返回 `pendingMemoryUpdates`（受影响的地址）。**记忆侧的
+   * `source_anchor` 不在这里改** —— 那需要重算并写回记忆记录，属于
+   * `U-DOC-04` 的级联清单。把它挪到这里做，会让一次文档移动顺带改记忆库，
+   * 失败面立刻扩大一个数量级。
+   *
+   * @param {{ doc_id: string, to: string, actor?: string }} input
+   * @returns {{ doc_id: string, from: string, to: string, rewroteInbound: number, commit?: string, pendingMemoryUpdates: { doc_id: string, from: string, to: string }[], degraded?: string }}
+   */
+  moveDoc(input) {
+    this.open()
+    this.#ensureDocsWorkspace()
+    const result = this.docs.move(input)
+    this.#audit({
+      type: 'doc.move',
+      doc_id: result.doc_id,
+      from: result.from,
+      to: result.to,
+      rewroteInbound: result.rewroteInbound,
+      actor: input.actor ?? 'unknown',
+      turn: 0,
+    })
     return result
   }
 

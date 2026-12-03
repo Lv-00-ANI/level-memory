@@ -7,7 +7,7 @@
 >   [API参考](API参考.md)
 > - MCP 的工具表见 [packages/memory-mcp/README.md](../packages/memory-mcp/README.md)
 >
-> 导出总数 **178**（由 `scripts/check-exports.mjs` 机械核对，改一个数字就红）。
+> 导出总数 **180**（由 `scripts/check-exports.mjs` 机械核对，改一个数字就红）。`n> 178 → 180 是 `U-DOC-03` 加的两个：`retractSection`（撤回）与 `normalizeRef`（引用路径规范化）。
 
 ---
 

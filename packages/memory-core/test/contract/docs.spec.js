@@ -52,8 +52,11 @@ function makeDoc(body = '## 包管理\n\n构建一律使用 pnpm。') {
 // ══════════════════════════════════════════════════════════════════
 
 describe('操作集合是封闭的', () => {
-  test('只有三种操作', () => {
-    assert.deepEqual([...DOC_OPERATIONS], ['append', 'annotate', 'supersede'])
+  test('只有四种操作（`retract` 于 U-DOC-03 加入）', () => {
+    // `retract` 与 `delete` 的区别是这个集合的核心：
+    // `retract` 从**当前正文**移除并留墓碑（可 checkout 恢复），
+    // `delete` 会真的让内容消失 —— 后者永远不在这里。
+    assert.deepEqual([...DOC_OPERATIONS], ['append', 'annotate', 'supersede', 'retract'])
   })
 
   test('**没有 delete**', () => {

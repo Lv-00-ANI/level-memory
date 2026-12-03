@@ -213,8 +213,10 @@ export {
   appendToSection,
   docIdFromTitle,
   findPassageIn,
+  normalizeRef,
   parseDocText,
   renderDocText,
+  retractSection,
   supersedeSection,
 } from './docs/store.js'
 
