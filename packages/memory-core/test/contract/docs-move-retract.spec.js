@@ -200,7 +200,10 @@ describe('move：原子移动 + 改写入边', () => {
    */
   function makeReferrer(store, root, title, target, ownPath) {
     const doc = makeDoc(store, title, '正文。', ownPath === undefined ? {} : { path: ownPath })
-    const path = join(root, `${doc.doc_id}.md`)
+    // 语义目录布局（U-DOC-06）之后，位置由 `path` 决定 —— 不能自己拼
+    // `<root>/<docId>.md`：带 path 创建的文档已经落到子目录里了。
+    const path = store.pathOf(doc.doc_id)
+    assert.ok(path !== undefined, 'the document must be locatable through the layout')
     const shaped = parseShapedDoc(readFileSync(path, 'utf8'))
     writeFileSync(
       path,
@@ -251,7 +254,7 @@ describe('move：原子移动 + 改写入边', () => {
     const result = store.move({ doc_id: target.doc_id, to: '.level-memory/c.md' })
     assert.equal(result.rewroteInbound, 1, 'normalized comparison must catch ./ and backslashes')
 
-    const shaped = parseShapedDoc(readFileSync(join(root, `${referrer.doc_id}.md`), 'utf8'))
+    const shaped = parseShapedDoc(readFileSync(store.pathOf(referrer.doc_id), 'utf8'))
     assert.equal(shaped.relations[0].target, '.level-memory/c.md')
   })
 
@@ -292,8 +295,8 @@ describe('move：原子移动 + 改写入边', () => {
     const target = makeDoc(store, '回滚目标', '正文。', { path: '.level-memory/a.md' })
     const referrer = makeReferrer(store, root, '回滚引用者', '.level-memory/a.md', '.level-memory/b.md')
 
-    const targetPath = join(root, `${target.doc_id}.md`)
-    const referrerPath = join(root, `${referrer.doc_id}.md`)
+    const targetPath = store.pathOf(target.doc_id)
+    const referrerPath = store.pathOf(referrer.doc_id)
     const targetBefore = readFileSync(targetPath, 'utf8')
     const referrerBefore = readFileSync(referrerPath, 'utf8')
     const headBefore = store.repo.head()

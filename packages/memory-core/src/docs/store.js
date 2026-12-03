@@ -39,13 +39,14 @@
  */
 
 import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, writeFileSync } from 'node:fs'
+import { dirname, join, relative, sep } from 'node:path'
 
 import { ERR, MemoryError } from '../contract/errors.js'
 import { sanitizeForWrite } from '../contract/sanitize.js'
 import { hashPassage, resolveAnchor as resolveAnchorImpl, splitPassages } from './anchor.js'
 import { createDocRepo } from './git.js'
+import { createLayout, logicalOf, physicalRelOf } from './layout.js'
 import { acquireLock } from './lock.js'
 import { SHAPE_SECTIONS, parseShapedDoc, renderShapedDoc } from './shape.js'
 
@@ -235,6 +236,16 @@ export class DocStore {
      * @type {{ kind: string, reason: string, at: string } | undefined}
      */
     this.lastGitDegrade = undefined
+    /**
+     * 语义目录布局（`U-DOC-06`）：`doc_id ↔ 磁盘位置` 的映射。
+     *
+     * 为什么需要一层映射：文件名由 `path` 决定，而 `path` 在文件**内容**里 ——
+     * 先有鸡还是先有蛋。细节与三个候选方案的取舍见 `docs/layout.js` 模块注释。
+     *
+     * 关键性质：**清单是缓存，能从目录树重建**。所以删掉 `.layout.json`
+     * 不会让文档消失（这一点由 `test/contract/docs-layout.spec.js` 钉住）。
+     */
+    this.layout = createLayout({ root: options.root })
   }
 
   /** 确保目录存在。 */
@@ -243,16 +254,59 @@ export class DocStore {
   }
 
   /**
-   * 一份文档的路径。
+   * 一份文档的磁盘路径。
+   *
+   * ## 三道查找顺序
+   *
+   * 1. 调用方给了**逻辑路径**（`create` / `move` 知道"要写到哪"）⇒ 直接算出来；
+   * 2. 布局清单 / 根下的平铺旧位置；
+   * 3. 都没有 ⇒ 扫目录重建清单再试一次（`layout.pathOfDoc` 内部完成）。
+   *
+   * ## 为什么返回值可能是 `undefined`
+   *
+   * 平铺时代这个函数**总是**给得出一条路径（`<root>/<docId>.md`），
+   * 因为位置只由 id 决定。语义布局之后位置由 `path` 决定，所以"不知道在哪"
+   * 是一个**真实存在的状态** —— 调用方必须区分"不存在"与"不知道在哪"。
+   * 两者对读操作都意味着 `undefined`，但 `#writeLocked` 对前者的处置不同。
    *
    * @param {string} docId
-   * @param {number} [version]
+   * @param {number} [version] 取版本快照时传。
+   * @param {string} [logicalPath] 已知的逻辑路径（写新位置时用）。
+   * @returns {string | undefined}
+   */
+  #pathOf(docId, version, logicalPath) {
+    const current = this.layout.pathOfDoc(docId, logicalPath)
+    if (current === undefined) return undefined
+    if (version === undefined) return current
+    // 快照与当前版本**同目录**：`<dir>/<basename>.v<N>.md`。
+    // 撒到根目录会让"语义目录视图"重新退化成一堆文件。
+    const base = current.slice(0, -3) // 去掉 `.md`
+    return `${base}.v${version}.md`
+  }
+
+  /**
+   * 把绝对路径转成"相对 root 的物理路径"（清单里存的形式）。
+   *
+   * @param {string} abs
    * @returns {string}
    */
-  #pathOf(docId, version) {
-    return version === undefined
-      ? join(this.root, `${docId}.md`)
-      : join(this.root, `${docId}.v${version}.md`)
+  #relOf(abs) {
+    return relative(this.root, abs).split(sep).join('/')
+  }
+
+  /**
+   * 一份文档当前版本的**磁盘路径**（公开只读入口）。
+   *
+   * 语义目录布局之后，"文档对应哪个文件"不再是 `join(root, docId + '.md')`
+   * —— 位置由 `path` 决定。调用方（工具层、测试、迁移脚本）想知道文件在哪，
+   * 都应该走这里，而不是自己拼路径。自己拼的后果是：文档带路径创建之后，
+   * 那些拼出来的路径**全部指空**。
+   *
+   * @param {string} docId
+   * @returns {string | undefined}
+   */
+  pathOf(docId) {
+    return this.#pathOf(docId)
   }
 
   /**
@@ -263,7 +317,7 @@ export class DocStore {
    */
   read(docId) {
     const path = this.#pathOf(docId)
-    if (!existsSync(path)) return undefined
+    if (path === undefined || !existsSync(path)) return undefined
     const raw = readFileSync(path, 'utf8')
 
     // ── 新形态（三部分）──
@@ -368,40 +422,49 @@ export class DocStore {
   /**
    * 列出全部文档（不含正文）。
    *
-   * @returns {{ doc_id: string, title: string, version: number, updated_at: string }[]}
+   * ## 为什么不再 `readdirSync(root)`
+   *
+   * 语义目录布局（`U-DOC-06`）之后，文档散落在任意深度的子目录里
+   * （`build/构建约定.md`）。扫根目录一层会**漏掉所有带路径的文档** ——
+   * 而那恰好是新文档的默认形态。
+   *
+   * 所以改成走布局清单（`layout.docs()`）：它知道每份文档在哪，
+   * 并且**空了会自动扫目录重建**，于是全新目录、被删清单、损坏清单
+   * 三种情形下 `list()` 都能工作。
+   *
+   * 仍然跳过的两类：`README.md`（给人看的）与点开头的 `.agent.md`
+   * （自带语义与注入路径）。这两条现在是布局扫描的职责（见 `layout.js`），
+   * 这里再判一次是**第二道保险** —— 清单被手改时还有兜底。
+   *
+   * @returns {{ doc_id: string, title: string, version: number, updated_at: string, path: string }[]}
    */
   list() {
     this.#ensure()
-    /** @type {{ doc_id: string, title: string, version: number, updated_at: string }[]} */
+    /** @type {{ doc_id: string, title: string, version: number, updated_at: string, path: string }[]} */
     const docs = []
-    for (const name of readdirSync(this.root)) {
-      // 只看当前版本文件：`<id>.md`，跳过 `<id>.v<N>.md`。
-      if (!name.endsWith('.md') || /\.v\d+\.md$/.test(name)) continue
-      /**
-       * 跳过**不是文档**的 `.md` 文件。
-       *
-       * 文档目录里还住着两样东西，它们不是文档集合的成员：
-       *
-       * | 文件 | 为什么不是文档 |
-       * |---|---|
-       * | `README.md` | 工作区说明，给**人**看的（`docs/workspace.js` 写的） |
-       * | `.agent.md` | 工作区指令，自带一整套语义与注入路径 |
-       *
-       * 早先这里只按 `.md` 后缀过滤，于是 `memory_docs list` 会多出一条
-       * **标题为空**的幽灵文档 —— 它没有 `doc_id`，点进去也读不出正文，
-       * 但会占一个条目、让"文档总数"这类读数偏大。
-       *
-       * 点开头一律跳过：这与 `.agent.md` 用隐藏名规避"被当成普通文档递归处理"
-       * 是同一个道理（见 `docs/agent.js`），在这里是它的第二道保险。
-       */
-      if (name.startsWith('.') || name === 'README.md') continue
-      const docId = name.slice(0, -3)
+    for (const [docId, rel] of this.layout.docs()) {
+      if (rel.startsWith('.') || rel === 'README.md' || rel.endsWith('/README.md')) continue
       const doc = this.read(docId)
       if (doc === undefined) continue
       // 没有 frontmatter 的 `.md` 被 `parseDocText` 读成 `title: ''`。
       // 我们的文档一定有标题（`create` 强制要求），所以空的就不是我们的。
       if (doc.title.length === 0) continue
-      docs.push({ doc_id: doc.doc_id, title: doc.title, version: doc.version, updated_at: doc.updated_at })
+      /**
+       * 逻辑路径：优先取 frontmatter 里的 `path`（那是权威）。
+       *
+       * 没有 `path` 时用物理位置**反推**成项目根相对的形式（`logicalOf`），
+       * 而不是直接给物理路径 —— 因为 `path` 的坐标系是**项目根**，
+       * 而 `rel` 是**文档根**相对。两者差一层 `.level-memory/`，
+       * 混着用会让"按 path 找文档"的人找不到。
+       */
+      const logical = String(doc.shaped?.meta?.path ?? '').trim()
+      docs.push({
+        doc_id: doc.doc_id,
+        title: doc.title,
+        version: doc.version,
+        updated_at: doc.updated_at,
+        path: logical.length > 0 ? logical : logicalOf(rel),
+      })
     }
     return docs.sort((a, b) => (a.doc_id < b.doc_id ? -1 : 1))
   }
@@ -451,7 +514,16 @@ export class DocStore {
    */
   #write(docId, meta, body, options = {}) {
     this.#ensure()
-    const path = this.#pathOf(docId)
+    /**
+     * 写到哪：
+     *
+     * - meta 里有 `path`（`create` 给了逻辑路径、`move` 正在改地址）⇒ 按它算；
+     * - 否则按清单/平铺旧位置找；
+     * - 都没有 ⇒ 落到根下的平铺旧位置（**向后兼容**：没有逻辑路径的文档
+     *   一直是这么存的，不能因为引入布局就把它们的写路径改掉）。
+     */
+    const logical = typeof meta.path === 'string' ? String(meta.path) : undefined
+    const path = this.#pathOf(docId, undefined, logical) ?? join(this.root, `${docId}.md`)
 
     // 互斥（U-CAP-03 / U-ERR-06）：把整个"重读 → 校验 → rename"包起来。
     // 必须在 try/finally 里 —— 任何一步抛错（版本冲突、磁盘满）都不能把锁留下，
@@ -502,10 +574,11 @@ export class DocStore {
    */
   #render(meta, body, options = {}) {
     const docId = String(meta.doc_id ?? '')
-    const path = this.#pathOf(docId)
+    const logical = typeof meta.path === 'string' ? String(meta.path) : undefined
+    const path = this.#pathOf(docId, undefined, logical)
     /** @type {ReturnType<typeof parseShapedDoc>} */
     let previous
-    if (docId.length > 0 && existsSync(path)) {
+    if (docId.length > 0 && path !== undefined && existsSync(path)) {
       previous = parseShapedDoc(readFileSync(path, 'utf8'))
     }
 
@@ -603,6 +676,10 @@ export class DocStore {
     // pid + 单调计数器足够区分同进程的多实例与不同进程；不需要随机数。
     this.tempCounter = (this.tempCounter ?? 0) + 1
     const temp = `${path}.${process.pid}.${this.tempCounter}.tmp`
+    // 目标目录按需创建：语义目录布局下第一次写 `build/x.md` 时
+    // `<root>/build/` 还不存在。不建就会 ENOENT —— 而那个错误信息长得
+    // 像"路径写错了"，其实只是差一层目录。
+    mkdirSync(dirname(path), { recursive: true })
     writeFileSync(temp, this.#render(meta, body, options), 'utf8')
     try {
       renameSync(temp, path)
@@ -617,6 +694,13 @@ export class DocStore {
       }
       throw error
     }
+
+    // 登记位置（`U-DOC-06`）：清单是"这份文档在哪个文件"的索引。
+    //
+    // 必须在 rename **之后**登记 —— 否则清单会短暂指向一个不存在的文件；
+    // 而 `read` 对"清单说在这、实际不在"的处理是丢掉这条再重建，
+    // 于是那个短暂的错误状态会让下一次读多扫一遍全树。
+    this.layout.record(docId, this.#relOf(path))
 
     // ── 落盘成功之后立刻提交（`U-DOC-01`）──
     //
@@ -689,9 +773,35 @@ export class DocStore {
         this.#recordGitDegrade('docs-git-init', initialised.reason ?? 'git init failed')
         return
       }
+      /**
+       * `init()` 刚写完 `.gitignore`（只在文件不存在时写，不覆盖用户的修改），
+       * 而布局清单 `.layout.json` 是**派生缓存**，不该进历史。
+       *
+       * 时机在这里是刻意的：`init()` 之前在 `#writeLocked` 里已经写过一次清单，
+       * 那时 `.gitignore` 还不存在，`ensureIgnored` 会什么都不做（它不自己创建，
+       * 免得漏掉 `git.js` 那几条 `*.tmp` / `.write.lock`）。所以要在 init 之后补一次。
+       */
+      this.layout.ensureIgnored()
+    } else {
+      // 已经是仓库：清单可能是在 init 之前写的，这里再确保一次（幂等）。
+      this.layout.ensureIgnored()
     }
 
-    const result = this.repo.commit({ paths, message, at })
+    /**
+     * `.gitignore` 要跟着一起提交。
+     *
+     * 原因：`layout.ensureIgnored()` 会往 `.gitignore` 追加 `.layout.json`，
+     * 而这一步常常发生在**提交之后**（init 刚写完文件时）—— 于是工作区留下
+     * 一个 `M .gitignore`，`git status --porcelain` 就不干净了，
+     * 而"每 N 次写入恰好 N 次提交 + 工作区干净"是 `docs-git.spec.js` 钉住的
+     * 不变量。把它纳入本次提交，那条不变量继续成立。
+     *
+     * 代价：每次提交都带上 `.gitignore`，但内容没变时 git 不会记为变更。
+     */
+    const ignorePath = join(this.root, '.gitignore')
+    const commitPaths = existsSync(ignorePath) ? [...paths, ignorePath] : paths
+
+    const result = this.repo.commit({ paths: commitPaths, message, at })
     this.lastCommit = {
       committed: result.committed,
       ...(result.sha === undefined ? {} : { sha: result.sha }),
@@ -797,8 +907,36 @@ export class DocStore {
     // 校验放在这里而不是 `#write` 里，是为了让"参数不合法"这一类错误
     // 与"文档已存在"这类错误处在同一个阶段 —— 都不留下半成品。
     const logicalPath = validateLogicalPath(input.path)
-    if (existsSync(this.#pathOf(docId))) {
+    /** 目标磁盘位置（给了 `path` 就是它，否则按已有位置 / 平铺旧位置找）。 */
+    const targetPath = this.#pathOf(docId, undefined, logicalPath)
+    if (targetPath !== undefined && existsSync(targetPath)) {
       throw new MemoryError(ERR.LABEL_CONFLICT, `a document titled ${JSON.stringify(title)} already exists`, { doc_id: docId })
+    }
+    /**
+     * 逻辑路径的**占用冲突**（`U-DOC-06`）。
+     *
+     * 两份文档不能指向同一个文件。这里查**清单**里的占用者：
+     * 清单登记了但文件已被手工删掉的情形，也要拒绝 —— 否则两份文档会
+     * 争同一个未来位置，谁后写谁赢，而"谁赢了"取决于时序。
+     *
+     * 磁盘上已有文件的情形由上面那条 `existsSync(targetPath)` 覆盖
+     * （给了 `path` 时 `targetPath` 就是这条逻辑路径的磁盘位置）。
+     * **不要**在这里再判一次 —— 那会是一段永远走不到的死代码，
+     * 而"删掉它也不会让任何测试变红"正是死代码的判据（本目录的变异验证
+     * 就是这么发现它的）。
+     */
+    if (logicalPath !== undefined) {
+      const rel = physicalRelOf(logicalPath)
+      if (rel !== undefined) {
+        const holder = this.layout.findByRel(rel)
+        if (holder !== undefined && holder !== docId) {
+          throw new MemoryError(
+            ERR.LABEL_CONFLICT,
+            `logical path ${JSON.stringify(logicalPath)} is already used by document ${holder}`,
+            { path: logicalPath, holder },
+          )
+        }
+      }
     }
     const now = this.now()
     // 初始正文同样过脱敏——创建时带一个 key，与 append 时带，泄露后果一样。
@@ -1070,11 +1208,61 @@ export class DocStore {
     /** @type {Map<string, string>} 回滚用的原文（路径 → 内容） */
     const originals = new Map()
 
+    /**
+     * 物理搬家（`U-DOC-06`）。
+     *
+     * ## 目标位置怎么算
+     *
+     * 新位置 = `physicalRelOf(to)` 相对文档根。**冲突先查后写**：目标已被
+     * 另一份文档占着（清单/磁盘任一处）就拒绝 —— 覆盖别人的文件不可逆，
+     * 而报错可恢复。
+     *
+     * ## 回滚要恢复**三样**东西
+     *
+     * 1. 被移动文档的原文（可能已写到新位置）→ 写回旧位置并删掉新位置；
+     * 2. 每个入边被改写文档的原文；
+     * 3. 清单（`doc_id → 位置`）。
+     *
+     * 少恢复第 3 样，回滚后清单会指向新位置而文件在旧位置 —— 于是
+     * `read` 会走"清单说在这、实际不在"的分支丢掉条目再重建，
+     * 看着能自愈，但那一次重建会掩盖"刚才失败过一次"这件事。
+     */
+    const oldPath = this.#pathOf(docId)
+    if (oldPath === undefined || !existsSync(oldPath)) {
+      throw new MemoryError(ERR.NOT_FOUND, `the file for document ${docId} cannot be located`, { doc_id: docId })
+    }
+    const newRel = physicalRelOf(to)
+    if (newRel === undefined) {
+      throw new MemoryError(ERR.INVALID_REQUEST, `invalid destination path: ${JSON.stringify(to)}`, {
+        doc_id: docId,
+        to,
+      })
+    }
+    const newPath = join(this.root, newRel.split('/').join(sep))
+    if (newPath !== oldPath) {
+      const holder = this.layout.findByRel(newRel)
+      if (holder !== undefined && holder !== docId) {
+        throw new MemoryError(
+          ERR.LABEL_CONFLICT,
+          `destination ${JSON.stringify(to)} is already used by document ${holder}`,
+          { doc_id: docId, to, holder },
+        )
+      }
+      if (existsSync(newPath)) {
+        throw new MemoryError(
+          ERR.LABEL_CONFLICT,
+          `a file already exists at ${JSON.stringify(to)}; refusing to overwrite it`,
+          { doc_id: docId, to },
+        )
+      }
+    }
+    const previousRel = this.#relOf(oldPath)
+
     try {
-      const movedPath = this.#pathOf(docId)
-      originals.set(movedPath, readFileSync(movedPath, 'utf8'))
+      originals.set(oldPath, readFileSync(oldPath, 'utf8'))
+      mkdirSync(dirname(newPath), { recursive: true })
       writeFileSync(
-        movedPath,
+        newPath,
         this.#render(
           { .../** @type {Record<string, any>} */ (doc.shaped?.meta ?? {}), path: to, updated_at: this.now() },
           doc.body,
@@ -1082,9 +1270,14 @@ export class DocStore {
         ),
         'utf8',
       )
+      if (newPath !== oldPath) {
+        rmSync(oldPath, { force: true })
+        this.layout.record(docId, newRel)
+      }
 
       for (const item of affected) {
         const path = this.#pathOf(item.docId)
+        if (path === undefined) continue
         originals.set(path, readFileSync(path, 'utf8'))
         writeFileSync(
           path,
@@ -1097,9 +1290,13 @@ export class DocStore {
         )
       }
 
-      // 一次提交：被移动的 + 每个被改写的，都算本次产物。
+      // 一次提交：新位置 + **旧位置**（让 git 记成 rename）+ 每个被改写的入边。
+      //
+      // 旧位置的文件已经从磁盘删掉了，`git add -- <已删除的受跟踪文件>`
+      // 仍然退出 0 并把删除暂存 —— 实测确认过。所以不需要 `git add --all`
+      // （那会把别人在途的改动卷进这次提交，让提交消息失真）。
       const committed = this.repo.commit({
-        paths: [...originals.keys()],
+        paths: [oldPath, newPath, ...originals.keys()],
         message: `doc: move ${from} -> ${to}`,
         at: this.now(),
       })
@@ -1108,11 +1305,21 @@ export class DocStore {
         this.#recordGitDegrade('docs-git-commit', String(committed.reason ?? 'commit failed'))
       }
 
+      // 旧目录空了就顺手清掉，免得留下空壳目录让人以为还有东西。
+      // 失败无所谓（可能非空、可能是根的上一层）。
+      try {
+        if (newPath !== oldPath) rmdirIfEmpty(dirname(oldPath), this.root)
+      } catch {
+        // 清理空目录是整洁性优化，不影响正确性。
+      }
+
       return {
         doc_id: docId,
         from,
         to,
         rewroteInbound: affected.length,
+        fromPath: previousRel,
+        toPath: newRel,
         ...(committed.sha === undefined ? {} : { commit: committed.sha }),
         pendingMemoryUpdates: [{ doc_id: docId, from, to }],
         ...(committed.committed === true ? {} : { degraded: String(committed.reason ?? 'commit failed') }),
@@ -1126,6 +1333,15 @@ export class DocStore {
         } catch {
           // 恢复也失败时，只能把原始错误抛出去 —— 掩盖它更糟。
         }
+      }
+      // 新位置若已写出，删掉；清单恢复成旧位置。
+      if (newPath !== oldPath) {
+        try {
+          rmSync(newPath, { force: true })
+        } catch {
+          // 同上。
+        }
+        this.layout.record(docId, previousRel)
       }
       throw error
     } finally {
@@ -1478,6 +1694,38 @@ const STRUCTURAL_SECTIONS = Object.freeze([
  * @param {Record<string, unknown>} payload
  * @returns {string}
  */
+/**
+ * 自底向上删掉空目录，最多删到 `stopAt`（不含）。
+ *
+ * ## 为什么需要它
+ *
+ * `move` 把 `build/x.md` 搬走之后，`<root>/build/` 会留下一个空目录。
+ * 空目录无害，但它会让人以为"这里还有东西"，也让目录视图变脏 ——
+ * 而"目录视图干净"正是语义布局存在的理由。
+ *
+ * ## 为什么要 `stopAt`
+ *
+ * 没有它就会一路删到根甚至上一级。`stopAt` 是文档根本身 —— 根不能删。
+ *
+ * @param {string} dir
+ * @param {string} stopAt
+ */
+function rmdirIfEmpty(dir, stopAt) {
+  let current = dir
+  while (current !== stopAt && current.startsWith(stopAt)) {
+    try {
+      if (readdirSync(current).length > 0) return
+      rmdirSync(current)
+    } catch {
+      // 目录非空 / 权限 / 已被别人删掉：都不是错误，停手即可。
+      return
+    }
+    const parent = dirname(current)
+    if (parent === current) return
+    current = parent
+  }
+}
+
 function historyNoteOf(operation, payload) {
   const pick = operation === 'append' ? payload.text : operation === 'annotate' ? payload.note : payload.replacement
   const text = typeof pick === 'string' ? pick.replace(/\s+/g, ' ').trim() : ''
