@@ -66,7 +66,7 @@ const LAYOUT_VERSION = 1
  * 但磁盘上的文件在 `<root>/build/工具链.md` —— `root` **就是** `.level-memory`。
  * 所以要把这一层前缀剥掉，否则会得到 `<root>/.level-memory/build/...`（多一层）。
  */
-const DOCS_DIR_SEGMENT = '.level-memory'
+export const DOCS_DIR_SEGMENT = '.level-memory'
 
 /** 扫描时的最大深度。够用且防止符号链接成环时无限递归。 */
 const MAX_SCAN_DEPTH = 16
@@ -239,9 +239,23 @@ export function createLayout(options) {
    * 跳过：点开头的名字（`.git`、`.agent.md`、`.layout.json`、`.write.lock`）、
    * `README.md`、`node_modules`、以及版本快照（`*.v<N>.md`）。
    *
+   * ## `persist`：**读时只在内存重建，不写盘**
+   *
+   * 读操作（`read` / `list` / `pathOf`）不该有副作用 —— 一次查询就改写磁盘、
+   * 还可能在文档仓库里产生未跟踪文件，是很糟的行为。所以读路径一律
+   * `persist: false`：只在内存里把 `doc_id → 位置` 恢复出来。
+   *
+   * 持久化发生在**下一次写入**：`#writeLocked` 落盘后会 `record()`，
+   * 那时清单才被写回磁盘。
+   *
+   * 早先这里无条件 `save()`，于是注释与回报里的"清单被写回"会被理解成
+   * "读一次就落盘"。实际取决于是否走到扫描（同一实例内清单已缓存时不扫也不写）。
+   * 现在用显式开关把语义钉死，避免"看注释以为是 A、实际是 B"。
+   *
+   * @param {{ persist?: boolean }} [options]
    * @returns {{ entries: number, scanned: number }}
    */
-  function rebuild() {
+  function rebuild(options = {}) {
     const found = new Map()
     let scanned = 0
 
@@ -290,10 +304,12 @@ export function createLayout(options) {
     walk(root, '', 0)
     entries = found
     rebuildAttempted = true
-    try {
-      save()
-    } catch {
-      // 写不进去（只读目录）也不能让读操作失败：内存里的清单已经可用了。
+    if (options.persist === true) {
+      try {
+        save()
+      } catch {
+        // 写不进去（只读目录）也不能让调用方失败：内存里的清单已经可用了。
+      }
     }
     lastState = 'rebuilt'
     return { entries: found.size, scanned }
@@ -302,7 +318,14 @@ export function createLayout(options) {
   /**
    * 一份文档的绝对路径。
    *
-   * 查找顺序：清单 → 根下的平铺旧位置（向后兼容）→ 扫目录重建后再试一次。
+   * 查找顺序：清单 → 根下的平铺旧位置（向后兼容）→ **在内存里**扫目录重建后再试一次。
+   *
+   * ## 重建不写盘
+   *
+   * 这里走 `rebuild()` 时**不带 `persist`**：读操作只把映射恢复进内存。
+   * 磁盘上的清单会在**下一次写入**时由 `record()` 写回。
+   * 所以"删掉清单后 `read` 一次，清单文件就回来了"是**错的**说法 ——
+   * 读之后文件仍不存在，写入之后才存在（有测试钉住）。
    *
    * @param {string} docId
    * @param {string} [logicalPath] 已知的逻辑路径（`create` / `move` 用，
@@ -333,6 +356,7 @@ export function createLayout(options) {
     if (existsSync(flat)) return flat
 
     if (!rebuildAttempted) {
+      // 只重建内存（不传 persist）：读不该有副作用。
       rebuild()
       const after = load().get(id)
       if (after !== undefined) {

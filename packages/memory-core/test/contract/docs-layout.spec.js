@@ -127,7 +127,7 @@ describe('布局生效', () => {
 })
 
 describe('清单是缓存：能从目录树自愈', () => {
-  test('删掉清单 → `list`/`read` 仍然正确，且清单被写回', () => {
+  test('删掉清单 → `list`/`read`/`pathOf` 仍然正确，**但读不写盘**', () => {
     const { store, root } = makeStore()
     const doc = store.create({ title: '构建约定', body: '正文。', path: 'build/构建约定.md' })
     assert.equal(existsSync(join(root, LAYOUT_FILE_NAME)), true)
@@ -139,7 +139,18 @@ describe('清单是缓存：能从目录树自愈', () => {
     assert.ok(fresh.read(doc.doc_id) !== undefined, 'read must survive a missing manifest')
     const listed = fresh.list().find((entry) => entry.doc_id === doc.doc_id)
     assert.ok(listed !== undefined, 'list must survive a missing manifest')
-    assert.equal(existsSync(join(root, LAYOUT_FILE_NAME)), true, 'the manifest must be rebuilt on disk')
+    assert.ok(fresh.pathOf(doc.doc_id) !== undefined, 'pathOf must survive a missing manifest')
+
+    // **读不该有副作用**：三次读之后清单仍然不存在。
+    // 早先 `rebuild()` 无条件 `save()`，于是"删清单后读一次它就回来了" ——
+    // 那是读操作偷偷改磁盘，而且会在文档仓库里留下一个未跟踪文件。
+    assert.equal(existsSync(join(root, LAYOUT_FILE_NAME)), false, 'reads must not write the manifest')
+
+    // 持久化发生在**下一次写入**。
+    fresh.mutate({ doc_id: doc.doc_id, operation: 'append', payload: { text: '再补一句' } })
+    assert.equal(existsSync(join(root, LAYOUT_FILE_NAME)), true, 'a write must persist the manifest')
+    const parsed = JSON.parse(readFileSync(join(root, LAYOUT_FILE_NAME), 'utf8'))
+    assert.equal(parsed.entries[doc.doc_id], 'build/构建约定.md')
   })
 
   test('清单损坏（非法 JSON）→ 自愈，不抛死', () => {
@@ -152,7 +163,7 @@ describe('清单是缓存：能从目录树自愈', () => {
     assert.equal(fresh.list().length >= 1, true)
   })
 
-  test('清单里出现**越界路径** → 忽略那一条（清单是磁盘文件，可能被手改）', () => {
+  test('清单里出现**越界路径** → 查找时忽略那一条（清单是磁盘文件，可能被手改）', () => {
     const { store, root } = makeStore()
     const doc = store.create({ title: '构建约定', body: '正文。', path: 'build/构建约定.md' })
 
@@ -162,12 +173,19 @@ describe('清单是缓存：能从目录树自愈', () => {
       'utf8',
     )
     const fresh = new DocStore({ root, now: () => '2026-10-28T00:00:00.000Z' })
-    // 越界条目被丢弃，于是走目录扫描找回真实位置。
-    assert.ok(fresh.read(doc.doc_id) !== undefined)
+
+    // 越界条目被丢弃 → 走目录扫描找回真实位置。**读不写盘**，所以磁盘上那份
+    // 手改的清单此刻仍是原样（这是预期的：读没有副作用）。
+    assert.ok(fresh.read(doc.doc_id) !== undefined, 'an out-of-bounds entry must not hide the real file')
+    assert.equal(fresh.pathOf(doc.doc_id), join(root, 'build', '构建约定.md'))
+
+    // 下一次写入才重写清单，越界条目被清掉。
+    fresh.mutate({ doc_id: doc.doc_id, operation: 'append', payload: { text: '补一句' } })
     const manifest = JSON.parse(readFileSync(join(root, LAYOUT_FILE_NAME), 'utf8'))
     for (const rel of Object.values(manifest.entries)) {
       assert.equal(String(rel).includes('..'), false, `manifest must never keep ${rel}`)
     }
+    assert.equal(manifest.entries[doc.doc_id], 'build/构建约定.md')
   })
 
   test('清单指向不存在的文件 → 丢掉该条并重建', () => {
@@ -262,6 +280,83 @@ describe('move 现在真的搬文件', () => {
       },
     )
     assert.equal(readFileSync(moverPath, 'utf8'), before, 'a refused move must not touch the file')
+  })
+})
+
+describe('入边的两种写法都必须认得（`move`）', () => {
+  /**
+   * 造一对文档，把 B 的「文档关系」写成给定的 targets，然后 move A。
+   *
+   * @param {string[]} targets
+   * @returns {{ rewroteInbound: number, rewroteDocuments: number, after: string[] }}
+   */
+  function moveWithInbound(targets) {
+    // `move` 需要 `projectRoot`：引用是项目根相对的，拿不到就**拒绝而不是猜**。
+    const projectRoot = join(base, `proj-inbound-${targets.length}-${Math.random().toString(16).slice(2)}`)
+    mkdirSync(projectRoot, { recursive: true })
+    const { store } = makeStore({ projectRoot, name: `docs-inbound-${Math.random().toString(16).slice(2)}` })
+    const a = store.create({ title: 'A文档', body: 'A 正文', path: 'a/A.md' })
+    const b = store.create({ title: 'B文档', body: 'B 正文', path: 'b/B.md' })
+
+    const bPath = store.pathOf(b.doc_id)
+    const shaped = parseShapedDoc(readFileSync(bPath, 'utf8'))
+    writeFileSync(
+      bPath,
+      renderShapedDoc({
+        ...shaped,
+        relations: targets.map((target, index) => ({ kind: '依赖', target, note: `n${index}` })),
+      }),
+      'utf8',
+    )
+
+    const result = store.move({ doc_id: a.doc_id, to: 'c/A.md' })
+    const after = store.read(b.doc_id).shaped.relations.map((relation) => relation.target)
+    return { rewroteInbound: result.rewroteInbound, rewroteDocuments: result.rewroteDocuments ?? -1, after }
+  }
+
+  test('**项目根相对**（`.level-memory/a/A.md`，设计 §5.1 的规定写法）必须能改', () => {
+    const result = moveWithInbound(['.level-memory/a/A.md'])
+    assert.equal(result.rewroteInbound, 1)
+    assert.deepEqual(result.after, ['.level-memory/c/A.md'], 'the project-root prefix must be preserved')
+  })
+
+  test('文档根相对（`a/A.md`）仍然能改（不许为了修上一条而破坏这条）', () => {
+    const result = moveWithInbound(['a/A.md'])
+    assert.equal(result.rewroteInbound, 1)
+    assert.deepEqual(result.after, ['c/A.md'], 'no prefix must be invented')
+  })
+
+  test('同一份文档里**两种写法都有** → 两条都改，计数是**条数**', () => {
+    const result = moveWithInbound(['.level-memory/a/A.md', 'a/A.md'])
+    assert.equal(result.rewroteInbound, 2, 'rewroteInbound counts relations, not documents')
+    assert.equal(result.rewroteDocuments, 1, 'but only one document was touched')
+    assert.deepEqual(result.after, ['.level-memory/c/A.md', 'c/A.md'])
+  })
+
+  test('反斜杠写法（`.level-memory\\a\\A.md`）也认；写回统一用正斜杠', () => {
+    const result = moveWithInbound(['.level-memory\\a\\A.md'])
+    assert.equal(result.rewroteInbound, 1)
+    // 只保留"前缀有无"，不做"还原反斜杠"——`\` 在 markdown 里是转义字符，
+    // 写回反斜杠反而可能把链接写坏。
+    assert.deepEqual(result.after, ['.level-memory/c/A.md'])
+  })
+
+  test('指向别处的入边**不许动**（不猜）', () => {
+    const result = moveWithInbound(['z/Z.md', 'https://example.com/x.md'])
+    assert.equal(result.rewroteInbound, 0)
+    assert.deepEqual(result.after, ['z/Z.md', 'https://example.com/x.md'])
+  })
+
+  test('`create({ path: ".level-memory/a/A.md" })` 被接受，且与 `list()` 读数一致', () => {
+    const { store, root } = makeStore()
+    const doc = store.create({ title: '带前缀', body: '正文。', path: '.level-memory/build/带前缀.md' })
+
+    // 原样保存（不擅自改成文档根相对），于是 `list()` 报出的就是用户写的那串。
+    assert.equal(store.read(doc.doc_id).shaped.meta.path, '.level-memory/build/带前缀.md')
+    assert.equal(store.list().find((entry) => entry.doc_id === doc.doc_id).path, '.level-memory/build/带前缀.md')
+    // 磁盘位置只落一层：`<root>/build/…`，不会多套一个 `.level-memory`。
+    assert.equal(store.pathOf(doc.doc_id), join(root, 'build', '带前缀.md'))
+    assert.equal(existsSync(join(root, '.level-memory')), false)
   })
 })
 

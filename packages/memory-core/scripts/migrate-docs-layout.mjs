@@ -171,8 +171,9 @@ export function migrateLayout(options) {
       mkdirSync(dirname(move.to), { recursive: true })
       renameSync(move.from, move.to)
     }
-    // 清单是缓存，但搬完立刻重建，免得下一次读要扫全树。
-    layout.rebuild()
+    // 清单是缓存，但搬完立刻重建并**落盘**（`persist: true`）——
+    // 读路径不写盘，写路径才写，这里属于"搬完之后确实要更新磁盘状态"。
+    layout.rebuild({ persist: true })
     const initialised = repo.init()
     if (initialised.ok) {
       const committed = repo.commit({

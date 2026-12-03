@@ -46,7 +46,7 @@ import { ERR, MemoryError } from '../contract/errors.js'
 import { sanitizeForWrite } from '../contract/sanitize.js'
 import { hashPassage, resolveAnchor as resolveAnchorImpl, splitPassages } from './anchor.js'
 import { createDocRepo } from './git.js'
-import { createLayout, logicalOf, physicalRelOf } from './layout.js'
+import { DOCS_DIR_SEGMENT, createLayout, logicalOf, physicalRelOf } from './layout.js'
 import { acquireLock } from './lock.js'
 import { SHAPE_SECTIONS, parseShapedDoc, renderShapedDoc } from './shape.js'
 
@@ -77,6 +77,16 @@ export const CONTENT_SECTION = '文件内容'
  * 两处各写一遍字符串，改一处忘另一处就会让 `body` 多出/少掉一行标题。
  */
 const CONTENT_PREFIX = `## ${CONTENT_SECTION}\n\n`
+
+/**
+ * 文档工作区目录的前缀写法（`.level-memory/`）。
+ *
+ * 引用有两种合法写法：文档根相对（`a/A.md`）与项目根相对（`.level-memory/a/A.md`）。
+ * 这个常量只用来**识别**后一种，绝不擅自把前者改写成后者。
+ * 取自 `docs/layout.js`，不在这里另写一份字符串 —— 两处各写一遍，
+ * 改一处忘另一处就会出现"某个写法认不出来"的静默失败。
+ */
+const DOCS_DIR_PREFIX = `${DOCS_DIR_SEGMENT}/`
 
 /**
  * 剥掉正文前面的 `## 文件内容` 标题。
@@ -1173,13 +1183,40 @@ export class DocStore {
         { doc_id: docId },
       )
     }
-    if (from === to) {
-      return { doc_id: docId, from, to, rewroteInbound: 0, pendingMemoryUpdates: [] }
+    /**
+     * 规范形式：剥掉 `.level-memory/` 前缀、归一化反斜杠后的**物理相对路径**。
+     *
+     * 提前算，因为"是不是同一个地址"也要按规范形式判：
+     * `from === to` 用字符串比会漏掉 `a/A.md` vs `.level-memory/a/A.md`
+     * 这种"其实是同一处"的移动 —— 那会白跑一遍，还会留下一次没必要的提交。
+     */
+    const fromKey = physicalRelOf(from)
+    const toKey = physicalRelOf(to)
+    if (fromKey !== undefined && toKey !== undefined && fromKey === toKey) {
+      return { doc_id: docId, from, to, rewroteInbound: 0, rewroteDocuments: 0, pendingMemoryUpdates: [] }
     }
 
     // ── 扫全部入边（读操作，不持锁）──
+    //
+    // ## 比较必须走**规范形式**，不能直接比字符串
+    //
+    // 入边有两种合法写法，指的是同一份文档：
+    //
+    // | 写法 | 谁在用 |
+    // |---|---|
+    // | `a/A.md` | 文档根相对（本项目早期测试与部分调用方） |
+    // | `.level-memory/a/A.md` | **项目根相对 —— 设计 §5.1 的规定写法，`list()` 返回的形式** |
+    //
+    // 早先这里用 `normalizeRef(target) !== from` 直接比，于是**符合我们自己规范的
+    // 那一种写法一个都改不动**：`rewroteInbound: 0`、无异常、无降级 —— 用户以为
+    // 移动完了，链接其实已经断了。这正是 `move` 要防的事，却是静默发生的。
+    //
+    // 现在两边都过 `physicalRelOf`，只要落到同一个物理位置就算同一目标。
+    // 写回时**保留调用方原来的写法**（见 `restyleRef`）。
     /** @type {{ docId: string, meta: Record<string, unknown>, body: string, relations: { kind: string, target: string, note: string }[] }[]} */
     const affected = []
+    /** 被改写的**入边条数**（一份文档可能有多条指向同一目标）。 */
+    let rewrittenRelations = 0
     for (const entry of this.list()) {
       if (entry.doc_id === docId) continue
       const other = this.read(entry.doc_id)
@@ -1187,9 +1224,12 @@ export class DocStore {
       const relations = other.shaped?.relations ?? []
       let changed = false
       const nextRelations = relations.map((relation) => {
-        if (normalizeRef(relation.target) !== from) return relation
+        const targetKey = physicalRelOf(relation.target)
+        // 认不出（外链、非 markdown、非法写法）就原样保留 —— 不猜。
+        if (targetKey === undefined || fromKey === undefined || targetKey !== fromKey) return relation
         changed = true
-        return { ...relation, target: to }
+        rewrittenRelations += 1
+        return { ...relation, target: restyleRef(relation.target, toKey, to) }
       })
       if (changed) {
         affected.push({
@@ -1317,7 +1357,17 @@ export class DocStore {
         doc_id: docId,
         from,
         to,
-        rewroteInbound: affected.length,
+        /**
+         * 被改写的**入边条数**。
+         *
+         * 注意它是"条"不是"份"：同一份文档的「文档关系」表里可以有多条指向
+         * 同一目标（例如既写"依赖"又写"被引用"）。早先给的是 `affected.length`
+         * （文档数），当一份文档里出现两种写法时，那个数会小于实际改动条数，
+         * 于是读数看起来像"少改了一条"。分成两个字段，各自含义明确。
+         */
+        rewroteInbound: rewrittenRelations,
+        /** 被改写的**文档份数**。 */
+        rewroteDocuments: affected.length,
         fromPath: previousRel,
         toPath: newRel,
         ...(committed.sha === undefined ? {} : { commit: committed.sha }),
@@ -1724,6 +1774,45 @@ function rmdirIfEmpty(dir, stopAt) {
     if (parent === current) return
     current = parent
   }
+}
+
+/**
+ * 把"新目标"套回**调用方原来那种写法**。
+ *
+ * ## 为什么必须保留写法
+ *
+ * 引用有两种合法写法：文档根相对（`a/A.md`）与项目根相对
+ * （`.level-memory/a/A.md`，设计 §5.1 的规定写法）。移动时要改的是**地址**，
+ * 不是**写法** —— 把用户的 `.level-memory/a/A.md` 悄悄改成 `c/A.md`，
+ * 会让整份文档风格突然分裂，而且违反"擅自改写用户的写法是越界的"。
+ *
+ * ## 只保留「前缀有无」，不做别的粉饰
+ *
+ * | 原写法 | 结果 |
+ * |---|---|
+ * | 带 `.level-memory/` 前缀 | 新地址带前缀 |
+ * | 不带前缀 | 新地址不带 |
+ *
+ * 分隔符统一用 `/`：`normalizeRef` 本来就是这么归一化的，而且
+ * `\` 在 markdown 里是转义字符，写回反斜杠反而可能把链接写坏。
+ * 这条刻意**不**做"还原反斜杠"——那是自作聪明。
+ *
+ * @param {string} original 原始 `target` 文本。
+ * @param {string | undefined} toKey 新目标的**物理相对路径**（`a/A.md`）。
+ * @param {string} to 调用方给的新地址（可能已带前缀，作为兜底）。
+ * @returns {string}
+ */
+function restyleRef(original, toKey, to) {
+  const raw = String(original ?? '')
+  // 前缀判断看规范化后的形式，免得 `.level-memory\a\A.md` 这种漏判。
+  const normalized = raw.replace(/\\/g, '/').replace(/^\.\//, '')
+  const hadDocsPrefix = normalized === DOCS_DIR_SEGMENT || normalized.startsWith(DOCS_DIR_PREFIX)
+
+  const base = toKey !== undefined ? toKey : normalizeRef(String(to ?? ''))
+  // 先剥掉 `to` 自带的前缀，再按原写法的风格加回去 —— 保证"风格随原写法"，
+  // 而不是"随 to 怎么写的"。
+  const bare = base.startsWith(DOCS_DIR_PREFIX) ? base.slice(DOCS_DIR_PREFIX.length) : base
+  return hadDocsPrefix ? `${DOCS_DIR_PREFIX}${bare}` : bare
 }
 
 function historyNoteOf(operation, payload) {
