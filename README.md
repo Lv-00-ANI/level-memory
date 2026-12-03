@@ -507,6 +507,72 @@ memory_audit   → 看 surface-rebalance、write.gate 里有没有你没预期�
 
 ---
 
+### 六、`.level-memory/` 会不会影响你别的操作
+
+**不会。而且我们对你的仓库零写入。**
+
+| 我们做什么 | 我们**不**做什么 |
+|---|---|
+| 建 `.level-memory/` 目录，写它自己的 `README.md` | 不写 `.gitignore` |
+| 在 `memory_stats.docsRoot.ignore` 里**只读检测**你有没有加忽略规则 | 不写 `.git/info/exclude` |
+| 在工作区 `README.md` 里告诉你要加哪一行 | 不碰 `.git/` 里任何东西 |
+| — | 不往项目根放任何文件（你的 `AGENTS.md`、`.dsh/`、`.agents/` 全部原样） |
+
+**所以这一步需要你自己做。** 不做的后果：`git add -A` 会把这里的内容提交进你的
+仓库；你的仓库若是公开的，那就是一次真实泄漏。
+
+加的地方任选一处，内容就是一行 `.level-memory/`：
+
+| 加到哪 | 效果 |
+|---|---|
+| `.git/info/exclude`（推荐） | **纯本地**，永不进版本库，不影响别人 clone 下来的规则 |
+| `.gitignore` | 会进版本库 —— 团队共享的仓库里所有人都会看到这一行 |
+
+```bash
+# 推荐做法：写进本地忽略清单（不进版本库）
+printf ".level-memory/\n" >> .git/info/exclude
+```
+
+加过之后 `memory_stats.docsRoot.ignore.state` 会变成 `ignored` 并指出在哪找到的；
+没加就是 `not-ignored`；这里不是 git 仓库则是 `no-git-repo`（无需处理）。
+
+除此之外，这个目录不参与你的构建、测试、lint、打包 —— 删掉它你的项目毫发无损。
+
+**唯一需要你知道的副作用**：若它被忽略，`git clean -xdf` 会**连它一起删掉**
+（连同里面的文档）。跑那条命令之前确认你真的要清它。删了也不影响记忆：记忆库在
+`DSH_HOME` 下，与这个目录是两套东西 —— 丢的是"记忆指向的文档正文"，那些记忆的
+来源位点会变 `missing`，仍可读记忆本身。
+### 七、两个原生挂载点（我们自己不注入）
+
+文档工作区里有两样东西**给模型看**，但它们走宿主原生机制，不由我们的注入通道发送：
+
+| 位置 | 走哪条路 | 说明 |
+|---|---|---|
+| `.level-memory/AGENT.md` | **我们自己的注入**（`memory-agent` 段），渲染成原生形态 | 不占用你的 `AGENTS.md`；你那份仍由 DSH 原生加载 |
+| `.level-memory/skill/` | **宿主原生技能目录**（注册到 `ctx.skills`） | 模型能在目录里看见、按需加载正文，用户能 `/name` 调 |
+
+技能文件的格式是**原生 skill 格式**（不是我们的文档 frontmatter）：
+
+```
+.level-memory/skill/
+├── my-skill/SKILL.md      # 目录 bundle
+└── quick-note.md          # 或平铺文件
+```
+
+```yaml
+---
+name: my-skill            # 必须 kebab-case
+description: 一句话说明这个技能做什么
+---
+
+正文…
+```
+
+只扫**一层**（与宿主一致，嵌套不发现）。同名时**你的项目技能优先** —— 我们注册
+的 provider rank 是 250，排在项目级（100/200）之后。
+
+---
+
 ## 已知限制
 
 * **默认检索是词形匹配，不是语义匹配。** 中文用 bigram（"用户偏好" → "用户

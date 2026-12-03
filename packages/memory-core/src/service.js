@@ -158,7 +158,7 @@ export class MemoryService {
      *
      * `undefined` = 还没初始化过。这个"未初始化"必须与"初始化失败"区分开 ——
      * 前者是正常状态（还没写过文档），后者要进 `degradations`。
-     * @type {{ root: string, created: boolean, readmeWritten: boolean, exclude: { state: string, path?: string, reason?: string } } | undefined}
+     * @type {{ root: string, created: boolean, readmeWritten: boolean, ignore: { state: string, foundIn?: string } } | undefined}
      */
     this.docsWorkspace = undefined
     /** @type {boolean} 文档根是否已定型（见 #freezeDocsRoot）。 @private */
@@ -1057,19 +1057,12 @@ export class MemoryService {
         now: this.now,
       })
     } catch (error) {
-      this.docsWorkspace = { root: this.docsRoot.root, created: false, readmeWritten: false, exclude: { state: 'failed', reason: String(error) } }
+      this.docsWorkspace = { root: this.docsRoot.root, created: false, readmeWritten: false, ignore: { state: 'no-git-repo' } }
       this.#degrade('docs-workspace', error)
     }
-    // 防泄漏失败值得单独报一次 —— 它和其它降级不是一个量级的事。
-    if (this.docsWorkspace.exclude.state === 'failed') {
-      this.#degrade(
-        'docs-exclude',
-        new Error(
-          `could not add ${this.docsRoot.root} to the workspace exclude file: ` +
-            `${this.docsWorkspace.exclude.reason ?? 'unknown'}; a broad "git add -A" could commit private memories`,
-        ),
-      )
-    }
+    // 忽略规则**不由我们写**（插件对用户仓库零写入）。所以这里不报降级 ——
+    // "用户还没加"不是故障，是一个待办事项，它的落点是 `memory_stats` 的
+    // `docsRoot.ignore` 与工作区的 README。
     return this.docsWorkspace
   }
 
@@ -1745,7 +1738,16 @@ export class MemoryService {
           ? { state: 'not-initialised' }
           : {
               state: 'ok',
-              exclude: this.docsWorkspace.exclude.state,
+              /**
+               * 忽略规则的状态（**只读检测**，我们不写用户的 git 配置）。
+               *
+               * | 值 | 含义 | 用户该做什么 |
+               * |---|---|---|
+               * | `ignored` | 规则已在 `.gitignore` 或 `info/exclude` 里 | 无 |
+               * | `not-ignored` | 是仓库但还没加 | **自己加一行**（README 写了加哪） |
+               * | `no-git-repo` | 这里不是仓库 | 无 |
+               */
+              ignore: this.docsWorkspace.ignore,
               readmeWritten: this.docsWorkspace.readmeWritten,
             }),
       },

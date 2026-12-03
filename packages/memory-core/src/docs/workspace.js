@@ -15,30 +15,26 @@
  * **记忆不搬**：记忆有 `session` / `workspace` / `global` 三种作用域，
  * 按工作区切库会让 `global` 记忆失去归属；而且记忆该跟着 `DSH_HOME` 走。
  *
- * ## 这个模块只做两件事
- *
- * 1. `resolveDocsRoot` —— 决定文档放哪（纯函数，无 IO）。
- * 2. `prepareDocsWorkspace` —— 建目录、写 README、把目录写进
- *    **`<workspace>/.git/info/exclude`**（见下）。
- *
- * ## 为什么是 `info/exclude` 而不是 `.gitignore`
+ * ## 我们**不写**用户的 git 配置
  *
  * `.level-memory/` 在用户的 git 仓库里。若他执行 `git add -A`，整份记忆文档
  * 会被提交进**他的**仓库；他的仓库若是公开的，就是一次真实泄漏。
  *
+ * 有两条路可选，我们选了**后者**：
+ *
  * | 方案 | 问题 |
  * |---|---|
- * | 改 `.gitignore` | 那是**被跟踪**的文件 —— 插件偷偷改用户的项目规则，而且这个改动本身会进他的提交 |
- * | 什么都不做 | 泄漏 |
- * | **`info/exclude`** | 纯本地文件，永不进版本库；语义正好："我本机的私事，不属于你的仓库规则" |
+ * | 我们替他写 `.gitignore` | 那是**被跟踪**的文件 —— 插件改用户的项目规则，改动本身还会进他的提交 |
+ * | 我们替他写 `.git/info/exclude` | 纯本地、不进版本库，但仍然是**我们改了他的仓库配置** |
+ * | **只检测 + 文档要求他自己加**（现在） | 插件对用户仓库**零写入**；代价是他必须做一步 |
  *
- * 这是插件唯一一处会写用户仓库配置的地方，所以它必须**可见**：
- * `.level-memory/README.md` 里会写明做过这件事，返回值里也会报告。
+ * 所以本模块只做**只读检测**（`detectIgnoreState`）：在 `memory_stats` 里如实
+ * 告诉他"这一行还没加"，以及该加到哪。写不写由他决定。
  *
  * @module docs/workspace
  */
 
-import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
 
 /** 文档目录名（工作区内的隐藏目录）。 */
@@ -50,8 +46,6 @@ export const DOCS_DIR_NAME = '.level-memory'
  * 为什么允许函数：插件里工作区是**后到**的 —— `attachCoreBackend()` 在启动时
  * 就跑，而 `session.header.cwd` 要到第一条事件才有。若构造时就要求给出路径，
  * 那时刻只能拿到空串，文档会永久落在回退目录里。
- *
- * 所以接受 `() => string`，在**真正需要**（第一次写文档）时才取。
  *
  * @param {string | (() => string) | undefined} source
  * @returns {string}
@@ -96,17 +90,7 @@ export function resolveDocsRoot(options) {
 }
 
 /**
- * 找工作区的 git 目录。
- *
- * 三种情形都要认（git 的目录布局不止一种）：
- *
- * | 情形 | `.git` 是 | 真正的 git 目录 |
- * |---|---|---|
- * | 普通仓库 | 目录 | `.git` 自己 |
- * | linked worktree / submodule | 文件，内容是 `gitdir: <path>` | 该 path；`info/` 常与主仓库共用 |
- * | 不是仓库 | 不存在 | — |
- *
- * 共用目录靠 `<gitdir>/commondir` 判断（内容是相对 gitdir 的路径）。
+ * 找工作区的 git 目录（只读，为了检查忽略规则在哪）。
  *
  * @param {string} workspace
  * @returns {string | undefined}
@@ -133,12 +117,10 @@ function gitDirOf(workspace) {
   if (match === null) return undefined
   const gitDir = resolve(workspace, match[1].trim())
 
-  // linked worktree：`info/` 在公共目录里。
+  // linked worktree：忽略规则通常在主仓库的 info/ 里。
   try {
     const common = readFileSync(join(gitDir, 'commondir'), 'utf8').trim()
-    if (common.length > 0) {
-      return isAbsolute(common) ? common : resolve(gitDir, common)
-    }
+    if (common.length > 0) return isAbsolute(common) ? common : resolve(gitDir, common)
   } catch {
     // 没有 commondir：这个 gitdir 自己就是完整的。
   }
@@ -146,57 +128,68 @@ function gitDirOf(workspace) {
 }
 
 /**
- * 把文档目录写进工作区的 `info/exclude`。
+ * 一行是否就是"忽略 `.level-memory`"的规则。
  *
- * 幂等：已有 `.level-memory` 那一行就不动。失败**不抛错** —— 它是防泄漏的
- * 加分项，不该让"打开文档层"这件事整个失败；但要如实报告状态。
+ * 逐行比而不是比子串：`.level-memory-old` 不该算数。
  *
- * @param {string} workspace
- * @returns {{ state: 'added' | 'present' | 'no-git-repo' | 'failed', path?: string, reason?: string }}
+ * @param {string} line
+ * @returns {boolean}
  */
-export function ensureWorkspaceExclude(workspace) {
-  if (typeof workspace !== 'string' || workspace.length === 0) return { state: 'no-git-repo' }
-  const gitDir = gitDirOf(workspace)
-  if (gitDir === undefined) return { state: 'no-git-repo' }
-
-  const excludePath = join(gitDir, 'info', 'exclude')
-  try {
-    let current = ''
-    if (existsSync(excludePath)) current = readFileSync(excludePath, 'utf8')
-    // 逐行比，不比子串：`.level-memory-old` 不该算"已有"。
-    const already = current.split('\n').some((line) => {
-      const trimmed = line.trim()
-      return trimmed === `${DOCS_DIR_NAME}/` || trimmed === DOCS_DIR_NAME
-    })
-    if (already) return { state: 'present', path: excludePath }
-
-    mkdirSync(dirname(excludePath), { recursive: true })
-    const header = current.length === 0 || current.endsWith('\n') ? '' : '\n'
-    appendFileSync(
-      excludePath,
-      `${header}# ${DOCS_DIR_NAME}：本机记忆文档，不属于这个仓库的内容\n${DOCS_DIR_NAME}/\n`,
-      'utf8',
-    )
-    return { state: 'added', path: excludePath }
-  } catch (error) {
-    return { state: 'failed', path: excludePath, reason: error instanceof Error ? error.message : String(error) }
-  }
+function isIgnoreLine(line) {
+  const trimmed = line.trim()
+  return trimmed === `${DOCS_DIR_NAME}/` || trimmed === DOCS_DIR_NAME
 }
 
 /**
- * 初始化一个文档工作区。
+ * **只读**检测忽略规则的状态。
  *
- * 三件事，都可重复执行：
+ * 三个状态刻意分开，因为"用户还没加"与"这里根本没有仓库"该做的事不同：
  *
- * 1. 建目录
- * 2. 写 `README.md`（只在不存在时写 —— 用户改过的不要覆盖）
- * 3. 写 `info/exclude`
+ * | 状态 | 含义 | 用户该做什么 |
+ * |---|---|---|
+ * | `ignored` | `.gitignore` 或 `info/exclude` 里已有这一行 | 什么都不用做 |
+ * | `not-ignored` | 是 git 仓库，但没有这一行 | **加一行**（README 写了加哪） |
+ * | `no-git-repo` | 这里不是 git 仓库 | 无需处理（跑在任何 DSH 工作目录下都正常） |
+ *
+ * @param {{ workspace?: string }} [input]
+ * @returns {{ state: 'ignored' | 'not-ignored' | 'no-git-repo', foundIn?: string }}
+ */
+export function detectIgnoreState(input = {}) {
+  const workspace = typeof input.workspace === 'string' ? input.workspace.trim() : ''
+  if (workspace.length === 0) return { state: 'no-git-repo' }
+
+  const gitDir = gitDirOf(workspace)
+  if (gitDir === undefined) return { state: 'no-git-repo' }
+
+  // `.gitignore` 与 `info/exclude` 都算 —— 用户选哪条都行。
+  /** @type {{ path: string, label: string }[]} */
+  const candidates = [
+    { path: join(workspace, '.gitignore'), label: '.gitignore' },
+    { path: join(gitDir, 'info', 'exclude'), label: '.git/info/exclude' },
+  ]
+
+  for (const candidate of candidates) {
+    if (!existsSync(candidate.path)) continue
+    let content = ''
+    try {
+      content = readFileSync(candidate.path, 'utf8')
+    } catch {
+      continue
+    }
+    if (content.split('\n').some(isIgnoreLine)) return { state: 'ignored', foundIn: candidate.label }
+  }
+
+  return { state: 'not-ignored' }
+}
+
+/**
+ * 初始化一个文档工作区。**只建目录、只写我们自己的 README。**
  *
  * @param {object} options
  * @param {string} options.root 文档根（`resolveDocsRoot` 的结果）。
- * @param {string} [options.workspace] 工作区路径（空则跳过 exclude）。
+ * @param {string} [options.workspace] 工作区路径（用于检测忽略规则与写 README）。
  * @param {() => string} [options.now]
- * @returns {{ root: string, created: boolean, readmeWritten: boolean, exclude: ReturnType<typeof ensureWorkspaceExclude> }}
+ * @returns {{ root: string, created: boolean, readmeWritten: boolean, ignore: ReturnType<typeof detectIgnoreState> }}
  */
 export function prepareDocsWorkspace(options) {
   const root = options.root
@@ -204,12 +197,10 @@ export function prepareDocsWorkspace(options) {
   mkdirSync(root, { recursive: true })
 
   const readmePath = join(root, 'README.md')
-  // 布尔而不是 `'written' | 'kept'`：那个枚举的词与 `EXTRACTION_CODES.WRITTEN`
-  // 撞值，会让"码值不得以裸字符串出现"这条机械检查报假阳性。
-  // 一个二值的状态不值得造枚举。
   let readmeWritten = false
   if (!existsSync(readmePath)) {
-    writeFileSync(readmePath, renderWorkspaceReadme({ workspace: options.workspace ?? '', now: options.now?.() }), 'utf8')
+    const ignore = detectIgnoreState({ workspace: options.workspace ?? '' })
+    writeFileSync(readmePath, renderWorkspaceReadme({ workspace: options.workspace ?? '', now: options.now?.(), ignore }), 'utf8')
     readmeWritten = true
   }
 
@@ -217,24 +208,25 @@ export function prepareDocsWorkspace(options) {
     root,
     created: !existed,
     readmeWritten,
-    exclude: ensureWorkspaceExclude(options.workspace ?? ''),
+    ignore: detectIgnoreState({ workspace: options.workspace ?? '' }),
   }
 }
 
 /**
  * 工作区 README 的内容。
  *
- * 它要回答四个问题，因为用户会在这个目录里看到它、并且有权知道：
+ * 它要回答五个问题，因为用户会在这个目录里看到它、并且有权知道：
  *
  * 1. 这是什么
  * 2. 我能改吗
- * 3. 为什么它没出现在我的 `git status` 里
+ * 3. **我要不要加忽略规则**（现在不加就由他自己加）
  * 4. 删了会怎样
  *
- * @param {{ workspace?: string, now?: string }} [input]
+ * @param {{ workspace?: string, now?: string, ignore?: ReturnType<typeof detectIgnoreState> }} [input]
  * @returns {string}
  */
 export function renderWorkspaceReadme(input = {}) {
+  const ignore = input.ignore ?? { state: 'no-git-repo' }
   const lines = [
     '# 这是什么',
     '',
@@ -250,23 +242,51 @@ export function renderWorkspaceReadme(input = {}) {
     '能。这些是普通的 Markdown 文件。手改之后，插件下一次写入会把你的改动',
     '一并纳入一次提交（署名 `manual`），不会覆盖掉。',
     '',
-    '## 为什么它没出现在 `git status` 里',
+    '## ⚠️ 你需要自己加一条忽略规则',
     '',
-    '因为这个目录被写进了你这个仓库的 `.git/info/exclude` —— 那是**纯本地**的',
-    '忽略清单，不会进版本库，也不会改你的 `.gitignore`。',
+    '**插件不会改你的 git 配置**（一行都不写）。所以这件事得你来做 ——',
+    '否则 `git add -A` 会把这里的内容提交进你的仓库；你的仓库若是公开的，',
+    '那就是一次真实泄漏。',
     '',
-    '这样做的原因：这里有你的决策和偏好。若被 `git add -A` 提交进你的仓库，',
-    '而这个仓库是公开的，就是一次真实泄漏。',
+  ]
+
+  if (ignore.state === 'ignored') {
+    lines.push(`已经加过了（在 \`${ignore.foundIn ?? '未知位置'}\` 里找到 \`.level-memory/\`）。无需再动。`)
+  } else if (ignore.state === 'not-ignored') {
+    lines.push('**当前状态：还没有加。** 两个地方任选一处，加一行 `.level-memory/`：')
+  } else {
+    lines.push('**当前状态：这里不是 git 仓库**，所以没有需要忽略的东西。无需处理。')
+  }
+
+  // 这张表**无论当前状态如何都出现**：看一眼就知道该往哪加。
+  lines.push(
     '',
-    '想撤销这个行为：编辑 `.git/info/exclude`，删掉提到 `.level-memory` 的那两行。',
-    '（插件不会自动加回去，除非你重新初始化这个目录。）',
+    '| 加到哪 | 效果 |',
+    '|---|---|',
+    '| `.git/info/exclude`（推荐） | **纯本地**，永不进版本库，不影响别人 clone 下来的规则 |',
+    '| `.gitignore` | 会进版本库 —— 如果这个仓库是团队共享的，所有人都会看到这一行 |',
+    '',
+    '要加的内容就是这一行：',
+    '',
+    '```',
+    '.level-memory/',
+    '```',
+    '',
+    '不想加也可以：只要你别对这个目录执行 `git add` 就行。',
+  )
+
+  lines.push(
+    '',
+    '**一个要知道的副作用**：若它被忽略，`git clean -xdf` 会**连它一起删掉**',
+    '（连同里面的文档）。跑那条命令前确认你真的要清它。',
     '',
     '## 删了会怎样',
     '',
     '记忆**不会**丢 —— 记忆库在 `DSH_HOME` 下，与这个目录是两套东西。',
     '丢的是"记忆指向的文档正文"，那些记忆的来源位点会变成 `missing`，',
     '仍可读记忆本身的内容。',
-  ]
+  )
+
   if (input.workspace !== undefined && input.workspace.length > 0) {
     lines.push('', `> 工作区：\`${input.workspace}\``)
   }

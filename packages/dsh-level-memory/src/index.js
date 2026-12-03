@@ -34,6 +34,7 @@ import { memoryGetPayload, renderMemoryGet } from './host/memory-get.js'
 import { MemoryFacade } from './host/facade.js'
 import { CONTEXT_CONTRIBUTION_NAMES, CONTRIBUTION_NAMES, Render, hashRendering, preambleText } from './host/contributions.js'
 import { ContributionManager } from './host/contributions-manager.js'
+import { createSkillProvider } from './host/skill-provider.js'
 import { prepareToolDefinition } from './host/tool-schema.js'
 import { provideSeam } from './host/seam.js'
 import { classifySource, toolOutcome, visibleText } from './host/transcript.js'
@@ -339,6 +340,43 @@ export function apply(ctx, config) {
   memory.setPreambleReorderer((order) => contributions.reorderPreamble(order))
   // 槽渲染时回填分段信息（Z2 反推缓存点需要 |P| 与 |Z3|）。
   memory.onSlotRendered = (rendered) => recordAssembly(memory, rendered)
+
+  // ── 1b. 把 `.level-memory/skill/` 接进原生技能目录 ──────────────
+  //
+  // 走 `ctx.skills.registerProvider`（`dsh-skill` 是 provider 注册表）：
+  // 目录合并、同名裁决、正文加载、目录刷新都由宿主完成，我们只提供来源。
+  //
+  // 为什么不用自己的注入：技能是**可调用的能力**（模型要看见名字与描述、
+  // 按需加载正文、用户要能 `/name` 调），自己注入复刻不出来。
+  //
+  // 没有 `ctx.skills` 时**跳过并记一条**，不是错误：裁剪过的组合可能没挂
+  // 技能注册表（例如纯 MCP 场景）。
+  try {
+    const skills = /** @type {any} */ (ctx).skills
+    if (skills !== undefined && typeof skills.registerProvider === 'function') {
+      const provider = createSkillProvider({ log })
+      const dispose = skills.registerProvider(() => provider)
+      memory.skillProvider = { state: 'ok', provider: provider.name }
+      ctx.effect?.(() => () => {
+        try {
+          dispose?.()
+        } finally {
+          provider.dispose()
+        }
+      }, 'dsh-level-memory skill provider')
+    } else {
+      memory.skillProvider = {
+        state: 'unavailable',
+        reason: 'this composition has no ctx.skills registry; .level-memory/skill/ is not exposed',
+      }
+    }
+  } catch (error) {
+    memory.skillProvider = {
+      state: 'degraded',
+      reason: error instanceof Error ? error.message : String(error),
+    }
+    log('warn', 'dsh-level-memory could not register its skill provider', error)
+  }
 
   // ── 2. 监听会话事件，采集缓存观测与会话文本 ────────────────────
   //

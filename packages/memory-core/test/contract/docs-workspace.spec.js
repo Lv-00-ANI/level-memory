@@ -28,7 +28,7 @@ import { join } from 'node:path'
 
 import {
   DOCS_DIR_NAME,
-  ensureWorkspaceExclude,
+  detectIgnoreState,
   prepareDocsWorkspace,
   renderWorkspaceReadme,
   resolveDocsRoot,
@@ -99,99 +99,69 @@ describe('resolveDocsRoot：优先级与来源', () => {
   })
 })
 
-describe('ensureWorkspaceExclude：防泄漏的唯一屏障', () => {
-  test('git 仓库里会写进 `.git/info/exclude`', () => {
+describe('detectIgnoreState：只检测，不写入', () => {
+  test('没有规则 → not-ignored', () => {
     const workspace = makeWorkspace({ git: true })
-    const result = ensureWorkspaceExclude(workspace)
-
-    assert.equal(result.state, 'added')
-    const content = readFileSync(join(workspace, '.git', 'info', 'exclude'), 'utf8')
-    assert.match(content, /\.level-memory\//)
+    assert.equal(detectIgnoreState({ workspace }).state, 'not-ignored')
   })
 
-  test('**不动 `.gitignore`**（那是用户被跟踪的文件）', () => {
+  test('gitignore 里有 → ignored，并指出来源', () => {
+    const workspace = makeWorkspace({ git: true })
+    writeFileSync(join(workspace, '.gitignore'), '.level-memory/\n', 'utf8')
+    const result = detectIgnoreState({ workspace })
+    assert.equal(result.state, 'ignored')
+    assert.equal(result.foundIn, '.gitignore')
+  })
+
+  test('info/exclude 里有 → ignored', () => {
+    const workspace = makeWorkspace({ git: true })
+    writeFileSync(join(workspace, '.git', 'info', 'exclude'), '.level-memory/\n', 'utf8')
+    const result = detectIgnoreState({ workspace })
+    assert.equal(result.state, 'ignored')
+    assert.equal(result.foundIn, '.git/info/exclude')
+  })
+
+  test('**我们什么都不写**：检测前后文件内容一模一样', () => {
     const workspace = makeWorkspace({ git: true })
     const gitignorePath = join(workspace, '.gitignore')
     writeFileSync(gitignorePath, 'node_modules/\n', 'utf8')
-
-    ensureWorkspaceExclude(workspace)
-
-    assert.equal(readFileSync(gitignorePath, 'utf8'), 'node_modules/\n', 'the tracked ignore file must stay untouched')
-  })
-
-  test('幂等：重复调用不会写两行', () => {
-    const workspace = makeWorkspace({ git: true })
-    assert.equal(ensureWorkspaceExclude(workspace).state, 'added')
-    assert.equal(ensureWorkspaceExclude(workspace).state, 'present')
-    assert.equal(ensureWorkspaceExclude(workspace).state, 'present')
-
-    const content = readFileSync(join(workspace, '.git', 'info', 'exclude'), 'utf8')
-    const hits = content.split('\n').filter((line) => line.trim() === '.level-memory/')
-    assert.equal(hits.length, 1, `expected exactly one entry, got ${hits.length}`)
-  })
-
-  test('保留文件里已有的其它规则', () => {
-    const workspace = makeWorkspace({ git: true })
     const excludePath = join(workspace, '.git', 'info', 'exclude')
-    writeFileSync(excludePath, '*.local\n', 'utf8')
+    writeFileSync(excludePath, '# 用户自己的规则\n', 'utf8')
 
-    ensureWorkspaceExclude(workspace)
+    detectIgnoreState({ workspace })
+    detectIgnoreState({ workspace })
 
-    const content = readFileSync(excludePath, 'utf8')
-    assert.ok(content.startsWith('*.local\n'), 'the existing rule must survive')
-    assert.match(content, /\.level-memory\//)
+    assert.equal(readFileSync(gitignorePath, 'utf8'), 'node_modules/\n', 'must not touch .gitignore')
+    assert.equal(readFileSync(excludePath, 'utf8'), '# 用户自己的规则\n', 'must not touch info/exclude')
   })
 
-  test('`.level-memory-old` 不算已存在（逐行比，不比子串）', () => {
+  test('level-memory-old 不算已加（逐行比，不比子串）', () => {
     const workspace = makeWorkspace({ git: true })
-    const excludePath = join(workspace, '.git', 'info', 'exclude')
-    writeFileSync(excludePath, '.level-memory-old/\n', 'utf8')
-
-    assert.equal(ensureWorkspaceExclude(workspace).state, 'added')
+    writeFileSync(join(workspace, '.gitignore'), '.level-memory-old/\n', 'utf8')
+    assert.equal(detectIgnoreState({ workspace }).state, 'not-ignored')
   })
 
-  test('不是 git 仓库 → `no-git-repo`，不抛错、不建 `.git`', () => {
+  test('不是 git 仓库 → no-git-repo，且**不建 .git**', () => {
     const workspace = makeWorkspace({ git: false })
-    assert.equal(ensureWorkspaceExclude(workspace).state, 'no-git-repo')
+    assert.equal(detectIgnoreState({ workspace }).state, 'no-git-repo')
     assert.equal(existsSync(join(workspace, '.git')), false, 'must not create a git dir')
   })
 
-  test('工作区不存在 → `no-git-repo`', () => {
-    assert.equal(ensureWorkspaceExclude(join(base, 'nope')).state, 'no-git-repo')
-    assert.equal(ensureWorkspaceExclude('').state, 'no-git-repo')
+  test('工作区不存在 / 空 → no-git-repo', () => {
+    assert.equal(detectIgnoreState({ workspace: join(base, 'nope') }).state, 'no-git-repo')
+    assert.equal(detectIgnoreState({ workspace: '' }).state, 'no-git-repo')
+    assert.equal(detectIgnoreState({}).state, 'no-git-repo')
   })
 
-  test('`.git` 是文件（linked worktree）时按 gitdir 走', () => {
-    // 造一个最小的 worktree 布局：`.git` 是文件，指向一个真实的 git 目录。
+  test('.git 是文件（linked worktree）时按 gitdir 走', () => {
     const real = join(base, 'realgit')
     mkdirSync(join(real, 'info'), { recursive: true })
+    writeFileSync(join(real, 'info', 'exclude'), '.level-memory/\n', 'utf8')
     const workspace = join(base, 'wt')
     mkdirSync(workspace, { recursive: true })
-    writeFileSync(join(workspace, '.git'), `gitdir: ${real}\n`, 'utf8')
+    writeFileSync(join(workspace, '.git'), 'gitdir: ' + real + '\n', 'utf8')
 
-    const result = ensureWorkspaceExclude(workspace)
-
-    assert.equal(result.state, 'added')
-    assert.match(readFileSync(join(real, 'info', 'exclude'), 'utf8'), /\.level-memory\//)
-  })
-
-  test('`commondir` 存在时用公共目录（linked worktree 的真实布局）', () => {
-    const common = join(base, 'common', '.git')
-    mkdirSync(join(common, 'info'), { recursive: true })
-    const worktreeGitDir = join(common, 'worktrees', 'wt1')
-    mkdirSync(worktreeGitDir, { recursive: true })
-    writeFileSync(join(worktreeGitDir, 'commondir'), '../..\n', 'utf8')
-
-    const workspace = join(base, 'wt2')
-    mkdirSync(workspace, { recursive: true })
-    writeFileSync(join(workspace, '.git'), `gitdir: ${worktreeGitDir}\n`, 'utf8')
-
-    assert.equal(ensureWorkspaceExclude(workspace).state, 'added')
-    assert.match(
-      readFileSync(join(common, 'info', 'exclude'), 'utf8'),
-      /\.level-memory\//,
-      'info/exclude lives in the common dir for linked worktrees',
-    )
+    assert.equal(detectIgnoreState({ workspace }).state, 'ignored')
   })
 })
 
@@ -204,7 +174,7 @@ describe('prepareDocsWorkspace：建目录 + README', () => {
     assert.equal(result.created, true)
     assert.equal(result.readmeWritten, true)
     assert.equal(existsSync(join(root, 'README.md')), true)
-    assert.equal(result.exclude.state, 'added')
+    assert.equal(result.ignore.state, 'not-ignored')
   })
 
   test('第二次不覆盖 README（用户可能改过）', () => {
@@ -223,8 +193,10 @@ describe('prepareDocsWorkspace：建目录 + README', () => {
     const text = renderWorkspaceReadme({ workspace: '/proj', now: '2026-10-28T00:00:00.000Z' })
     assert.match(text, /这是什么/)
     assert.match(text, /我能改吗/)
-    assert.match(text, /git status/, 'must explain why it is invisible to git status')
-    assert.match(text, /info\/exclude/, 'must name the mechanism')
+    // 现在的口径：**我们不写**任何 git 配置，只要求用户自己加一行。
+    assert.match(text, /你需要自己加一条忽略规则/, 'must tell the user the rule is theirs to add')
+    assert.match(text, /info\/exclude/, 'must name where the rule can go')
+    assert.match(text, /不会改你的 git 配置/, 'must state we do not touch their git config')
     assert.match(text, /删了会怎样/)
     assert.match(text, /不会.*丢|不会\*\*丢/, 'must say memories survive')
   })
@@ -242,7 +214,7 @@ describe('MemoryService 接线', () => {
       assert.equal(stats.docsRoot.source, 'workspace')
       assert.match(stats.docsRoot.root, /\.level-memory$/)
       assert.equal(stats.docsRoot.state, 'ok')
-      assert.equal(stats.docsRoot.exclude, 'added')
+      assert.equal(stats.docsRoot.ignore.state, 'not-ignored')
       assert.equal(existsSync(join(workspace, DOCS_DIR_NAME, 'README.md')), true)
     } finally {
       service.close()
@@ -260,7 +232,7 @@ describe('MemoryService 接线', () => {
       service.createDoc({ title: 'x', body: '正文' })
       const after = /** @type {any} */ (service.stats())
       assert.equal(after.docsRoot.state, 'ok')
-      assert.equal(after.docsRoot.exclude, 'no-git-repo')
+      assert.equal(after.docsRoot.ignore.state, 'no-git-repo')
     } finally {
       service.close()
     }
