@@ -651,8 +651,16 @@ export function handleSessionEvent(memory, session, event, log) {
       session?.header?.workspaceKey ??
       session?.header?.cwd ??
       session?.workspaceKey
-    if (typeof workspace === 'string' && workspace.length > 0 && memory.workspaceKey !== workspace) {
-      memory.workspaceKey = workspace
+    if (typeof workspace === 'string' && workspace.length > 0) {
+      // 走门面而不是直接赋字段：门面还要把工作区转发给 core，
+      // 文档层据此决定 `.level-memory` 落在哪（设计 §2）。
+      //
+      // 早先是 `memory.workspaceKey = workspace` —— 那样 core 永远不知道
+      // 工作区存在，文档只能落在 `<home>/docs` 回退目录里。
+      const result = memory.setWorkspace(workspace)
+      if (result.docs?.applied === true && result.docs.source === 'workspace') {
+        log('info', `document layer moved to ${result.docs.root}`)
+      }
     }
   } catch {
     // 会话头部形状不符不影响后续处理。

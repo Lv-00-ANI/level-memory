@@ -6,6 +6,7 @@
  *   level-memory-mcp                          # stdio，用默认数据根
  *   MEMORY_HOME=/path level-memory-mcp        # 指定数据根
  *   level-memory-mcp --home /path
+ *   level-memory-mcp --workspace /path/to/project   # 文档放进项目的 .level-memory
  *
  *   level-memory-mcp --transport http         # 常驻 HTTP（只绑 127.0.0.1）
  *   level-memory-mcp --transport http --port 8787
@@ -44,6 +45,10 @@ if (transport !== 'stdio' && transport !== 'streamable-http' && transport !== 'h
   process.exit(2)
 }
 
+// 工作区：给了就把文档层放进去（`<workspace>/.level-memory`）。
+// MCP 没有会话概念，拿不到工作区是正常情形 —— 不给就回退 `<home>/docs`。
+const workspace = flagValue(argv, '--workspace')
+
 const portRaw = flagValue(argv, '--port')
 const port = portRaw === undefined ? undefined : Number(portRaw)
 if (port !== undefined && (!Number.isInteger(port) || port < 0 || port > 65535)) {
@@ -70,6 +75,7 @@ try {
   await serve({
     CoreModule: resolved.module,
     home,
+    ...(workspace === undefined ? {} : { workspace }),
     transport: transport === 'http' ? 'streamable-http' : 'stdio',
     ...(transport === 'http' ? { signal: controller.signal } : {}),
     ...(port === undefined ? {} : { port }),

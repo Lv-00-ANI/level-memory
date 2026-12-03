@@ -60,6 +60,9 @@ export const MCP_CAPACITY = Object.freeze({
  * @param {string} options.home 数据根（`$MEMORY_HOME`）。
  * @param {(level: string, message: string, detail?: unknown) => void} [options.log]
  * @param {() => string} [options.now]
+ * @param {string} [options.workspace] 工作区路径。给了就把文档层放到
+ *   `<workspace>/.level-memory`；不给则回退 `<home>/docs`（MCP 没有会话，
+ *   拿不到工作区是**正常**情形，不是错误）。
  * @returns {{ server: McpServer, service: any, close: () => void }}
  */
 export function createMcpService(options) {
@@ -67,6 +70,7 @@ export function createMcpService(options) {
     home: options.home,
     ...(options.log === undefined ? {} : { log: options.log }),
     ...(options.now === undefined ? {} : { now: options.now }),
+    ...(options.workspace === undefined ? {} : { workspace: options.workspace }),
   })
   service.open()
 
@@ -127,6 +131,7 @@ export async function serve(options) {
   const app = createMcpService({
     CoreModule: options.CoreModule,
     home: options.home,
+    ...(options.workspace === undefined ? {} : { workspace: options.workspace }),
     log: (level, message, detail) => {
       const line = `[memory-mcp] ${level}: ${message}${detail === undefined ? '' : ` ${formatDetail(detail)}`}\n`
       ;(options.diagnostic ?? ((chunk) => process.stderr.write(chunk)))(line)

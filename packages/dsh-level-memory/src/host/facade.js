@@ -669,6 +669,32 @@ export class MemoryFacade {
    * @param {{ resolveCoreModule: () => Promise<any> }} loader 解析器（测试可注入）。
    * @returns {Promise<{ ok: boolean, backend: string, reason?: string }>}
    */
+  /**
+   * 告知门面"当前工作区变了"（第一条会话事件、或会话切换）。
+   *
+   * 两件事：
+   * 1. 更新 `workspaceKey` —— 它是作用域键的原始值（core 会再别名化）；
+   * 2. 转发给 core —— 文档层据此决定 `.level-memory` 落在哪。
+   *
+   * 为什么第 2 步要转发而不是让 core 自己读：core 不认识会话，
+   * 它只能拿到字符串。
+   *
+   * @param {string} workspace 工作区绝对路径。
+   * @returns {{ changed: boolean, docs?: { applied: boolean, root: string, source: string } }}
+   */
+  setWorkspace(workspace) {
+    const next = typeof workspace === 'string' ? workspace.trim() : ''
+    const changed = next.length > 0 && next !== this.workspaceKey
+    if (changed) this.workspaceKey = next
+    let docs
+    try {
+      docs = this.core?.setWorkspace?.(next)
+    } catch (error) {
+      this.log('warn', 'could not hand the workspace to the core backend', error)
+    }
+    return { changed, ...(docs === undefined ? {} : { docs }) }
+  }
+
   async attachCoreBackend(loader) {
     // `backendPreference` 是派生值（见构造函数里的 getter），所以这里直接读
     // 就能拿到热重载后的最新偏好，不需要再手动同步。
@@ -693,6 +719,8 @@ export class MemoryFacade {
         home: this.dataDir,
         CoreModule: resolved.module,
         log: this.log,
+        // getter 而不是值：attach 在启动时跑，工作区要到第一条会话事件才到。
+        workspace: () => this.workspaceKey,
       })
       service.open()
       this.core = service

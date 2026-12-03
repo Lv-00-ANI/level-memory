@@ -140,6 +140,10 @@ export class CoreBackedService {
       ...(options.now === undefined ? {} : { now: options.now }),
       // 作用域键别名（P1-6）：false 时退回明文，供排障与迁移使用。
       ...(options.scopeKeyAlias === undefined ? {} : { scopeKeyAlias: options.scopeKeyAlias }),
+      // 文档层位置（设计 §2）：工作区优先。给的是 **getter** ——
+      // 插件里工作区来自 `session.header.cwd`，在 attach 那一刻可能还没到。
+      ...(options.workspace === undefined ? {} : { workspace: options.workspace }),
+      ...(options.docsRoot === undefined ? {} : { docsRoot: options.docsRoot }),
     })
     /** @type {unknown} 最近一次闸门判定（与插件同名字段）。 */
     this.lastGate = null
@@ -147,6 +151,20 @@ export class CoreBackedService {
     this.gateCounts = { ACCEPT: 0, MERGE: 0, DEFER: 0, DROP: 0 }
     /** @type {string | undefined} 本条路径的标识，供 stats 分辨。 */
     this.backend = 'next'
+  }
+
+  /**
+   * 告知 core"当前工作区变了"。
+   *
+   * 只在文档层还没定型时生效（见 core 的 `setWorkspace`）——
+   * 定型后换工作区不该把文档搬走。
+   *
+   * @param {string} workspace
+   * @returns {{ applied: boolean, root: string, source: string } | undefined}
+   */
+  setWorkspace(workspace) {
+    if (typeof this.core.setWorkspace !== 'function') return undefined
+    return this.core.setWorkspace(workspace)
   }
 
   /** 打开。 */

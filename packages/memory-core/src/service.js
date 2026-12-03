@@ -53,6 +53,7 @@ import { conceptIdOf } from './classify/context.js'
 import { DEFAULT_ALIASES, parseAtom, partitionFacets } from './classify/atoms.js'
 import { ALIAS_FACET, aliasesFromRecords, mergeAliases, toPhraseIndex } from './classify/aliases.js'
 import { DocStore } from './docs/store.js'
+import { prepareDocsWorkspace, resolveDocsRoot } from './docs/workspace.js'
 import { hashPassage } from './docs/anchor.js'
 import { DIGEST_FACET, TIMELINE_TITLE, renderTimelineEntry, summarizeTurn as summarizeTurnImpl } from './digest/summary.js'
 import { reviseForWrite } from './shape/revise.js'
@@ -115,6 +116,52 @@ export class MemoryService {
   constructor(options) {
     /** @type {string} */
     this.home = options.home
+    /**
+     * 时钟。
+     *
+     * **必须在任何用到它的构造之前赋值**。早先它排在几个 `new X(...)` 之后，
+     * 于是 `DocStore` 拿到的是 `undefined` → 自己兜底成真实时钟。
+     * 后果：文档层的 `created_at` / `updated_at` 忽略注入时钟，测试里
+     * "把时间钉死"这件事对文档层静默失效。
+     *
+     * 这类 bug 的特征是**不报错、只是不生效**，所以只能靠顺序保证。
+     * @type {() => string}
+     */
+    this.now = options.now ?? (() => new Date().toISOString())
+    /**
+     * 工作区来源（字符串或 getter）。
+     *
+     * 插件里工作区是**后到**的：`attachCoreBackend()` 在启动时跑，而
+     * `session.header.cwd` 要到第一条事件才有。所以这里存"来源"而不是"值"，
+     * 真正取用推迟到第一次写文档（见 `#ensureDocsWorkspace`）。
+     * @type {string | (() => string) | undefined}
+     * @private
+     */
+    this.workspaceSource = options.workspace
+    /** @type {string | undefined} 显式指定的文档根（优先于工作区）。 @private */
+    this.explicitDocsRoot = options.docsRoot
+    /**
+     * 文档根的决定结果（含来源，进 `memory_stats`）。
+     *
+     * 优先级：显式 `docsRoot` > `<workspace>/.level-memory` > `<home>/docs`。
+     * 回退是必须的 —— MCP 前端可能没有工作区，那时不能让文档层整个不可用。
+     * @type {{ root: string, source: string, workspace: string }}
+     */
+    this.docsRoot = resolveDocsRoot({
+      explicitRoot: this.explicitDocsRoot,
+      workspace: this.workspaceSource,
+      home: options.home,
+    })
+    /**
+     * 文档工作区的初始化结果（惰性，第一次写文档时才算）。
+     *
+     * `undefined` = 还没初始化过。这个"未初始化"必须与"初始化失败"区分开 ——
+     * 前者是正常状态（还没写过文档），后者要进 `degradations`。
+     * @type {{ root: string, created: boolean, readmeWritten: boolean, exclude: { state: string, path?: string, reason?: string } } | undefined}
+     */
+    this.docsWorkspace = undefined
+    /** @type {boolean} 文档根是否已定型（见 #freezeDocsRoot）。 @private */
+    this.docsRootFrozen = false
     /** @type {MemoryStore} */
     this.store = options.store ?? new MemoryStore({ root: `${options.home}/memories` })
     /** @type {MemoryIndex} */
@@ -126,13 +173,13 @@ export class MemoryService {
      *
      * 记忆是文档的索引卡片：正文写在文档里，记忆指向其中一段。
      * 没有文档来源的独立记忆仍然是合法状态。
+     *
+     * 根目录由 `resolveDocsRoot` 决定（工作区优先，回退到 home）。
      * @type {DocStore}
      */
-    this.docs = options.docs ?? new DocStore({ root: `${options.home}/docs`, now: this.now })
+    this.docs = options.docs ?? new DocStore({ root: this.docsRoot.root, now: this.now })
     /** @type {(level: string, message: string, detail?: unknown) => void} */
     this.log = options.log ?? (() => {})
-    /** @type {() => string} */
-    this.now = options.now ?? (() => new Date().toISOString())
 
     /** @type {boolean} 是否已打开。 */
     this.opened = false
@@ -966,9 +1013,102 @@ export class MemoryService {
    */
   createDoc(input) {
     this.open()
+    this.#ensureDocsWorkspace()
     const created = this.docs.create(input)
     this.#audit({ type: 'doc.create', doc_id: created.doc_id, title: created.title, turn: 0 })
     return created
+  }
+
+  /**
+   * 惰性初始化文档工作区（建目录、写 README、写 `info/exclude`）。
+   *
+   * ## 为什么不在 `open()` 里做
+   *
+   * `open()` 在每次读写记忆时都会走（哪怕是懒调用）。若在那里建目录，
+   * 用户在**从没写过文档**的工作区里也会突然多出一个 `.level-memory/` ——
+   * 那是没被要求的副作用。
+   *
+   * 放在第一次写文档之前：那时确实需要它，而且此刻已经没有任何文档，
+   * 用户先跑 `git add -A` 也不会泄漏。
+   *
+   * ## 为什么失败不抛错
+   *
+   * 三件事里只有 `mkdir` 是必需的。`README` 与 `exclude` 都是加分项；
+   * 后者尤其重要（防泄漏），但它失败（只读文件系统、异常 git 布局）时
+   * 让"写文档"整个失败是过度反应。所以降级并如实报告。
+   *
+   * @private
+   */
+  #ensureDocsWorkspace() {
+    if (this.docsWorkspace !== undefined) return this.docsWorkspace
+
+    // **定型**：到这里才取工作区的当前值，并据此最终决定文档根。
+    //
+    // 为什么不在构造时定死：插件的工作区来自 `session.header.cwd`，
+    // 在 `attachCoreBackend()` 那一刻还可能是空串。若那时就定型，
+    // 文档会永久落在 `<home>/docs` 回退目录里 —— 而用户以为它在项目里。
+    this.#freezeDocsRoot()
+
+    try {
+      this.docsWorkspace = prepareDocsWorkspace({
+        root: this.docsRoot.root,
+        workspace: this.docsRoot.workspace,
+        now: this.now,
+      })
+    } catch (error) {
+      this.docsWorkspace = { root: this.docsRoot.root, created: false, readmeWritten: false, exclude: { state: 'failed', reason: String(error) } }
+      this.#degrade('docs-workspace', error)
+    }
+    // 防泄漏失败值得单独报一次 —— 它和其它降级不是一个量级的事。
+    if (this.docsWorkspace.exclude.state === 'failed') {
+      this.#degrade(
+        'docs-exclude',
+        new Error(
+          `could not add ${this.docsRoot.root} to the workspace exclude file: ` +
+            `${this.docsWorkspace.exclude.reason ?? 'unknown'}; a broad "git add -A" could commit private memories`,
+        ),
+      )
+    }
+    return this.docsWorkspace
+  }
+
+  /**
+   * 按工作区的**当前**值最终决定文档根，并把它落到 `DocStore` 上。
+   *
+   * 幂等：已定型就不再动。`DocStore` 每次读写都读 `this.root`，
+   * 所以在它被第一次使用之前改 `root` 是安全的。
+   *
+   * @private
+   */
+  #freezeDocsRoot() {
+    if (this.docsRootFrozen === true) return
+    const resolved = resolveDocsRoot({
+      explicitRoot: this.explicitDocsRoot,
+      workspace: this.workspaceSource,
+      home: this.home,
+    })
+    // 显式根永不因为工作区变化而改 —— 那是人的明确选择。
+    this.docsRoot = resolved
+    this.docs.root = resolved.root
+    this.docsRootFrozen = true
+  }
+
+  /**
+   * 告知服务"当前工作区变了"（会话切换、或第一条事件带来了 cwd）。
+   *
+   * 只在文档层**还没定型**时生效。定型之后换工作区不会把文档搬走 ——
+   * 文档属于它被写下的那个工作区，搬家是 `move` 操作的事，不是副作用。
+   *
+   * @param {string} workspace 工作区绝对路径。
+   * @returns {{ applied: boolean, root: string, source: string }}
+   */
+  setWorkspace(workspace) {
+    const frozen = this.docsRootFrozen === true
+    this.workspaceSource = workspace
+    if (!frozen) {
+      this.#freezeDocsRoot()
+    }
+    return { applied: !frozen, root: this.docsRoot.root, source: this.docsRoot.source }
   }
 
   /**
@@ -986,6 +1126,9 @@ export class MemoryService {
    */
   mutateDoc(input) {
     this.open()
+    // 修改也要 ensure：文档可能来自另一个工作区（或手写进来的），
+    // 而工作区目录还没初始化过。
+    this.#ensureDocsWorkspace()
     const result = this.docs.mutate(input)
     this.#audit({
       type: 'doc.mutate',
@@ -1515,6 +1658,43 @@ export class MemoryService {
        * 新生成的（那意味着旧记忆查不到了），还是从一开始就在。
        */
       scopeKey: this.#scopeKeyDescription(),
+      /**
+       * 文档层放在哪，以及**为什么**在那（见 `docs/workspace.js`）。
+       *
+       * `source` 的三个值不是装饰：
+       *
+       * | 值 | 含义 | 用户该做什么 |
+       * |---|---|---|
+       * | `workspace` | 在工作区里（预期状态） | 什么都不用做 |
+       * | `explicit` | 被显式指定了 `docsRoot` | 确认这个路径是你想要的 |
+       * | `home-fallback` | **没有工作区**，退回了 `$DSH_HOME` | 文档不在项目里，换工作区后查不到 |
+       *
+       * 不报 `source` 的话，"文档怎么不在项目里"这个问题没有答案。
+       */
+      docsRoot: {
+        // 未定型时**按当前工作区现算**，而不是回显构造时的旧值。
+        //
+        // 理由：`memory_stats` 的职责是回答"现在文档会在哪"。若它回显一个
+        // 构造时刻的 `home-fallback`，而工作区随后就到齐了，用户会被一个
+        // 已经过期的读数误导。
+        ...(this.docsRootFrozen === true
+          ? { root: this.docsRoot.root, source: this.docsRoot.source }
+          : (() => {
+              const live = resolveDocsRoot({
+                explicitRoot: this.explicitDocsRoot,
+                workspace: this.workspaceSource,
+                home: this.home,
+              })
+              return { root: live.root, source: live.source }
+            })()),
+        ...(this.docsWorkspace === undefined
+          ? { state: 'not-initialised' }
+          : {
+              state: 'ok',
+              exclude: this.docsWorkspace.exclude.state,
+              readmeWritten: this.docsWorkspace.readmeWritten,
+            }),
+      },
     }
   }
 

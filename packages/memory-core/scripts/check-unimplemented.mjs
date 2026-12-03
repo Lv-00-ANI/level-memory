@@ -117,7 +117,7 @@ try {
 }
 
 /** 清单里出现的所有 `X-...` 形式的 ID（在表格单元格或反引号里）。 */
-const REGISTRY_RE = /\b([UR]-(?:CAP|ERR|PROM|TST|FIX|SEC|P2|ATTR|ESC|HIST|VEC|DEL|GUARD)-\d{2})\b/g
+const REGISTRY_RE = /\b([UR]-(?:CAP|ERR|PROM|TST|FIX|SEC|P2|DOC|ATTR|ESC|HIST|VEC|DEL|GUARD)-\d{2})\b/g
 /** @type {Set<string>} */
 const registered = new Set()
 for (const match of registryText.matchAll(REGISTRY_RE)) registered.add(match[1])
