@@ -102,7 +102,7 @@ const LAYERS = {
  * "零外部依赖"这条约束就等于不存在了。
  */
 const OWN_PACKAGES = Object.freeze({
-  '@level0000x/memory-core':
+  '@lv-00-ani/memory-core':
     'our own backend core; the unified design (§4) makes the plugin a frontend over it. ' +
     'Resolved dynamically so a missing core degrades to the legacy backend instead of failing the plugin load.',
 })

@@ -3,7 +3,7 @@
 DeepSeek Harness 的**缓存感知**记忆插件：本地优先、默认零运行依赖，**记忆写入对模型无感**（系统自动抽取并注入）。
 
 > 完整文档（设计取舍、配置逐项说明、排障手册、缺陷记录）在仓库里：
-> <https://github.com/level0000x/dsh-level-memory>
+> <https://github.com/Lv-00-ANI/level-memory>
 
 ---
 
@@ -22,7 +22,7 @@ DeepSeek Harness 的**缓存感知**记忆插件：本地优先、默认零运�
 ## 安装
 
 ```bash
-dsh plugin --profile <你的 profile> add @level0000x/dsh-level-memory
+dsh plugin --profile <你的 profile> add @lv-00-ani/dsh-level-memory
 ```
 
 或从本地目录：

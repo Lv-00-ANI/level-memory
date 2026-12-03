@@ -39,10 +39,10 @@
  * | 布局 | core 在哪 | 怎么找 |
  * |---|---|---|
  * | 开发期（本仓库） | `packages/memory-core` | 相对路径 `../../../memory-core/src/index.js` |
- * | 安装后（npm） | `node_modules/@level0000x/memory-core` | 包名解析 |
+ * | 安装后（npm） | `node_modules/@lv-00-ani/memory-core` | 包名解析 |
  * | 没有 core | 不存在 | 明确降级回 legacy |
  *
- * 顶层 `import '@level0000x/memory-core'` 在第三种布局下会让**整个插件加载失败**
+ * 顶层 `import '@lv-00-ani/memory-core'` 在第三种布局下会让**整个插件加载失败**
  * ——那正是实测报告里"装上等于没装"的形态（缺陷 42 的教训）。
  * 所以用动态 `import()` 并捕获失败，把"没有 core"变成一个可报告的降级事实。
  *
@@ -54,7 +54,7 @@ export async function resolveCoreModule() {
     // 开发期：从 src/backend/ 回到 packages/ 再进 memory-core。
     new URL('../../../memory-core/src/index.js', import.meta.url).href,
     // 安装后：交给 node 的包解析。
-    '@level0000x/memory-core',
+    '@lv-00-ani/memory-core',
   ]
 
   /** @type {string[]} */

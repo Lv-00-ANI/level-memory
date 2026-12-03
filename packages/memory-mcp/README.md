@@ -1,10 +1,10 @@
-﻿# @level0000x/memory-mcp
+﻿# @lv-00-ani/memory-mcp
 
 把 [level-memory 统一后端](#)暴露成**独立 MCP 服务**：任何支持 Model Context Protocol 的客户端（DSH、Claude Code、Cursor…）都能用它读写同一批记忆。
 
 ## 它和原生插件的关系
 
-| | `@level0000x/dsh-level-memory`（原生插件） | `@level0000x/memory-mcp`（本包） |
+| | `@lv-00-ani/dsh-level-memory`（原生插件） | `@lv-00-ani/memory-mcp`（本包） |
 |---|---|---|
 | 形态 | Cordis 插件，进程内 | MCP 服务，stdio |
 | 写 prompt 段 | ✅ P / S0 / S1 / SLOT | ❌ 只有 `initialize.instructions` |

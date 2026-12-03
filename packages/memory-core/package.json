@@ -1,5 +1,5 @@
 {
-  "name": "@level0000x/memory-core",
+  "name": "@lv-00-ani/memory-core",
   "version": "0.1.0",
   "description": "Backend core for the level-memory stack: content-addressed markdown truth, per-session Git event log, rebuildable SQLite index, FCA classification, four-channel retrieval, write gate, and cache-aware injection compiler. Zero runtime dependencies.",
   "type": "module",

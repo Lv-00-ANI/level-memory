@@ -7,7 +7,7 @@
  * import 去接它（接不上就退回 legacy 后端）。而 `memory_get` 的
  * `execute()` 是**同步**的，没法 await 一个动态 import。
  *
- * 静态 import `@level0000x/memory-core` 会破坏"core 可选"这条性质——
+ * 静态 import `@lv-00-ani/memory-core` 会破坏"core 可选"这条性质——
  * 那意味着没装 core 的用户连插件都加载不了。
  *
  * ## 代价与守卫

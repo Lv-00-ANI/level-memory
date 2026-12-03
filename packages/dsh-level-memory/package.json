@@ -1,5 +1,5 @@
 {
-  "name": "@level0000x/dsh-level-memory",
+  "name": "@lv-00-ani/dsh-level-memory",
   "version": "0.2.0",
   "description": "Cache-aware memory injection for DeepSeek-Harness: local-first, zero-dependency by default, with independently switchable enhancements.",
   "icon": "./icon.svg",
@@ -8,7 +8,7 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/level0000x/dsh-level-memory.git"
+    "url": "git+https://github.com/Lv-00-ANI/level-memory.git"
   },
   "keywords": [
     "deepseek-harness",

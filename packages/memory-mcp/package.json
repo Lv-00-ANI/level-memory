@@ -1,5 +1,5 @@
 {
-  "name": "@level0000x/memory-mcp",
+  "name": "@lv-00-ani/memory-mcp",
   "version": "0.1.0",
   "description": "Standalone MCP server for the level-memory stack: exposes the unified memory backend over JSON-RPC/stdio so any MCP client (DSH, Claude Code, Cursor, ...) can use the same memories the native plugin uses.",
   "type": "module",

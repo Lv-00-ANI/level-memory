@@ -169,7 +169,7 @@ export function isRecallable(status) {
  *
  * ## 为什么这里有一份，core 里也有一份
  *
- * 插件的 legacy 后端（`host/facade.js`）**不依赖** `@level0000x/memory-core`——
+ * 插件的 legacy 后端（`host/facade.js`）**不依赖** `@lv-00-ani/memory-core`——
  * core 对本插件是**可选**的（只有 `backend/bridge.js` 用动态 import 接它）。
  * 所以 legacy 路径需要自己的声明。
  *

@@ -290,7 +290,7 @@ describe('P0-3 反向验证：故意改错必须被抓住', () => {
   }
 
   test('**改错 name** → 必须报错（补丁 P0-3 的验收判据）', () => {
-    const broken = REAL.replace(`'${PKG_JSON.name}'`, "'@level0000x/typo-name'")
+    const broken = REAL.replace(`'${PKG_JSON.name}'`, "'@lv-00-ani/typo-name'")
     assert.notEqual(broken, REAL, '替换没生效，这个用例就白测了')
     const issues = check(broken)
     assert.ok(issues.length > 0, '改错 name 却没报错 —— 入口测试没有起作用')

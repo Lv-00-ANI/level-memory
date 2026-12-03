@@ -68,7 +68,7 @@ export function emitCordisPatch(options) {
   const transport = options.transport ?? profile.defaults.transport
 
   const lines = [
-    '# 由 @level0000x/memory-mcp 生成 —— 不要手改。',
+    '# 由 @lv-00-ani/memory-mcp 生成 —— 不要手改。',
     '# 重新生成：level-memory-mcp adapt dsh --profile <name>',
     `# profile: ${profile.id} (tier ${profile.tier})`,
     '',

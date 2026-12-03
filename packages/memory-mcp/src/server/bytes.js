@@ -7,7 +7,7 @@
  * （开发期相对路径 / npm 安装后包名 / **根本没有 core**）。而工具表必须在
  * core 尚未解析出来时就能被构造——那是参数校验单测的前提。
  *
- * 静态 import `@level0000x/memory-core` 会破坏那条兼容性：顶层 import 在
+ * 静态 import `@lv-00-ani/memory-core` 会破坏那条兼容性：顶层 import 在
  * "没有 core"的布局下会让整个 MCP 服务起不来。这正是缺陷 42 的形态
  * （"装上等于没装"）。
  *

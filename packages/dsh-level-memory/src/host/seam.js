@@ -54,7 +54,7 @@ export const SEAM_PROTOCOL = Object.freeze({
 
 /** provider 身份。 */
 export const SEAM_PROVIDER = Object.freeze({
-  name: '@level0000x/dsh-level-memory',
+  name: '@lv-00-ani/dsh-level-memory',
   // 与 backend/sqlite.js 的 SCHEMA_VERSION 对应。
   schema: 2,
 })

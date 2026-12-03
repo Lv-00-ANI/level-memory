@@ -175,7 +175,7 @@ describe('core 不认识任何前端', () => {
     // 把注释也当依赖，会逼着人删掉有价值的说明文字，是判据写错。
     /** @type {string[]} */
     const violations = []
-    const forbidden = ['@level0000x/dsh-level-memory', '@level0000x/memory-mcp', 'dsh-agent-loop', '@deepseek-ai/cordis']
+    const forbidden = ['@lv-00-ani/dsh-level-memory', '@lv-00-ani/memory-mcp', 'dsh-agent-loop', '@deepseek-ai/cordis']
     for (const file of SOURCE_FILES) {
       for (const spec of importSpecifiers(readFileSync(file, 'utf8'))) {
         for (const name of forbidden) {

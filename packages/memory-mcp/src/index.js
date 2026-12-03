@@ -1,7 +1,7 @@
 /**
- * `@level0000x/memory-mcp` —— MCP 前端。
+ * `@lv-00-ani/memory-mcp` —— MCP 前端。
  *
- * 一个 MCP 服务，把统一后端（`@level0000x/memory-core`）暴露成
+ * 一个 MCP 服务，把统一后端（`@lv-00-ani/memory-core`）暴露成
  * JSON-RPC/stdio 接口，供任何 MCP 客户端使用。
  *
  * @module memory-mcp

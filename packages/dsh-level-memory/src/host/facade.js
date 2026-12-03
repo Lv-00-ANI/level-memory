@@ -719,7 +719,7 @@ export class MemoryFacade {
     // ── 后端选择（双轨开关）──
     //
     // 统一设计 §12：P0 完成后先双轨一段时间。legacy 路径原样保留，
-    // next 路径走 `@level0000x/memory-core`。
+    // next 路径走 `@lv-00-ani/memory-core`。
     //
     // 刻意**同步地**在这里决定：core 的动态解析是 async，而 start() 是同步的。
     // 所以 core 的接入放在 `attachCoreBackend()`（异步，由 index.js 在 start 后

@@ -213,7 +213,7 @@ export const DEFAULT_CONFIG = Object.freeze({
     /**
      * 后端实现选择（双轨开关）。
      *
-     * - `next`（**默认**）：统一后端 `@level0000x/memory-core` —— markdown 为真相、
+     * - `next`（**默认**）：统一后端 `@lv-00-ani/memory-core` —— markdown 为真相、
      *   派生索引可重建、Git 事件日志。
      * - `legacy`：插件自带的后端，`memory.db` 单文件。**仅为回滚保留**。
      *

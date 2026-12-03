@@ -1,8 +1,8 @@
-# dsh-level-memory
+# level-memory
 
 > 给 \[DeepSeek-Harness](https://github.com/deepseek-ai/deepseek-harness) 的\*\*缓存感知记忆系统\*\*。
 >
-> 一个统一后端 + 两个前端：DSH 原生插件（能写 prompt 段）与独立 MCP 服务（任何 MCP 客户端可用）。
+> 一个仓库三个包：统一后端 + 两个前端（DSH 原生插件、独立 MCP 服务）。
 > 默认纯本地、零依赖、零外部调用。
 
 \---
@@ -126,7 +126,7 @@ Test-Path "$env:DSH_HOME\storages\dsh-level-memory\config.yaml"
 ### 卸载
 
 ```bash
-dsh plugin remove @level0000x/dsh-level-memory
+dsh plugin remove @lv-00-ani/dsh-level-memory
 ```
 
 数据目录不会自动删除。要清干净就手动删 `$DSH_HOME/storages/dsh-level-memory`。
@@ -555,6 +555,6 @@ memory_audit   → 看 surface-rebalance、write.gate 里有没有你没预期�
 
 ## 致谢
 
-设计依据来自 `缓存感知的记忆注入架构 v6.0`（level0000x）"00-设计\缓存感知的记忆注入架构_v6.0.md"与
+设计依据来自 `缓存感知的记忆注入架构 v6.0`（ANI）"00-设计\缓存感知的记忆注入架构_v6.0.md"与
 `HARNESS-SPEC 06-记忆系统` 的三接口契约。
 

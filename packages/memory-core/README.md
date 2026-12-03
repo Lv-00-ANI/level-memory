@@ -1,4 +1,4 @@
-# @level0000x/memory-core
+# @lv-00-ani/memory-core
 
 统一记忆后端。零运行时依赖，纯 ESM JavaScript，Node ≥ 24。
 

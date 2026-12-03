@@ -1,9 +1,9 @@
 /**
- * `@level0000x/memory-core` —— 统一后端。
+ * `@lv-00-ani/memory-core` —— 统一后端。
  *
  * 一个后端，两个前端：
- * - `@level0000x/dsh-level-memory`（DSH 原生插件）**进程内 import** 本包；
- * - `@level0000x/memory-mcp`（MCP 服务）同样只 import 本包，对外暴露 MCP 协议。
+ * - `@lv-00-ani/dsh-level-memory`（DSH 原生插件）**进程内 import** 本包；
+ * - `@lv-00-ani/memory-mcp`（MCP 服务）同样只 import 本包，对外暴露 MCP 协议。
  *
  * 分层（依赖方向单向，见 `test/architecture.spec.js`）：
  *

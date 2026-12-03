@@ -44,7 +44,7 @@ const MEMORY_READ_HARD_MAX_BYTES = 65536
  *
  * 工具表必须能在 **core 尚未解析出来时** 就被构造——那是 `doctor` 与
  * 参数校验单测的前提（见下面 `ToolArgsError` 的说明）。所以这里不能
- * 静态依赖 `@level0000x/memory-core`。
+ * 静态依赖 `@lv-00-ani/memory-core`。
  *
  * ## 代价与守卫
  *
@@ -570,7 +570,7 @@ export function buildTools(service, options) {
           ...base,
           classification: engine === undefined || engine === null ? { available: false } : { available: true, ...engine.stats() },
           // 通道权重直接从**已解析的** core 模块取，不再写 import：
-          // 静态或动态的 `import('@level0000x/memory-core')` 都会在
+          // 静态或动态的 `import('@lv-00-ani/memory-core')` 都会在
           // "没有 core" 的布局下让工具调用失败，而那正是我们想避免的形态。
           channel_weights: options.coreModule?.CHANNEL_WEIGHTS ?? null,
           retrieval_strategy_version: options.coreModule?.RETRIEVAL_STRATEGY_VERSION ?? null,

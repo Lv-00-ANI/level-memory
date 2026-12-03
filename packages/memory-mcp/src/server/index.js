@@ -39,7 +39,7 @@ export const SERVER_VERSION = '0.1.0'
  * MCP 前端的能力位。
  *
  * 全部 `false` 的项代表"MCP 通道给不了"。编译器据此降级并留痕（I6）。
- * @type {import('@level0000x/memory-core').CapacityBits}
+ * @type {import('@lv-00-ani/memory-core').CapacityBits}
  */
 export const MCP_CAPACITY = Object.freeze({
   tools: true,

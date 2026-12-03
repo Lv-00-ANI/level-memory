@@ -165,7 +165,7 @@ node --test --test-isolation=none "tests/*.test.ts"
 
 ```
 packages/
-├── memory-core/                 @level0000x/memory-core     后端（零依赖 / 纯 ESM JS）
+├── memory-core/                 @lv-00-ani/memory-core     后端（零依赖 / 纯 ESM JS）
 │   ├── src/contract/            统一模型、错误码、不变式
 │   ├── src/content/             markdown、frontmatter、原子写、版本
 │   ├── src/log/                 每会话 Git DAG
@@ -175,9 +175,9 @@ packages/
 │   ├── src/gate/                写入闸门
 │   ├── src/inject/              注入编译器 + 审计
 │   └── src/cli/                 init / rebuild / migrate / status
-├── dsh-level-memory/            @level0000x/dsh-level-memory  前端 A（T3）
+├── dsh-level-memory/            @lv-00-ani/dsh-level-memory  前端 A（T3）
 │   └── src/                     prompt 贡献、缝、抽取、Z2、宿主绑定
-└── memory-mcp/                  @level0000x/memory-mcp        前端 B（T2/T1）
+└── memory-mcp/                  @lv-00-ani/memory-mcp        前端 B（T2/T1）
     └── src/                     MCP server、工具、资源、profile 编译器、doctor、hook CLI
 ```
 
@@ -265,7 +265,7 @@ type CacheContext = {
 
 | 前端 | 与 core 的契约 | 理由 |
 |---|---|---|
-| DSH 原生插件 | **进程内 import**（`import { MemoryCore } from '@level0000x/memory-core'`） | 同进程，走 MCP 只有损失没有收益；且 MCP 通道给不了 prompt 段 |
+| DSH 原生插件 | **进程内 import**（`import { MemoryCore } from '@lv-00-ani/memory-core'`） | 同进程，走 MCP 只有损失没有收益；且 MCP 通道给不了 prompt 段 |
 | MCP 服务 | **MCP 协议**（stdio JSON-RPC） | 外部客户端在别的进程/机器；MCP 是唯一稳定 ABI |
 
 **这条修正 MCP 实验 ADR-01**（"前后端唯一契约是 MCP 协议"）。原文的适用范围是外部前端；进程内前端直接链核心是更优解，理由如上。

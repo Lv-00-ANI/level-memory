@@ -3,7 +3,7 @@
  *
  * ## 为什么有两份
  *
- * 插件的 legacy 后端（`host/facade.js`）**不依赖** `@level0000x/memory-core`——
+ * 插件的 legacy 后端（`host/facade.js`）**不依赖** `@lv-00-ani/memory-core`——
  * core 对本插件是**可选**的（只有 `backend/bridge.js` 用动态 import 接它）。
  * 所以 legacy 路径需要自己的 `ExtractionCode` 声明，而 core 的
  * `EXTRACTION_CODES` 是同一语义的另一个载体。
