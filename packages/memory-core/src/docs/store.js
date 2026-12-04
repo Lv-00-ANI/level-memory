@@ -199,6 +199,18 @@ export class DocStore {
     /** @type {((kind: string, error: Error) => void) | undefined} */
     this.degrade = options.degrade
     /**
+     * 去掉「修改中标记」的纯函数（规范 §2.1：标记不得进入片段，且算锚点必须排除）。
+     *
+     * ## 为什么由外部注入而不是在这里实现
+     *
+     * 标记的文本形态与解析规则只有一份实现（`docs/marker.js`）。若 store 里再写一份
+     * 正则，两处必然漂移 —— 而这类漂移的症状是"某类标记没被排除"，很难发现。
+     *
+     * 默认恒等：不注入时行为与之前完全一致。
+     * @type {(text: string) => string}
+     */
+    this.stripMarker = options.stripMarker ?? ((text) => text)
+    /**
      * 项目根（`U-DOC-03` 的 `move` 需要）。
      *
      * ## 为什么 store 需要知道"项目根"
@@ -409,7 +421,10 @@ export class DocStore {
    * @returns {{ path: string[], text: string, line: number, ordinal: number }[]}
    */
   passagesOf(text) {
-    const raw = String(text ?? '').replace(/\r\n?/g, '\n')
+    // 先剥掉修改中标记再切片段（规范 §2.1）：标记是临时占用声明，不是文档内容。
+    // 若留在文本里，它会自成片段并污染检索与注入。
+    const normalized = this.stripMarker(String(text ?? ''))
+    const raw = normalized.replace(/\r\n?/g, '\n')
     if (parseShapedDoc(raw) === undefined) return splitPassages(raw)
 
     const lines = raw.split('\n')
@@ -468,11 +483,17 @@ export class DocStore {
        * 混着用会让"按 path 找文档"的人找不到。
        */
       const logical = String(doc.shaped?.meta?.path ?? '').trim()
+      // `status` 取自文件尾部的 `## 文件状态`（形态层 §3.3）。
+      //
+      // 缺省按 `active`：没有状态段的文档都是早期文档，它们当时只有"正常"一种状态。
+      // 把空串原样返回会让调用方各自猜（索引会显示空状态列），所以在这里归一。
+      const status = String(doc.shaped?.status ?? '').trim() || 'active'
       docs.push({
         doc_id: doc.doc_id,
         title: doc.title,
         version: doc.version,
         updated_at: doc.updated_at,
+        status,
         path: logical.length > 0 ? logical : logicalOf(rel),
       })
     }

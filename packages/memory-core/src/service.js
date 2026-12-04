@@ -30,6 +30,7 @@
  */
 
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { randomBytes } from 'node:crypto'
 import { createHash } from 'node:crypto'
 
@@ -53,6 +54,14 @@ import { conceptIdOf } from './classify/context.js'
 import { DEFAULT_ALIASES, parseAtom, partitionFacets } from './classify/atoms.js'
 import { ALIAS_FACET, aliasesFromRecords, mergeAliases, toPhraseIndex } from './classify/aliases.js'
 import { DocStore } from './docs/store.js'
+import { createMarkerStore } from './docs/marker.js'
+import { createSkillStore } from './docs/skills.js'
+import { replaceDocIndexSection, renderDocIndex } from './docs/agent-index.js'
+import { createServiceRunner } from './services/runner.js'
+import { summarizeTurn } from './services/summary.js'
+import { curateFromSession, optimizeSkill } from './services/skill-curator.js'
+import { reviewSubmission } from './services/review.js'
+import { isAllowedUrl, searchSkills, stageDownload } from './tools/skill-fetch.js'
 import { prepareDocsWorkspace, resolveDocsRoot } from './docs/workspace.js'
 import { readAgentSource, writeAgentSource } from './docs/agent.js'
 import { hashPassage } from './docs/anchor.js'
@@ -130,6 +139,13 @@ export class MemoryService {
      */
     this.now = options.now ?? (() => new Date().toISOString())
     /**
+     * 修改中标记的纯文本处理器（规范 §8）。
+     *
+     * 只处理文本、不读盘；真正的落盘由写者负责。store 也复用它来**剥掉**
+     * 标记后再切片段（规范 §2.1）。
+     */
+    this.marker = options.marker ?? createMarkerStore({ now: this.now })
+    /**
      * 工作区来源（字符串或 getter）。
      *
      * 插件里工作区是**后到**的：`attachCoreBackend()` 在启动时跑，而
@@ -183,6 +199,8 @@ export class MemoryService {
       new DocStore({
         root: this.docsRoot.root,
         now: this.now,
+        // 标记不得进入片段（规范 §2.1）：剥标记的实现只有一份，在 docs/marker.js。
+        stripMarker: (value) => this.marker.strip(value),
         /**
          * ## 为什么必须在这里传 `degrade`（I6：不静默降级）
          *
@@ -214,6 +232,25 @@ export class MemoryService {
       })
     /** @type {(level: string, message: string, detail?: unknown) => void} */
     this.log = options.log ?? (() => {})
+
+    // ── 模型服务与技能的注入点（规范 §4 / §9）──────────────────────
+    //
+    // 这几个都由**前端**注入：core 不认识 `ctx.llm`，也不该认识 —— 那是宿主的东西。
+    // 没注入时对应能力报 `unavailable`，不装作能用。
+    /** @type {{ stream?: Function } | undefined} 宿主的 LLM 服务（`ctx.llm`）。 */
+    this.llm = options.llm
+    /** @type {((query: string) => Promise<any[]>) | undefined} 技能检索后端（通常是 `ctx.web.search` 的适配）。 */
+    this.skillSearchImpl = options.skillSearchImpl
+    /** @type {((url: string) => Promise<any>) | undefined} 下载后端（通常是全局 fetch 的适配）。 */
+    this.fetchImpl = options.fetchImpl
+    /** @type {number} 并发上限（规范 §5.3 默认 2）。 */
+    this.serviceConcurrency = options.serviceConcurrency ?? 2
+    /** @type {Record<string, { provider: string, model: string }>} 每服务路由（规范 §4.3）。 */
+    this.serviceRoutes = options.serviceRoutes ?? {}
+    /** @type {any} 技能三层存储（惰性，见 `#skillsStore`）。 */
+    this.skills = undefined
+    /** @type {any} 服务运行器（惰性，见 `services()`）。 */
+    this.serviceRunner = undefined
 
     /** @type {boolean} 是否已打开。 */
     this.opened = false
@@ -1274,6 +1311,200 @@ export class MemoryService {
   }
 
   /**
+   * 技能三层存储（规范 §6）。**惰性**：技能根依赖文档根，而文档根要到第一次写文档才定型。
+   *
+   * 返回 `undefined` 表示"还没定型"——调用方据此报 `not-initialised`，不要当空库。
+   *
+   * @returns {import("./docs/skills.js").createSkillStore extends (...args: any) => infer R ? R : never | undefined}
+   */
+  #skillsStore() {
+    if (this.docsWorkspace === undefined && this.docsRootFrozen !== true) return undefined
+    if (this.skills === undefined) {
+      this.skills = createSkillStore({
+        root: join(this.docsRoot.root, 'skill'),
+        now: this.now,
+        git: this.docs?.repo,
+      })
+    }
+    return this.skills
+  }
+
+  /**
+   * 模型服务运行器（规范 §4）。
+   *
+   * 没有注入 `llm` 时**不创建**运行器，并把状态如实报为 `unavailable` ——
+   * 装作"有但跑不动"比报"没有"更难查。
+   *
+   * @returns {ReturnType<typeof createServiceRunner> | undefined}
+   */
+  services() {
+    if (this.serviceRunner !== undefined) return this.serviceRunner
+    if (typeof this.llm?.stream !== 'function') return undefined
+    this.serviceRunner = createServiceRunner({
+      llm: this.llm,
+      now: this.now,
+      concurrency: this.serviceConcurrency,
+      routes: this.serviceRoutes,
+      log: this.log,
+    })
+    return this.serviceRunner
+  }
+
+  // ── 技能：列表 / 读 / 晋升 / 归档 ──────────────────────────────
+
+  /** 列出技能（`layer` 省略时列三层）。 @param {{ layer?: string }} [input] */
+  listSkills(input = {}) {
+    const store = this.#skillsStore()
+    if (store === undefined) return { state: 'not-initialised', skills: [] }
+    return { state: 'ok', skills: store.list(input) }
+  }
+
+  /** 读一份技能。 @param {{ layer: string, name: string }} input */
+  readSkill(input) {
+    const store = this.#skillsStore()
+    if (store === undefined) return undefined
+    return store.read(input)
+  }
+
+  /** 暂存 → 使用（旧版必归档）。 @param {{ name: string }} input */
+  promoteSkill(input) {
+    const store = this.#skillsStore()
+    if (store === undefined) throw new MemoryError(ERR.INVALID_REQUEST, 'document workspace is not initialised yet')
+    const result = store.promote({ name: input.name })
+    this.#audit({ type: 'skill.promote', name: input.name, path: result.path, turn: 0 })
+    return result
+  }
+
+  /** 归档一份技能（只移动，不改内容）。 @param {{ name: string, layer?: string }} input */
+  archiveSkill(input) {
+    const store = this.#skillsStore()
+    if (store === undefined) throw new MemoryError(ERR.INVALID_REQUEST, 'document workspace is not initialised yet')
+    const result = store.archive({ name: input.name, layer: input.layer })
+    this.#audit({ type: 'skill.archive', name: input.name, path: result.path, turn: 0 })
+    return result
+  }
+
+  // ── 技能的两条外部来源：检索与下载（规范 §9.2）──────────────
+
+  /** @param {{ query: string }} input */
+  async searchSkills(input) {
+    const searchImpl = this.skillSearchImpl
+    if (typeof searchImpl !== 'function') {
+      throw new MemoryError(ERR.INVALID_REQUEST, 'no skill search backend is configured')
+    }
+    return searchSkills({ query: input.query, searchImpl })
+  }
+
+  /** @param {{ url: string, filename: string }} input */
+  async stageSkillDownload(input) {
+    const store = this.#skillsStore()
+    if (store === undefined) throw new MemoryError(ERR.INVALID_REQUEST, 'document workspace is not initialised yet')
+    const fetchImpl = this.fetchImpl
+    if (typeof fetchImpl !== 'function') {
+      throw new MemoryError(ERR.INVALID_REQUEST, 'no fetch backend is configured')
+    }
+    const result = await stageDownload({
+      url: input.url,
+      filename: input.filename,
+      skillsRoot: join(this.docsRoot.root, 'skill'),
+      fetchImpl,
+    })
+    this.#audit({ type: 'skill.stage', url: input.url, staged: result.ok, turn: 0 })
+    return result
+  }
+
+  // ── 三个模型服务（需要 runner）────────────────────────────────
+
+  /** 每轮摘要（无模型时走确定性退路）。 @param {{ turn: number, transcript: string, previousHeadlines?: string[] }} input */
+  async summarizeTurn(input) {
+    return summarizeTurn({
+      runner: this.services(),
+      turn: input.turn,
+      transcript: input.transcript,
+      previousHeadlines: input.previousHeadlines ?? [],
+    })
+  }
+
+  /** 从会话提炼技能候选（只进暂存）。 @param {{ transcript: string }} input */
+  async curateSkills(input) {
+    const runner = this.services()
+    if (runner === undefined) return { ok: false, reason: 'no model runner is available', retryOn: null }
+    const existingNames = (this.#skillsStore()?.list({}) ?? []).map((entry) => entry.name)
+    return curateFromSession({ runner, transcript: input.transcript, existingNames })
+  }
+
+  /** 优化一份**现行**技能。 @param {{ name: string }} input */
+  async optimizeSkill(input) {
+    const runner = this.services()
+    if (runner === undefined) return { ok: false, reason: 'no model runner is available', retryOn: null }
+    const store = this.#skillsStore()
+    const current = store?.read({ layer: '使用', name: input.name })
+    if (current === undefined) {
+      return { ok: false, reason: `no active skill named ${JSON.stringify(input.name)}`, retryOn: null }
+    }
+    const candidates = store.list({ layer: '暂存' })
+    return optimizeSkill({
+      runner,
+      current: { layer: '使用', name: input.name, summary: current.summary, body: current.body },
+      candidates,
+    })
+  }
+
+  /** 审核一次提交（四条确定性判据 + 可选模型）。 @param {{ text: string, grant?: object, context?: object }} input */
+  async reviewChange(input) {
+    return reviewSubmission({
+      runner: this.services(),
+      text: input.text,
+      grant: input.grant,
+      context: input.context,
+    })
+  }
+
+  // ── .agent.md 的文档索引（规范 §10.2：必须自动维护）────────────
+
+  /**
+   * 重算 `.agent.md` 的文档索引并写回。`@returns {{ updated: boolean, docs: number, skeletonAdded?: boolean }}`
+   *
+   * ## 为什么要处理"没有锚点"的情形
+   *
+   * 索引模块（`docs/agent-index.js`）在找不到 `## 工作区内容介绍` 与 `## 内容简介`
+   * 时会**拒绝插入**而不是猜位置 —— 那是对的，猜位置会破坏用户的文件结构。
+   *
+   * 但 `.agent.md` 可以由 `writeAgentInstructions` 写成一份**裸正文**（没有那两节）。
+   * 此时服务层必须先补一个最小骨架再插入，并把 `skeletonAdded` 如实报出来 ——
+   * 静默改结构比报错更糟，但"永远插不进去"也不行。
+   */
+  refreshAgentIndex() {
+    this.open()
+    const docs = this.docs.list().map((entry) => ({
+      title: entry.title,
+      path: entry.path,
+      status: entry.status ?? 'active',
+    }))
+    const table = renderDocIndex({ docs })
+    const current = readAgentSource(this.docsRoot.root)
+    if (current === undefined) return { updated: false, docs: docs.length }
+
+    let base = current
+    let skeletonAdded = false
+    let next
+    try {
+      next = replaceDocIndexSection({ text: base, indexTable: table })
+    } catch (error) {
+      if (/** @type {any} */ (error)?.code !== ERR.INVALID_REQUEST) throw error
+      // 补最小骨架：只加索引需要的两节，不动用户已有的正文。
+      base = ['## 内容简介', '', '（无）', '', '## 工作区内容介绍', '', '（无）', '', current].join('\n')
+      skeletonAdded = true
+      next = replaceDocIndexSection({ text: base, indexTable: table })
+    }
+
+    if (next === current) return { updated: false, docs: docs.length }
+    writeAgentSource({ docsRoot: this.docsRoot.root, content: next })
+    this.#audit({ type: 'agent.index', docs: docs.length, skeletonAdded, turn: 0 })
+    return { updated: true, docs: docs.length, ...(skeletonAdded ? { skeletonAdded: true } : {}) }
+  }
+
+  /**
    * 设置工作区指令（`.level-memory/.agent.md` 的内容）。
    *
    * ## 只管真身，不管注入
@@ -1957,6 +2188,37 @@ export class MemoryService {
               readmeWritten: this.docsWorkspace.readmeWritten,
             }),
       },
+      /**
+       * 技能三层的库存（规范 §6）。
+       *
+       * `not-initialised` 与"空库"必须分开：前者是文档根还没定型，后者是真的没有技能。
+       * 合成一个 `count: 0` 会让用户以为"工作区里一个技能都没有"。
+       */
+      skills: (() => {
+        const store = this.#skillsStore()
+        if (store === undefined) return { state: 'not-initialised', layers: [] }
+        return {
+          state: 'ok',
+          layers: ['使用', '暂存', '归档'].map((layer) => ({ layer, count: store.list({ layer }).length })),
+        }
+      })(),
+      /**
+       * 模型服务的运行状态（规范 §4）。
+       *
+       * 没有注入 `llm` 时如实报 `unavailable` —— 装作"有但跑不动"比报"没有"更难查。
+       */
+      services: (() => {
+        const runner = this.services()
+        if (runner === undefined) {
+          return { state: 'unavailable', reason: 'no llm was injected by the frontend' }
+        }
+        return {
+          state: 'ok',
+          concurrency: this.serviceConcurrency,
+          routes: Object.keys(this.serviceRoutes),
+          ...runner.stats(),
+        }
+      })(),
       /**
        * 文档层的形态与 git 状态。
        *
