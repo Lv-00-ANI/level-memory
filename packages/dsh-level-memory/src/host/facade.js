@@ -9,6 +9,41 @@
  */
 
 import { join } from 'node:path'
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { createLifecycle } from './lifecycle.js'
+
+/**
+ * 生命周期状态的持久层。
+ *
+ * 只存一个 `deadline`：到期时刻是唯一需要跨进程活下来的东西（V4 的直接对策：
+ * 判据是"现在 vs 到期时刻"，不是"定时器有没有响"）。
+ *
+ * 读写失败**不得**抛错 —— 降级为"只看当前进程内的判断"，而不是让插件停摆。
+ *
+ * @param {string} dataDir
+ * @returns {{ load: () => { deadline?: string } | undefined, save: (state: { deadline?: string }) => void }}
+ */
+function createLifecycleStore(dataDir) {
+  const file = join(dataDir, 'lifecycle.json')
+  return {
+    load() {
+      try {
+        const parsed = JSON.parse(readFileSync(file, 'utf8'))
+        return parsed !== null && typeof parsed === 'object' ? parsed : undefined
+      } catch {
+        return undefined
+      }
+    },
+    save(state) {
+      try {
+        mkdirSync(dataDir, { recursive: true })
+        writeFileSync(file, JSON.stringify(state), 'utf8')
+      } catch {
+        // 持久化失败只影响"重启后是否记得住到期时刻"，不该阻断任何事。
+      }
+    },
+  }
+}
 import { ExtractionCode, FEATURE_NAMES } from '../contracts/index.js'
 import { MemoryService } from '../backend/service.js'
 import { SqliteStore } from '../backend/sqlite.js'
@@ -69,6 +104,18 @@ export class MemoryFacade {
     this.log = options.log ?? (() => {})
     /** @type {(name: string) => string | undefined} */
     this.env = options.env ?? ((name) => process.env[name])
+    /**
+     * 时钟。
+     *
+     * ## 为什么门面需要自己的 `now`
+     *
+     * 生命周期模块**强制**要求注入时钟（它拒绝默认真实时钟，否则"5 分钟窗口"
+     * 在测试里无法确定性验证）。门面是它在插件侧的宿主，所以由门面提供。
+     *
+     * 契约：**返回 ISO 8601 字符串**（与 core 全项目一致）。
+     * @type {() => string}
+     */
+    this.now = options.now ?? (() => new Date().toISOString())
     /** @type {ConfigManager} */
     this.config = new ConfigManager({ dataDir: options.dataDir, configPath: options.configPath })
     /**
@@ -187,6 +234,9 @@ export class MemoryFacade {
     this.compactionProbe = { detectable: false, compacted: false }
     /** 累计发出过多少次压缩提醒（诊断用）。 */
     this.compactionNotices = 0
+    /** 生命周期（惰性，见 `lifecycleGate`）。 */
+    this.lifecycle = undefined
+
     /** 工作区指令的缓存（见 `agentInstructions` getter）。 */
     this.agentStamp = ''
     /** @type {string | undefined} */
@@ -725,6 +775,12 @@ export class MemoryFacade {
         log: this.log,
         // getter 而不是值：attach 在启动时跑，工作区要到第一条会话事件才到。
         workspace: () => this.workspaceKey,
+        // 后台服务与工具面的注入点（规范 §4 / §5 / §9）。
+        llm: this.serviceLlm,
+        skillSearchImpl: this.skillSearch,
+        fetchImpl: this.skillFetch,
+        // 闸门：会话停了 5 分钟之后，core 的服务调用会被挡下（规范 §5.1）。
+        serviceGate: (input) => this.lifecycleGate.canStart({ kind: input.service }),
       })
       service.open()
       this.core = service
@@ -1122,6 +1178,72 @@ export class MemoryFacade {
    */
   setHostCapabilities(capabilities) {
     this.hostCapabilities = { ...this.hostCapabilities, ...capabilities }
+  }
+
+  /**
+   * 交给 core 的模型服务适配器（规范 §4.3）。
+   *
+   * ## 为什么不把 `ctx.llm` 直接给 core
+   *
+   * core 不认识 Cordis 上下文，也不该认识。这里只暴露一个最小的 `stream` 形状，
+   * 与 `services/runner.js` 的注入契约一致 —— 这样 core 可以脱离宿主单测。
+   *
+   * 没有 `llmStream` 时返回 `undefined`：core 的 `services()` 会据此报 `unavailable`，
+   * 而不是拿一个会抛错的假对象。
+   *
+   * @returns {{ stream: (request: Record<string, unknown>, signal?: AbortSignal) => AsyncIterable<unknown> } | undefined}
+   */
+  get serviceLlm() {
+    const stream = this.hostCapabilities?.llmStream
+    if (typeof stream !== 'function') return undefined
+    return {
+      stream: (request, signal) => stream(signal === undefined ? request : { ...request, signal }),
+    }
+  }
+
+  /**
+   * 技能检索适配器（规范 §9.2）：把宿主的 web 搜索包成 `(query) => results[]`。
+   *
+   * `searchImpl` 返回的是**未校验**的外部数据，白名单校验在 `tools/skill-fetch.js`
+   * 里做第二道 —— 两层职责不同，不要在这里顺手过滤掉（那会让"谁负责校验"变得含糊）。
+   *
+   * @returns {((query: string) => Promise<any[]>) | undefined}
+   */
+  get skillSearch() {
+    const search = this.hostCapabilities?.webSearch
+    if (typeof search !== 'function') return undefined
+    return (query) => search(query)
+  }
+
+  /** 下载后端：宿主进程内的全局 fetch（规范 §9.1 的网络出口）。 */
+  get skillFetch() {
+    return typeof globalThis.fetch === 'function' ? globalThis.fetch : undefined
+  }
+
+  /**
+   * 生命周期闸口（规范 §5.1）。
+   *
+   * 惰性创建并落盘到 `<dataDir>/lifecycle.json` —— 到期时刻必须持久化，
+   * 否则进程重启后"5 分钟窗口"就丢了（V4 的直接对策）。
+   *
+   * @returns {{ canStart: (input: { kind: string }) => boolean, note: (event: any) => void, describe: () => any }}
+   */
+  get lifecycleGate() {
+    if (this.lifecycle === undefined) {
+      this.lifecycle = createLifecycle({
+        now: this.now,
+        store: createLifecycleStore(this.dataDir),
+      })
+    }
+    return {
+      canStart: (input) => this.lifecycle.canStart(input),
+      note: (event) => {
+        const type = event?.type
+        if (type === 'turn/end') this.lifecycle.onStatus('idle')
+        else this.lifecycle.onEvent()
+      },
+      describe: () => this.lifecycle.state(),
+    }
   }
 
   /**

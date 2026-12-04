@@ -78,8 +78,8 @@ describe('文档工具已注册', () => {
     }
   })
 
-  test('工具总数是 15', () => {
-    assert.equal(tools.size, 15)
+  test('工具总数是 19', () => {
+    assert.equal(tools.size, 19)
   })
 })
 

@@ -243,6 +243,21 @@ export function apply(ctx, config) {
   // `ctx.llm.stream()` 是唯一的模型调用入口。透传给门面后，由
   // `llmExtraction` 在拿到当前路由时使用——不引入第二套凭据，也不读 DSH 的
   // API key。
+  // 技能检索：宿主的 `ctx.web` 是**服务**（不是只给模型的工具），可以直接调。
+  // 这里只做形状适配（`(query) => results[]`）；白名单校验在 core 里做第二道。
+  const webService = ctx.get('web')
+  if (webService !== null && webService !== undefined && typeof webService.search === 'function') {
+    capabilities.webSearch = async (query) => {
+      const result = await webService.search({ query, maxResults: 10 })
+      const items = Array.isArray(result) ? result : (result?.results ?? [])
+      return items.map((item) => ({
+        name: String(item?.title ?? item?.name ?? ""),
+        url: String(item?.url ?? ""),
+        description: String(item?.snippet ?? item?.description ?? ""),
+      }))
+    }
+  }
+
   const llmService = ctx.get('llm')
   if (llmService !== null && llmService !== undefined && typeof llmService.stream === 'function') {
     capabilities.llmStream = (options) => llmService.stream(options)
@@ -388,6 +403,12 @@ export function apply(ctx, config) {
         // 先处理事件头（会话标识、compaction 摘要），再采集文本——否则
         // 实时提取可能用到旧的 sessionKey，把记忆写进错误的会话作用域。
         handleSessionEvent(memory, session, event, log)
+        // 生命周期：任何事件都算"会话还活着"；`turn/end` 视为转空闲并记录收尾截止时刻。
+        try {
+          memory.lifecycleGate.note(event)
+        } catch (error) {
+          log('warn', 'dsh-level-memory could not update the lifecycle state', error)
+        }
         collectTranscript(memory, event)
         refreshTodos(memory, ctx, session)
         // 实时提取：用户一说完就抽，不等轮末。

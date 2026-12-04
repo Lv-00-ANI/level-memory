@@ -247,6 +247,16 @@ export class MemoryService {
     this.serviceConcurrency = options.serviceConcurrency ?? 2
     /** @type {Record<string, { provider: string, model: string }>} 每服务路由（规范 §4.3）。 */
     this.serviceRoutes = options.serviceRoutes ?? {}
+    /**
+     * 运行闸口（规范 §5.1 由**前端**提供）。
+     *
+     * core 不认识"会话是否活跃"——那是插件的生命周期模块的职责。所以由一个函数
+     * 在调用前问一句：现在允许跑这个服务吗？
+     *
+     * 不注入时视为"总是允许"（core 单独使用时没有会话概念）。
+     * @type {((input: { service: string }) => boolean) | undefined}
+     */
+    this.serviceGate = options.serviceGate
     /** @type {any} 技能三层存储（惰性，见 `#skillsStore`）。 */
     this.skills = undefined
     /** @type {any} 服务运行器（惰性，见 `services()`）。 */
@@ -1350,6 +1360,30 @@ export class MemoryService {
     return this.serviceRunner
   }
 
+  /**
+   * 闸口判定的统一入口。
+   *
+   * 返回 `{ ok: false, reason, retryOn }` 时调用方**必须**原样返回，**不得**继续执行 ——
+   * 否则"会话已停 5 分钟"这件事形同不存在。
+   *
+   * `retryOn: 'next-session-run'` 是有意的：被闸口挡下不是失败，是"等下次会话"。
+   *
+   * @param {string} service
+   * @returns {{ ok: false, reason: string, retryOn: string } | undefined}
+   */
+  #gate(service) {
+    if (typeof this.serviceGate !== 'function') return undefined
+    let allowed = false
+    try {
+      allowed = this.serviceGate({ service }) === true
+    } catch (error) {
+      this.#degrade('service-gate', error)
+      return undefined
+    }
+    if (allowed === true) return undefined
+    return { ok: false, reason: `the lifecycle window does not allow the ${service} service right now`, retryOn: 'next-session-run' }
+  }
+
   // ── 技能：列表 / 读 / 晋升 / 归档 ──────────────────────────────
 
   /** 列出技能（`layer` 省略时列三层）。 @param {{ layer?: string }} [input] */
@@ -1415,8 +1449,23 @@ export class MemoryService {
 
   // ── 三个模型服务（需要 runner）────────────────────────────────
 
-  /** 每轮摘要（无模型时走确定性退路）。 @param {{ turn: number, transcript: string, previousHeadlines?: string[] }} input */
-  async summarizeTurn(input) {
+  /**
+   * 生成**一轮摘要的文本**（不落盘）。
+   *
+   * ## 为什么叫 `summarizeTurnText` 而不是 `summarizeTurn`
+   *
+   * `summarizeTurn` 这个名字已经属于本类的另一个方法：它把摘要**写成记忆与文档**
+   * （走 `summarizeTurnImpl`）。两个方法都叫 `summarizeTurn` 时，后定义的会静默
+   * 覆盖前一个 —— 而这个文件里后定义的是旧的，于是新方法变成永不执行的死代码，
+   * 且没有任何报错。
+   *
+   * 所以这里用 `...Text` 明确区分：**产出文本** vs **落盘**。
+   *
+   * @param {{ turn: number, transcript: string, previousHeadlines?: string[] }} input
+   */
+  async summarizeTurnText(input) {
+    const blocked = this.#gate('summary')
+    if (blocked !== undefined) return blocked
     return summarizeTurn({
       runner: this.services(),
       turn: input.turn,
@@ -1427,6 +1476,8 @@ export class MemoryService {
 
   /** 从会话提炼技能候选（只进暂存）。 @param {{ transcript: string }} input */
   async curateSkills(input) {
+    const blocked = this.#gate('skill-curate')
+    if (blocked !== undefined) return blocked
     const runner = this.services()
     if (runner === undefined) return { ok: false, reason: 'no model runner is available', retryOn: null }
     const existingNames = (this.#skillsStore()?.list({}) ?? []).map((entry) => entry.name)
@@ -1435,6 +1486,8 @@ export class MemoryService {
 
   /** 优化一份**现行**技能。 @param {{ name: string }} input */
   async optimizeSkill(input) {
+    const blocked = this.#gate('skill-optimize')
+    if (blocked !== undefined) return blocked
     const runner = this.services()
     if (runner === undefined) return { ok: false, reason: 'no model runner is available', retryOn: null }
     const store = this.#skillsStore()
@@ -1452,6 +1505,8 @@ export class MemoryService {
 
   /** 审核一次提交（四条确定性判据 + 可选模型）。 @param {{ text: string, grant?: object, context?: object }} input */
   async reviewChange(input) {
+    const blocked = this.#gate('review')
+    if (blocked !== undefined) return blocked
     return reviewSubmission({
       runner: this.services(),
       text: input.text,
@@ -1773,6 +1828,10 @@ export class MemoryService {
    * @returns {Promise<{ summary: string, skipped: boolean, memory_id?: string, doc_id?: string, version?: number, degraded?: string }>}
    */
   async summarizeTurn(input) {
+    // 这是"把摘要落盘"的那个方法（写记忆 + 时间线文档）。它同样受生命周期闸门约束：
+    // 会话停了 5 分钟之后不该再发起模型调用（规范 §5.1）。
+    const blocked = this.#gate('summary')
+    if (blocked !== undefined) return { summary: '', skipped: true, degraded: blocked.reason }
     this.open()
 
     const result = await summarizeTurnImpl({

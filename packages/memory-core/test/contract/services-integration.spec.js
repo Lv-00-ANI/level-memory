@@ -239,3 +239,36 @@ describe('.agent.md 索引自动维护', () => {
     }
   })
 })
+describe('生命周期闸门（由前端注入）', () => {
+  test('闸门拒绝时，模型服务直接返回 blocked，且不调用 runner', async () => {
+    const calls = []
+    const llm = { async *stream(request) { calls.push(request); yield { type: 'text-delta', text: 'x' }; yield { type: 'finish' } } }
+    const service = makeService({
+      llm,
+      serviceGate: ({ service: name }) => name !== 'summary',
+    })
+    try {
+      const blocked = await service.summarizeTurnText({ turn: 1, transcript: 'u: 你好' })
+      assert.equal(blocked.ok, false)
+      assert.equal(blocked.retryOn, 'next-session-run', 'blocked is not a failure; it waits for the next session run')
+      assert.equal(calls.length, 0, 'the runner must not be touched when the gate says no')
+
+      // 未被闸门挡下的服务照常执行
+      const allowed = await service.curateSkills({ transcript: 'u: 构建用 pnpm' })
+      assert.ok(allowed !== undefined)
+    } finally {
+      service.close()
+    }
+  })
+
+  test('闸门抛错时降级为"允许"，不阻断一切', async () => {
+    const llm = { async *stream() { yield { type: 'text-delta', text: 'x' }; yield { type: 'finish' } } }
+    const service = makeService({ llm, serviceGate: () => { throw new Error('gate exploded') } })
+    try {
+      const result = await service.summarizeTurnText({ turn: 1, transcript: 'u: 你好' })
+      assert.equal(result.ok, true, 'a broken gate must degrade to allow, not to block everything')
+    } finally {
+      service.close()
+    }
+  })
+})

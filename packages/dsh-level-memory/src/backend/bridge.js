@@ -143,6 +143,14 @@ export class CoreBackedService {
       // 文档层位置（设计 §2）：工作区优先。给的是 **getter** ——
       // 插件里工作区来自 `session.header.cwd`，在 attach 那一刻可能还没到。
       ...(options.workspace === undefined ? {} : { workspace: options.workspace }),
+      // 后台模型服务与工具面的注入点（规范 §4 / §9）。core 不认识宿主，
+      // 所以这几个都由前端注入；缺省时 core 如实报 `unavailable`。
+      ...(options.llm === undefined ? {} : { llm: options.llm }),
+      ...(options.skillSearchImpl === undefined ? {} : { skillSearchImpl: options.skillSearchImpl }),
+      ...(options.fetchImpl === undefined ? {} : { fetchImpl: options.fetchImpl }),
+      ...(options.serviceGate === undefined ? {} : { serviceGate: options.serviceGate }),
+      ...(options.serviceConcurrency === undefined ? {} : { serviceConcurrency: options.serviceConcurrency }),
+      ...(options.serviceRoutes === undefined ? {} : { serviceRoutes: options.serviceRoutes }),
       ...(options.docsRoot === undefined ? {} : { docsRoot: options.docsRoot }),
     })
     /** @type {unknown} 最近一次闸门判定（与插件同名字段）。 */
@@ -165,6 +173,47 @@ export class CoreBackedService {
   setWorkspace(workspace) {
     if (typeof this.core.setWorkspace !== 'function') return undefined
     return this.core.setWorkspace(workspace)
+  }
+
+  // ── 技能三层（规范 §6）──────────────────────────────────────
+
+  /** @param {{ layer?: string }} [input] */
+  listSkills(input) {
+    return typeof this.core.listSkills === 'function' ? this.core.listSkills(input) : { state: 'unavailable', skills: [] }
+  }
+
+  /** @param {{ layer: string, name: string }} input */
+  readSkill(input) {
+    return typeof this.core.readSkill === 'function' ? this.core.readSkill(input) : undefined
+  }
+
+  /** @param {{ name: string }} input */
+  promoteSkill(input) {
+    return this.core.promoteSkill(input)
+  }
+
+  /** @param {{ name: string, layer?: string }} input */
+  archiveSkill(input) {
+    return this.core.archiveSkill(input)
+  }
+
+  /** @param {{ query: string }} input */
+  searchSkills(input) {
+    return this.core.searchSkills(input)
+  }
+
+  /** @param {{ url: string, filename: string }} input */
+  stageSkillDownload(input) {
+    return this.core.stageSkillDownload(input)
+  }
+
+  /** @param {{ text: string, grant?: object, context?: object }} input */
+  reviewChange(input) {
+    return this.core.reviewChange(input)
+  }
+
+  refreshAgentIndex() {
+    return this.core.refreshAgentIndex()
   }
 
   /** 打开。 */

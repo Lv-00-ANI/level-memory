@@ -259,6 +259,46 @@ export const DEFAULT_CONFIG = Object.freeze({
     rules: true,
   },
 
+  /**
+   * 后台模型服务（规范 §4）。
+   *
+   * **默认开**：这组服务的价值是"模型无感地整理记忆"，关掉等于退化成纯手动工具。
+   * 可以关（`enabled: false`），但默认不该是关。
+   */
+  services: {
+    enabled: true,
+    concurrency: 2,
+    // 每个服务可单独指定路由；空 = 复用会话当前路由（零额外配置）。
+    routes: {},
+  },
+
+  /**
+   * 技能三层（规范 §6）。
+   *
+   * **默认开**：三层存储本身不花钱（只是目录与文件）；真正花钱的"整理/优化"
+   * 受 `services.enabled` 约束，所以这里默认开是安全的。
+   */
+  skills: {
+    enabled: true,
+    // 控制"允不允许从网上取技能"。取来的只进暂存区，不直接晋升。
+    allowFetch: true,
+    maxBytes: 1048576,
+  },
+
+  /**
+   * 子代理暴露（规范 §12）。
+   *
+   * **默认开**：子代理本来就继承宿主的注册，默认关反而要额外拦截。
+   * 但写操作默认 `defer`（带归属、进观察期），且默认不给 `global` 作用域。
+   */
+  subagents: {
+    inject: true,
+    read: true,
+    write: 'defer',
+    scopes: ['session', 'workspace'],
+    slotBudgetRatio: 0.5,
+  },
+
   features: {
     // 六项增强，全部默认关闭。
     rTakeover: { enabled: false, trigger: 'on-mutation', streakThreshold: 3, thetaBreakRatio: 0.4 },
@@ -1176,6 +1216,31 @@ auditor:
 
 extraction:
   rules: true            # 模型不可用时的规则兜底（零额外模型调用）
+
+# ─────────────────────────────────────────────────────────────
+# 后台模型服务（默认开）
+#
+# 这组服务用**会话当前的模型**做整理：抽取、摘要、技能提炼/优化、检索、审核、收尾。
+# 关掉它 = 退化成纯手动工具。可以关，但要清楚关掉的是什么。
+# ─────────────────────────────────────────────────────────────
+services:
+  enabled: true
+  concurrency: 2          # 同时最多跑几个调用（规范 §5.3）
+  routes: {}              # 每服务可单独指定 { provider, model }；空 = 复用会话路由
+
+# 技能三层（默认开）：使用 / 暂存 / 归档
+skills:
+  enabled: true
+  allowFetch: true        # 允不允许从开源平台取技能（取来的只进暂存区）
+  maxBytes: 1048576       # 单个技能文件上限
+
+# 子代理暴露（默认开）：子代理继承宿主注册，默认开反而无需额外拦截
+subagents:
+  inject: true
+  read: true
+  write: defer            # off | defer（带归属、进观察期）| on
+  scopes: [session, workspace]   # 默认不给 global：子代理是任务局部的
+  slotBudgetRatio: 0.5
 
 # ─────────────────────────────────────────────────────────────
 # 六项增强，全部默认关闭。开启任一项都是独立决策：

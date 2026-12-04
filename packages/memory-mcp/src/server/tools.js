@@ -840,5 +840,89 @@ export function buildTools(service, options) {
         return resolved
       },
     },
+    {
+      name: 'memory_skill_list',
+      description:
+        'List skills in the three-layer store. Layers: 使用 (active, injected), 暂存 (staging, not injected), 归档 (archived, evidence only). ' +
+        'Omit layer to list all three.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          layer: {
+            type: 'string',
+            enum: ['使用', '暂存', '归档'],
+            description: 'Which layer to list (omit for all three)',
+          },
+        },
+        additionalProperties: false,
+      },
+      handler: async (args) => {
+        const layer = optionalString(args, 'layer')
+        return service.listSkills(layer === undefined ? {} : { layer })
+      },
+    },
+    {
+      name: 'memory_skill_read',
+      description:
+        'Read one skill. Only the body is usable as instructions; history and meta comments are bookkeeping.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          layer: { type: 'string', enum: ['使用', '暂存', '归档'], description: 'Layer holding the skill' },
+          name: STRING('Skill name (kebab-case)'),
+        },
+        required: ['layer', 'name'],
+        additionalProperties: false,
+      },
+      handler: async (args) => {
+        const layer = requiredString(args, 'layer')
+        const name = requiredString(args, 'name')
+        const found = service.readSkill({ layer, name })
+        if (found === undefined) return { state: 'not-found', layer, name }
+        return { state: 'ok', layer, name, summary: found.summary, body: found.body }
+      },
+    },
+    {
+      name: 'memory_skill_promote',
+      description:
+        'Promote a staged skill (暂存) into the active layer (使用). If an active skill with the same name exists, it is archived first — ' +
+        'the old version is kept, never overwritten silently.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          name: STRING('Skill name to promote (kebab-case)'),
+        },
+        required: ['name'],
+        additionalProperties: false,
+      },
+      handler: async (args) => {
+        const name = requiredString(args, 'name')
+        return service.promoteSkill({ name })
+      },
+    },
+    {
+      name: 'memory_review',
+      description:
+        'Review a proposed change before it takes effect. Runs four deterministic checks first (frame injection, instruction injection, ' +
+        'missing frontmatter fields, out of grant) and only then a model review. Returns pass | rework | revert with reasons. ' +
+        'No grant supplied means the change is out of scope by default.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          text: STRING('The full proposed file content to review'),
+          files: STRING_ARRAY('Files this change is authorised to touch (omit = unauthorised, which is rejected)'),
+          sections: STRING_ARRAY('Sections this change is authorised to touch'),
+        },
+        required: ['text'],
+        additionalProperties: false,
+      },
+      handler: async (args) => {
+        const text = requiredString(args, 'text')
+        const files = Array.isArray(args.files) ? args.files.map(String) : []
+        const sections = Array.isArray(args.sections) ? args.sections.map(String) : []
+        const grant = files.length === 0 ? undefined : { files, sections }
+        return service.reviewChange({ text, grant })
+      },
+    },
   ])
 }
